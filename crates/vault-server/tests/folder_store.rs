@@ -215,17 +215,18 @@ fn the_same_text_written_outside_and_inside_is_not_doubled_by_a_begun_write() {
 fn what_is_written_into_a_replaced_file_is_merged_like_an_old_device() {
     let vault = Vault::new();
     let id = vault.import("Tee.md", "eins\nzwei\n");
-    let mut bases = Vec::new();
+    let mut kept = Vec::new();
     for line in ["App 1", "App 2"] {
-        bases.push(vault.base(id).unwrap());
+        kept.push(vault.keep(id).unwrap().name);
         vault.device_adds(id, line);
         let job = vault.next_write(id).unwrap().unwrap();
         vault.begin_write(id, "Tee.md", &job).unwrap();
         vault.end_write(id).unwrap();
     }
-    let base = vault.late(id, &bases[0], &file("eins\nzwei\ndrei\n").0).unwrap();
-    vault.late(id, &base, &file("eins\nzwei\ndrei\nvier\n").0).unwrap();
-    vault.late(id, &bases[1], &file("null\neins\nzwei\nApp 1\n").0).unwrap();
+    let late = |name: Uuid, text: &str| vault.late(name, &file(text).0, file(text).1).unwrap();
+    late(kept[0], "eins\nzwei\ndrei\n");
+    late(kept[0], "eins\nzwei\ndrei\nvier\n");
+    late(kept[1], "null\neins\nzwei\nApp 1\n");
     let text = vault.text(id);
     assert!(text.starts_with("null\neins\nzwei\n"), "{text:?}");
     for line in ["null\n", "eins\n", "zwei\n", "drei\nvier\n", "App 1\n", "App 2\n"] {
@@ -233,8 +234,16 @@ fn what_is_written_into_a_replaced_file_is_merged_like_an_old_device() {
     }
     // In the trash it comes back.
     vault.wait(move |s| s.delete(id)).unwrap();
-    vault.late(id, &base, &file("eins\nzwei\ndrei\nfünf\n").0).unwrap();
+    late(kept[0], "eins\nzwei\ndrei\nvier\nfünf\n");
     assert!(!vault.doc(id).deleted && vault.text(id).contains("fünf\n"));
+    // The database knows them after a restart, until they are released.
+    let list = vault.kept().unwrap();
+    assert_eq!(
+        list.iter().map(|k| (k.name, k.hash)).collect::<Vec<_>>(),
+        [(kept[0], file("eins\nzwei\ndrei\nvier\nfünf\n").1), (kept[1], file("null\neins\nzwei\nApp 1\n").1),]
+    );
+    kept.iter().for_each(|name| vault.release(*name).unwrap());
+    assert!(vault.kept().unwrap().is_empty());
 }
 
 #[test]

@@ -48,7 +48,7 @@ function copyOnce(folder) {
 }
 
 // What Windows calls when a folder is dropped: cmd /c ""…\Start.cmd" "D:\Meine Notizen"", without the inner quotes if there is no space.
-const dropped = /\.cmd" "?([^"]+)/i.exec(process.env.VAULT_LINE)?.[1].trim() || process.argv[2]
+const dropped = /\\Start\.cmd" "?([^"]+)/i.exec(process.env.VAULT_LINE)?.[1].trim() || process.env.VAULT_ARG || process.argv[2]
 const folder = dropped && resolve(dropped)
 // Two addresses, because the browser keeps the notes of each address apart.
 const port = folder ? 8421 : 8420

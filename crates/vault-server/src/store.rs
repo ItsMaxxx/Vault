@@ -17,7 +17,7 @@ use vault_md::links::{Names, rename_links};
 use vault_md::path::{check_path, free_path, path_key};
 
 use crate::crdt::{Applied, Note, check};
-use crate::folder::{FolderDoc, FolderStore, Hash, OnDisk, Outcome, WriteJob};
+use crate::folder::{FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, WriteJob};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
 const BATCH: usize = 64;
@@ -53,6 +53,9 @@ CREATE TABLE revisions(
     kind TEXT NOT NULL, path TEXT NOT NULL, text TEXT NOT NULL
 ) STRICT;
 CREATE INDEX revisions_doc ON revisions(doc_id, id);
+CREATE TABLE kept(
+    name BLOB PRIMARY KEY, doc_id BLOB NOT NULL REFERENCES docs(id), path TEXT NOT NULL, hash BLOB NOT NULL, state BLOB NOT NULL
+) STRICT;
 INSERT INTO meta VALUES ('schema', 1), ('seq', 0);
 ";
 
@@ -196,6 +199,14 @@ impl Store {
         }
         self.db.execute_batch("RELEASE job")?;
         result
+    }
+
+    /// Example notes are open to the whole network. A database stays what it was at its first start.
+    pub fn open_as(&mut self, demo: bool) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO meta VALUES ('demo', ?)", [demo])?;
+        let was: bool = self.db.query_row("SELECT value FROM meta WHERE key = 'demo'", [], |r| r.get(0))?;
+        ensure!(was == demo, "In diesem Ordner für --state liegen Daten der jeweils anderen Art (eigene Notizen oder Beispielnotizen).");
+        Ok(())
     }
 
     // ---- messages
@@ -609,15 +620,42 @@ impl Store {
         let disk = "SELECT disk_path, disk_seq FROM docs WHERE id = ? AND disk_path IS NOT NULL";
         let (path, seq): (String, Option<i64>) = self.db.query_row(disk, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         self.db.execute("UPDATE docs SET bom = ?, crlf = ? WHERE id = ?", params![file.bom, file.crlf, id])?;
-        let state = self.late(id, &self.base(id)?, file)?;
+        let base: Vec<u8> = self.db.query_row("SELECT disk_state FROM docs WHERE id = ?", [id], |r| r.get(0))?;
+        let state = self.merge_file(id, &base, file)?;
         self.set_disk(id, &path, hash, seq, &state)
     }
 
-    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
-        Ok(self.db.query_row("SELECT disk_state FROM docs WHERE id = ?", [id], |r| r.get(0))?)
+    fn disk_text(&self, id: Uuid) -> Result<String> {
+        let state: Vec<u8> = self.db.query_row("SELECT disk_state FROM docs WHERE id = ?", [id], |r| r.get(0))?;
+        Ok(Note::load(&state)?.text())
     }
 
-    fn late(&mut self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
+    fn keep_file(&self, id: Uuid) -> Result<Kept> {
+        let copy = "INSERT INTO kept SELECT ?, id, disk_path, disk_hash, disk_state FROM docs WHERE id = ? AND disk_path IS NOT NULL
+                    RETURNING name, path, hash, length(state)";
+        Ok(self.db.query_row(copy, [Uuid::now_v7(), id], kept)?)
+    }
+
+    fn kept(&self) -> Result<Vec<Kept>> {
+        let mut query = self.db.prepare("SELECT name, path, hash, length(state) FROM kept ORDER BY name")?;
+        Ok(query.query_map([], kept)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn late(&mut self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
+        let query = "SELECT doc_id, state FROM kept WHERE name = ?";
+        let (id, base): (Uuid, Vec<u8>) = self.db.query_row(query, [name], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let state = self.merge_file(id, &base, file)?;
+        self.db.execute("UPDATE kept SET hash = ?, state = ? WHERE name = ?", params![hash, state, name])?;
+        Ok(())
+    }
+
+    fn release(&self, name: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM kept WHERE name = ?", [name])?;
+        Ok(())
+    }
+
+    /// Changes the note as somebody would who had this older state and made it into the file. Returns the state of the file.
+    fn merge_file(&mut self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
         let mut row = self.row(id)?.context("a note is missing")?;
         let folder = Note::load(base)?;
         let update = folder.edit(&file.text);
@@ -729,12 +767,21 @@ impl FolderStore for Handle {
         let file = file.clone();
         self.wait(move |s| s.changed(id, &file, hash))
     }
-    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
-        self.wait(move |s| s.base(id))
+    fn disk_text(&self, id: Uuid) -> Result<String> {
+        self.wait(move |s| s.disk_text(id))
     }
-    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
-        let (base, file) = (base.to_owned(), file.clone());
-        self.wait(move |s| s.late(id, &base, &file))
+    fn keep(&self, id: Uuid) -> Result<Kept> {
+        self.wait(move |s| s.keep_file(id))
+    }
+    fn kept(&self) -> Result<Vec<Kept>> {
+        self.wait(|s| s.kept())
+    }
+    fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
+        let file = file.clone();
+        self.wait(move |s| s.late(name, &file, hash))
+    }
+    fn release(&self, name: Uuid) -> Result<()> {
+        self.wait(move |s| s.release(name))
     }
     fn moved(&self, id: Uuid, path: &str) -> Result<Outcome> {
         let path = path.to_owned();
@@ -776,6 +823,10 @@ impl FolderStore for Handle {
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+fn kept(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
+    Ok(Kept { name: row.get(0)?, path: row.get(1)?, hash: row.get(2)?, size: row.get::<_, i64>(3)? as usize })
 }
 
 fn free(wanted: &str, taken: &HashSet<String>) -> String {
@@ -879,6 +930,15 @@ mod tests {
         together(&mut store, (0..4).map(|n| job(move |s| s.create(2, Uuid::now_v7(), &format!("{n}.md"))).0).collect());
         assert!(slow.try_recv().is_ok() && slow.try_recv().is_ok() && slow.try_recv().is_err());
         assert_eq!(std::iter::from_fn(|| fast.try_recv().ok()).count(), 4);
+    }
+
+    #[test]
+    fn a_database_with_own_notes_is_never_opened_as_example() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, demo) in [("a.db", false), ("b.db", true)] {
+            let mut store = Store::open(&dir.path().join(file)).unwrap();
+            assert!(store.open_as(demo).is_ok() && store.open_as(!demo).is_err() && store.open_as(demo).is_ok());
+        }
     }
 
     #[test]

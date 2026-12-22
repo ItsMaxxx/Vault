@@ -51,6 +51,13 @@ test('a folder dropped on Start.cmd may have any name', () => {
   const names = ['Notizen', 'Meine Notizen', 'Notizen&ver', 'Öl^b(c)', '100%PATH%', 'Hallo!Du!', 'Tee & (Kaffee) ^ 5% !x!']
   for (const name of names) expect(drop(folder(name, name))).not.toContain('Microsoft Windows')
   expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))
+  // From an open window only the parameter holds the folder.
+  writeFileSync(join(dir, 'Fenster.cmd'), '@call "%~dp0Start.cmd" "%~dp0Von Hand & so"\r\n')
+  spawnSync('cmd.exe', ['/c', join(dir, 'Fenster.cmd')], { env: { ...env, x: folder('Von Hand & so', 'Von Hand') }, input: '', windowsHide: true })
+  names.push('Von Hand & so')
+  expect(copies()['Von Hand & so']).toEqual(['Von Hand.md'])
+  rmSync(join(dir, 'daten/kopien/Von Hand & so'), { recursive: true })
+  names.pop()
   // A double click opens the example notes and copies nothing.
   drop('')
   expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))

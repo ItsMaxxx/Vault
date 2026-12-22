@@ -71,6 +71,8 @@ struct Db {
     vault: Uuid,
     seq: u64,
     docs: BTreeMap<Uuid, Doc>,
+    /// The note, the hash and the file as the note knows it.
+    kept: BTreeMap<Uuid, (Uuid, Synced)>,
     problems: Vec<String>,
     /// The next call that takes in a file fails.
     broken: bool,
@@ -127,6 +129,11 @@ impl Db {
         let seq = self.next();
         let doc = self.docs.get_mut(&id).unwrap();
         (doc.deleted, doc.seq) = (true, seq);
+    }
+
+    fn kept(&self, name: Uuid) -> Kept {
+        let disk = &self.kept[&name].1;
+        Kept { name, path: disk.path.clone(), hash: disk.hash, size: disk.file.text.len() }
     }
 
     /// A note without a file at this path gets another one.
@@ -225,15 +232,37 @@ impl FolderStore for Store {
         })
     }
 
-    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
-        Ok(lock(&self.0).docs[&id].disk.as_ref().unwrap().file.encode())
+    fn disk_text(&self, id: Uuid) -> Result<String> {
+        Ok(lock(&self.0).docs[&id].disk.as_ref().unwrap().file.text.clone())
     }
 
-    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
+    fn keep(&self, id: Uuid) -> Result<Kept> {
         self.commit(|db| {
-            let text = merge(&TextFile::decode(base).unwrap().text, &db.docs[&id].file.text, &file.text);
+            let (name, disk) = (Uuid::now_v7(), db.docs[&id].disk.clone().unwrap());
+            db.kept.insert(name, (id, disk));
+            Ok(db.kept(name))
+        })
+    }
+
+    fn kept(&self) -> Result<Vec<Kept>> {
+        let db = lock(&self.0);
+        Ok(db.kept.keys().map(|name| db.kept(*name)).collect())
+    }
+
+    fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
+        self.commit(|db| {
+            let (id, base) = db.kept[&name].clone();
+            let text = merge(&base.file.text, &db.docs[&id].file.text, &file.text);
             db.edit(id, text);
-            Ok(file.encode())
+            db.kept.insert(name, (id, Synced { file: file.clone(), hash, ..base }));
+            Ok(())
+        })
+    }
+
+    fn release(&self, name: Uuid) -> Result<()> {
+        self.commit(|db| {
+            db.kept.remove(&name);
+            Ok(())
         })
     }
 
@@ -718,6 +747,138 @@ fn a_program_that_still_writes_into_a_replaced_file_loses_nothing() {
     assert_eq!(fs::read_dir(w.file(".vault/tmp")).unwrap().count(), 0, "after an hour nobody needs the old files");
 }
 
+fn append(w: &World, path: &str) -> File {
+    File::options().append(true).open(w.file(path)).unwrap()
+}
+
+#[test]
+fn a_program_that_never_pauses_loses_nothing() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let mut program = append(&w, "a.md");
+    w.app_add(w.id("a.md"), "app");
+    for n in 0..FULL_CHECK + 10 {
+        w.pass(1);
+        writeln!(program, "Messung {n}").unwrap();
+    }
+    w.pass(3);
+    let text = &w.notes()["a.md"];
+    assert!((0..FULL_CHECK + 10).all(|n| text.contains(&format!("Messung {n}\n"))) && text.contains("app\n"));
+}
+
+#[test]
+fn a_restart_does_not_forget_replaced_files() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let mut program = append(&w, "a.md");
+    w.app_add(w.id("a.md"), "app");
+    w.pass(2);
+    program.write_all(b"danach\n").unwrap();
+    w.start();
+    w.pass(3);
+    program.write_all(b"noch etwas\n").unwrap();
+    w.pass(3);
+    w.expect(&[("a.md", "eins\napp\ndanach\nnoch etwas\n")]);
+}
+
+#[test]
+fn many_versions_of_a_large_note_do_not_push_out_an_open_file() {
+    let mut w = World::new(&[("a.md", &"0123456789 Zeile\n".repeat(55_000))]);
+    let mut program = append(&w, "a.md");
+    std::thread::sleep(Duration::from_millis(300));
+    for n in 0..70 {
+        w.app_add(w.id("a.md"), &format!("app {n}"));
+        w.pass(1);
+    }
+    assert!(w.folder.as_ref().unwrap().former.len() < 60);
+    program.write_all(b"danach\n").unwrap();
+    w.pass(3);
+    assert!(w.notes()["a.md"].ends_with("danach\n"));
+}
+
+/// Many programs save by writing a new file and renaming it over the old one.
+#[test]
+fn a_note_saved_by_replacing_and_renamed_at_once_stays_the_same() {
+    let mut w = World::new(&[("a.md", "eins zwei drei\n"), ("b.md", "etwas ganz anderes\n"), ("c.md", "fort\n")]);
+    w.pass(2);
+    let ids = ["a.md", "b.md"].map(|path| w.id(path));
+    for (path, new, text) in [("a.md", "neu a.md", "eins zwei drei\nvier\n"), ("b.md", "neu b.md", "etwas ganz anderes hier\n")] {
+        w.put("speichern.tmp", text);
+        w.mv("speichern.tmp", path);
+        w.mv(path, new);
+    }
+    w.rm("c.md");
+    w.put("neu.md", "hat mit nichts zu tun\n");
+    w.app_add(ids[0], "app");
+    w.pass(4);
+    assert_eq!(ids, [w.id("neu a.md"), w.id("neu b.md")]);
+    w.expect(&[
+        ("neu a.md", "eins zwei drei\napp\nvier\n"),
+        ("neu b.md", "etwas ganz anderes hier\n"),
+        ("neu.md", "hat mit nichts zu tun\n"),
+    ]);
+}
+
+#[test]
+fn files_with_the_same_size_and_time_that_trade_places_are_noticed() {
+    let mut w = World::new(&[("a.md", "eins\n"), ("b.md", "zwei\n")]);
+    let time = fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    for path in ["a.md", "b.md"] {
+        File::options().write(true).open(w.file(path)).unwrap().set_times(time).unwrap();
+    }
+    w.pass(3);
+    for (from, to) in [("a.md", "c"), ("b.md", "a.md"), ("c", "b.md")] {
+        w.mv(from, to);
+    }
+    w.app_add(w.id("a.md"), "app");
+    w.pass(5);
+    assert_eq!(w.files()["a.md"], "app\nzwei\n");
+    assert_eq!(w.notes()["a.md"], w.files()["a.md"]);
+}
+
+/// The name still belongs to the other note, although it is spelled differently now.
+#[test]
+fn a_file_that_takes_the_place_of_another_one() {
+    let mut w = World::new(&[("a.md", "eins\n"), ("b.md", "zwei\n")]);
+    w.pass(2);
+    let id = w.id("b.md");
+    w.rm("b.md");
+    w.mv("a.md", "B.md");
+    w.pass(5);
+    assert_eq!(w.id("B.md"), id);
+    w.expect(&[("B.md", "eins\n")]);
+    w.expect_no_problem();
+}
+
+/// The list of a Windows folder shows the size that a file had when it was last closed.
+#[test]
+fn an_open_program_is_noticed() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    w.pass(2);
+    let mut program = append(&w, "a.md");
+    program.write_all(b"zwei\n").unwrap();
+    w.pass(3);
+    assert_eq!(w.notes()["a.md"], "eins\nzwei\n");
+}
+
+#[test]
+fn a_file_moved_just_before_it_is_replaced_is_not_doubled() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    w.pass(2);
+    let id = w.id("a.md");
+    w.app_add(id, "app");
+    let (from, to, db) = (w.file("a.md"), w.file("b.md"), w.db.clone());
+    HOOK.set(Some(Box::new(move || {
+        // The old file has been announced, the write has begun.
+        if lock(&db).docs[&id].writing.is_some() && from.exists() {
+            fs::rename(&from, &to).unwrap();
+        }
+    })));
+    w.pass(1);
+    HOOK.set(None);
+    w.pass(4);
+    assert_eq!(w.id("b.md"), id);
+    w.expect(&[("b.md", "eins\napp\n")]);
+}
+
 #[test]
 fn a_note_deleted_while_a_program_writes_into_its_file_comes_back() {
     let mut w = World::new(&[("a.md", "eins\n")]);
@@ -1183,8 +1344,8 @@ fn a_missing_temporary_file_does_not_prove_the_write() {
         if !new {
             w.app_add(id, "app");
         }
-        // After writing the temporary file and noting it.
-        crash_after(3);
+        // After writing the temporary file and noting it. A file that is there is announced as kept in between.
+        crash_after(if new { 3 } else { 4 });
         assert!(!survives(|| w.pass(1)));
         HOOK.set(None);
         assert!(w.db().docs[&id].writing.is_some());
@@ -1229,7 +1390,7 @@ fn an_edit_during_the_write_is_kept() {
 #[test]
 fn an_edit_between_check_and_write_is_kept() {
     // In the last step the old file has already been put aside, and the edit goes into it.
-    for step in 1..=4 {
+    for step in 1..=5 {
         let mut w = World::new(&[("a.md", "eins\n")]);
         let id = w.id("a.md");
         w.app_add(id, "app");
@@ -1242,7 +1403,7 @@ fn an_edit_between_check_and_write_is_kept() {
         })));
         w.pass(1);
         HOOK.set(None);
-        assert_eq!(fs::read_to_string(w.file("a.md")).unwrap(), if step < 4 { "eins\naussen\n" } else { "eins\napp\n" });
+        assert_eq!(fs::read_to_string(w.file("a.md")).unwrap(), if step < 5 { "eins\naussen\n" } else { "eins\napp\n" });
         w.pass(4);
         w.expect(&[("a.md", "eins\napp\naussen\n")]);
     }
@@ -1374,7 +1535,8 @@ impl Chaos {
 
 /// `CHAOS=5000 cargo test chaos` looks for rarer cases.
 fn seeds() -> std::ops::Range<u64> {
-    0..std::env::var("CHAOS").map_or(60, |n| n.parse().unwrap())
+    let first = std::env::var("FIRST").map_or(0, |n| n.parse().unwrap());
+    first..first + std::env::var("CHAOS").map_or(60, |n| n.parse().unwrap())
 }
 
 #[test]
@@ -1404,11 +1566,6 @@ fn after_any_chaos_folder_and_notes_agree() {
             let alive = survives(|| w.pass(1));
             HOOK.set(None);
             if !alive {
-                // The list of replaced files is only in memory, so what was just written into one of them is lost.
-                for former in &w.folder.as_ref().unwrap().former {
-                    let text = fs::read_to_string(w.file(TEMP).join(&former.name)).unwrap_or_default();
-                    chaos.borrow_mut().drop_lines(&text);
-                }
                 w.start();
             }
         }

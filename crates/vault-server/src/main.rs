@@ -70,6 +70,7 @@ fn run(args: Args) -> Result<()> {
         }
     }
     let store = Handle::open(&state.join("vault.db"))?;
+    store.wait(move |s| s.open_as(demo))?;
     let folder = Folder::open(notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
     let (stop_folder, stopped) = mpsc::channel();
 

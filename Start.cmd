@@ -6,6 +6,8 @@ where cargo >nul 2>nul || goto rust
 rem Steht im Namen des Ordners ein Und-Zeichen, käme als Parameter nur der Anfang an. start.mjs liest deshalb die ganze Zeile.
 rem Am Ende überall exit ohne /b, sonst führt Windows den Rest des Namens als Befehl aus.
 cd /d "%~dp0"
+rem Aus einem offenen Fenster gestartet, steht der Ordner nicht in der Zeile, sondern nur im Parameter.
+set "VAULT_ARG=%~1"
 setlocal EnableDelayedExpansion
 set "VAULT_LINE=!cmdcmdline!"
 node start.mjs

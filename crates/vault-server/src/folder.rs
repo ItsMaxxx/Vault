@@ -52,6 +52,18 @@ pub enum Outcome {
     Taken,
 }
 
+/// A file that we have replaced or deleted. A program that still has it open goes on writing into it.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    /// Its second name, in our folder. Later ones are greater.
+    pub name: Uuid,
+    pub path: String,
+    /// The content that the database knows.
+    pub hash: Hash,
+    /// Bytes that the database needs for it.
+    pub size: usize,
+}
+
 /// Everything the folder needs from the database. Each call is one durable step. An error concerns only this note.
 pub trait FolderStore: Send {
     /// The vault's id, and whether the database already has notes.
@@ -63,10 +75,16 @@ pub trait FolderStore: Send {
     fn found(&self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome>;
     /// A note's file has new content. Brings a deleted note back.
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
-    /// The database state that the note's file belongs to; opaque to the folder.
-    fn base(&self, id: Uuid) -> Result<Vec<u8>>;
-    /// Someone wrote into a file after it was replaced. Changes the note like a change from this older state and returns the new state.
-    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>>;
+    /// The text the note's file last had.
+    fn disk_text(&self, id: Uuid) -> Result<String>;
+    /// The note's file is about to be replaced or deleted. Remembers its state under a new name.
+    fn keep(&self, id: Uuid) -> Result<Kept>;
+    /// The oldest first.
+    fn kept(&self) -> Result<Vec<Kept>>;
+    /// Someone wrote into a file after it was replaced. Changes the note like a change from the state that belongs to this file.
+    fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
+    /// This file is not looked at any more.
+    fn release(&self, name: Uuid) -> Result<()>;
     /// Someone else renamed a note's file. The note gets the new path.
     fn moved(&self, id: Uuid, path: &str) -> Result<Outcome>;
     /// Someone else deleted a note's file. Deletes the note, or only forgets the file if the note has changed since it was written.
@@ -99,7 +117,9 @@ const VANISH_WINDOW: u64 = 300;
 const VANISH_LIMIT: usize = 10;
 
 const TEMP: &str = ".vault/tmp";
-/// An hour of typing in a very large note would otherwise fill memory and disk with its older versions.
+/// For so many rounds a replaced file may keep changing before it is taken in as it is.
+const PATIENCE: u32 = 30;
+/// An hour of typing in a very large note would otherwise fill the disk with its older versions.
 const MAX_FORMER: usize = 50_000_000;
 
 const MAX_NOTE: u64 = 1_000_000;
@@ -134,16 +154,11 @@ struct Seen {
     settled: bool,
 }
 
-/// A file that we have replaced or deleted. A program that still has it open goes on writing into it.
 struct Former {
-    /// Its second name, in our folder.
-    name: String,
-    id: Uuid,
-    path: String,
-    /// The content we know and the database state it belongs to.
-    hash: Hash,
-    base: Vec<u8>,
+    kept: Kept,
     seen: Option<Seen>,
+    /// For how many rounds it has had a content that the database does not know.
+    unread: u32,
     /// The round in which we stop looking at it.
     until: u64,
 }
@@ -181,6 +196,7 @@ impl Folder {
     /// If the database is empty, marks the folder as belonging to it and reads all notes.
     pub fn open(root: impl Into<PathBuf>, store: Box<dyn FolderStore>) -> Result<Folder> {
         let (vault, has_notes) = store.vault()?;
+        let former = store.kept()?.into_iter().map(|kept| Former { kept, seen: None, unread: 0, until: FULL_CHECK }).collect();
         let mut folder = Folder {
             root: root.into(),
             store,
@@ -191,7 +207,7 @@ impl Folder {
             held: HashSet::new(),
             missing: HashMap::new(),
             identities: HashMap::new(),
-            former: Vec::new(),
+            former,
             vanished: Vec::new(),
             problems: BTreeSet::new(),
             told: None,
@@ -289,7 +305,7 @@ impl Folder {
     fn settle_writes(&mut self) -> Result<()> {
         let dir = self.root.join(TEMP);
         real_dir(&dir)?;
-        let mut needed: HashSet<String> = self.former.iter().map(|f| f.name.clone()).collect();
+        let mut needed: HashSet<String> = self.former.iter().map(|f| f.kept.name.to_string()).collect();
         for doc in self.store.docs()? {
             let Some(writing) = doc.writing else { continue };
             // That the temporary file is missing proves nothing while the old file is still there.
@@ -344,7 +360,8 @@ impl Folder {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => dirs.push(path),
                     Ok(kind) if kind.is_file() && name.ends_with(".md") => {
-                        let seen = self.look(&path, entry.metadata(), before.remove(&path));
+                        // Not from the list: there Windows shows the size and time that a file had when it was last closed.
+                        let seen = self.look(&path, fs::metadata(entry.path()), before.remove(&path));
                         self.seen.insert(path, seen);
                     }
                     Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {}
@@ -428,7 +445,10 @@ impl Folder {
             if self.seen.contains_key(&disk.path) || self.blocker(&disk.path).is_some() {
                 continue;
             }
-            let same_file = self.identities.get(&doc.id).and_then(|i| by_identity.get(i));
+            // A name that another note has stays with that note, like when a file is replaced by another one.
+            let foreign =
+                |path: &str| docs.iter().any(|d| d.id != doc.id && d.disk.as_ref().is_some_and(|d| path_key(&d.path) == path_key(path)));
+            let same_file = self.identities.get(&doc.id).and_then(|i| by_identity.get(i)).filter(|p| !foreign(p));
             // Either only its spelling is different, or we were stopped right after renaming it.
             let respelled = by_key.get(&path_key(&disk.path));
             let renamed_by_us = || by_key.get(&path_key(&doc.path)).filter(|_| !doc.deleted);
@@ -447,9 +467,10 @@ impl Folder {
                 same_hash.entry(hash).or_default().1.push(path.clone());
             }
         }
+        let mut pairs = Vec::new();
+        let (mut other_docs, mut other_paths) = (Vec::new(), Vec::new());
         for (mut docs, mut paths) in same_hash.into_values() {
             let name = |path: &str| path_key(path.rsplit('/').next().unwrap_or(path));
-            let mut pairs = Vec::new();
             docs.retain(|(doc, disk)| {
                 let same_name = paths.iter().position(|p| name(p) == name(&disk.path));
                 pairs.extend(same_name.map(|at| (*doc, *disk, paths.remove(at))));
@@ -457,11 +478,29 @@ impl Folder {
             });
             if let ([(doc, disk)], [path]) = (&docs[..], &paths[..]) {
                 pairs.push((doc, disk, path.clone()));
+            } else {
+                other_docs.extend(docs);
+                other_paths.extend(paths);
             }
-            for (doc, disk, path) in pairs {
-                if self.seen[&path].settled {
-                    self.follow(doc, disk, &path);
+        }
+        // Many programs save by replacing the file. If it was also renamed since the last round, only most of its text is the same.
+        if other_docs.len() <= VANISH_LIMIT && other_paths.len() <= VANISH_LIMIT {
+            let mut alike = Vec::new();
+            for (doc, disk) in other_docs.into_iter().filter(|(doc, _)| !doc.deleted) {
+                let Ok(text) = self.store.disk_text(doc.id) else { continue };
+                for path in other_paths.iter().filter(|p| self.seen[*p].settled && self.seen[*p].bad.is_none()) {
+                    if self.read(path).is_ok_and(|(_, file)| file.is_ok_and(|file| mostly_same(&text, &file.text))) {
+                        alike.push((doc, disk, path.clone()));
+                    }
                 }
+            }
+            let only =
+                |(doc, _, path): &&(&FolderDoc, _, String)| alike.iter().filter(|(d, _, p)| d.id == doc.id || p == path).count() == 1;
+            pairs.extend(alike.iter().filter(only).cloned());
+        }
+        for (doc, disk, path) in pairs {
+            if self.seen[&path].settled {
+                self.follow(doc, disk, &path);
             }
         }
         Ok(())
@@ -517,33 +556,66 @@ impl Folder {
         Ok(all_in)
     }
 
-    /// Takes in what was written into files after we had replaced them.
+    /// Takes in what was written into files after we had replaced them. None is given up before everything in it has been read.
     fn read_former_files(&mut self) {
-        while self.former.iter().map(|f| f.base.len()).sum::<usize>() > MAX_FORMER {
-            self.former.remove(0);
-        }
+        let files: HashSet<Identity> = self.seen.values().filter_map(|s| s.identity).collect();
         for mut former in std::mem::take(&mut self.former) {
-            let path = format!("{TEMP}/{}", former.name);
-            let Ok(meta) = fs::symlink_metadata(self.root.join(&path)) else { continue };
-            let seen = self.look(&path, Ok(meta), former.seen.take());
-            if seen.hash != Some(former.hash) {
+            let path = format!("{TEMP}/{}", former.kept.name);
+            let meta = fs::symlink_metadata(self.root.join(&path));
+            if meta.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+                self.release(former);
+                continue;
+            }
+            let first = former.seen.is_none();
+            let seen = self.look(&path, meta, former.seen.take());
+            // It was not replaced after all and is still the file of a note.
+            if first && seen.identity.is_some_and(|i| files.contains(&i)) {
+                self.release(former);
+                continue;
+            }
+            if seen.hash == Some(former.kept.hash) {
+                former.unread = 0;
+            } else {
+                former.unread += 1;
+                let patient = former.unread < PATIENCE;
                 if let Some(why) = seen.bad {
-                    self.problem(&former.path, why);
-                } else if seen.settled
+                    self.problem(&former.kept.path, why);
+                } else if (seen.settled || !patient)
                     && let Ok((Some(hash), Ok(file))) = self.read(&path)
-                    && seen.hash == Some(hash)
+                    && (seen.hash == Some(hash) || !patient)
                 {
-                    match self.store.late(former.id, &former.base, &file) {
-                        Ok(base) => (former.base, former.hash, former.until) = (base, hash, self.rounds + FULL_CHECK),
-                        Err(_) => self.problem(&former.path, NOT_SAVED),
+                    match self.store.late(former.kept.name, &file, hash) {
+                        Ok(()) => (former.kept.hash, former.unread, former.until) = (hash, 0, self.rounds + FULL_CHECK),
+                        Err(_) => self.problem(&former.kept.path, NOT_SAVED),
                     }
                 }
             }
+            let known = seen.hash == Some(former.kept.hash);
             former.seen = Some(seen);
-            if self.rounds < former.until {
+            if known && self.rounds >= former.until {
+                self.release(former);
+            } else {
                 self.former.push(former);
             }
         }
+        while self.former.iter().map(|f| f.kept.size).sum::<usize>() > MAX_FORMER {
+            let known = |f: &Former| f.seen.as_ref().is_some_and(|s| s.hash == Some(f.kept.hash));
+            let candidates = self.former.iter().enumerate().filter(|(_, f)| known(f));
+            let Some((at, _)) = candidates.min_by_key(|(_, f)| f.lifetime()) else { break };
+            let former = self.former.remove(at);
+            if !self.release(former) {
+                break;
+            }
+        }
+    }
+
+    /// The next round removes the file.
+    fn release(&mut self, former: Former) -> bool {
+        let done = self.store.release(former.kept.name).is_ok();
+        if !done {
+            self.former.push(former);
+        }
+        done
     }
 
     fn handle_missing(&mut self, all_in: bool) -> Result<()> {
@@ -603,26 +675,33 @@ impl Folder {
         Ok(())
     }
 
-    /// Gives a file a second name before we replace or delete it. Where that is not possible, it has to go without.
-    fn set_aside(&self, doc: &FolderDoc, disk: &OnDisk) -> Result<Option<Former>> {
-        let name = format!("{}-{}", doc.id, self.rounds);
-        let base = self.store.base(doc.id)?;
-        if fs::hard_link(self.root.join(&disk.path), self.root.join(TEMP).join(&name)).is_err() {
-            return Ok(None);
+    /// Announces that a file will be replaced or deleted. If that does not happen, the next round notices.
+    fn keep(&mut self, id: Uuid) -> Result<Uuid> {
+        let kept = self.store.keep(id)?;
+        let name = kept.name;
+        self.former.push(Former { kept, seen: None, unread: 0, until: self.rounds + FULL_CHECK });
+        Ok(name)
+    }
+
+    /// Gives this file a second name. Where that is not possible, it has to go without. Returns whether the file is still there.
+    fn set_aside(&self, name: Uuid, disk: &OnDisk) -> bool {
+        match fs::hard_link(self.root.join(&disk.path), self.temp(name)) {
+            Ok(()) => step(),
+            Err(e) => return e.kind() != ErrorKind::NotFound,
         }
-        step();
-        let (path, hash, until) = (doc.path.clone(), disk.hash, self.rounds + FULL_CHECK);
-        Ok(Some(Former { name, id: doc.id, path, hash, base, seen: None, until }))
+        true
     }
 
     fn delete_file(&mut self, doc: &FolderDoc) -> Result<()> {
         if let Some(disk) = &doc.disk
-            && self.intact(disk)?
+            && self.untouched(&disk.path, Some(disk))?
         {
             let file = self.root.join(&disk.path);
-            let former = self.set_aside(doc, disk)?;
+            let name = self.keep(doc.id)?;
+            if !self.untouched(&disk.path, Some(disk))? || !self.set_aside(name, disk) {
+                return Ok(());
+            }
             fs::remove_file(&file)?;
-            self.former.extend(former);
             step();
             sync_parent(&file)?;
             self.store.forget_file(doc.id)?;
@@ -655,6 +734,10 @@ impl Folder {
         }
         // Asked twice: here to avoid pointless writes, below because writing takes time.
         if !self.untouched(&doc.path, disk.as_ref())? {
+            // The scan may have missed it, because size and time are still the same. Then the next one has to read the file.
+            if self.seen.get(&doc.path).is_some_and(|s| disk.as_ref().is_some_and(|d| s.hash == Some(d.hash))) {
+                self.seen.remove(&doc.path);
+            }
             return Ok(());
         }
         let Some(job) = self.store.next_write(doc.id)? else { return Ok(()) };
@@ -666,23 +749,22 @@ impl Folder {
             let created = fs::metadata(&target)?.created()?;
             File::options().write(true).open(&temp)?.set_times(fs::FileTimes::new().set_created(created))?;
         }
+        let old = disk.as_ref().map(|disk| anyhow::Ok((self.keep(doc.id)?, disk))).transpose()?;
         self.store.begin_write(doc.id, &doc.path, &job)?;
-        let mut former = None;
+        // From here on only the disk is asked, so that nobody else has much time to come in between.
         let renamed = (|| {
-            let untouched = self.untouched(&doc.path, disk.as_ref())?;
+            let untouched = self.untouched(&doc.path, disk.as_ref())? && old.is_none_or(|(name, disk)| self.set_aside(name, disk));
             if untouched {
-                former = disk.as_ref().map_or(Ok(None), |disk| self.set_aside(doc, disk))?;
                 fs::rename(&temp, &target)?;
             }
             anyhow::Ok(untouched)
         })();
         if !matches!(renamed, Ok(true)) {
-            // The next round removes the temporary file and the second name.
+            // The next round removes the temporary file.
             self.store.abort_write(doc.id)?;
             renamed?;
             return Ok(());
         }
-        self.former.extend(former);
         self.identities.extend(identity(&target).map(|i| (doc.id, i)));
         step();
         sync_parent(&temp)?;
@@ -767,6 +849,33 @@ impl Folder {
         }
         Ok(true)
     }
+}
+
+impl Former {
+    /// How long it was the file of its note. Programs open a file while they can see it, so one that was there for long is more likely to be
+    /// open somewhere than one of the many versions that typing leaves behind. One that was written to later counts most.
+    fn lifetime(&self) -> Duration {
+        let (seconds, nanos) = self.kept.name.get_timestamp().map_or((0, 0), |t| t.to_unix());
+        let replaced = SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
+        let written = self.seen.as_ref().and_then(|s| s.modified);
+        written.and_then(|written| replaced.duration_since(written).ok()).unwrap_or(Duration::MAX)
+    }
+}
+
+/// Whether two texts share more than half of their words.
+fn mostly_same(a: &str, b: &str) -> bool {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for word in a.split_inclusive(char::is_whitespace) {
+        *count.entry(word).or_default() += 1;
+    }
+    let mut common = 0;
+    for word in b.split_inclusive(char::is_whitespace) {
+        if let Some(left) = count.get_mut(word).filter(|left| **left > 0) {
+            *left -= 1;
+            common += word.len();
+        }
+    }
+    4 * common > a.len() + b.len()
 }
 
 /// Like `Path::try_exists`, but a link counts as itself.

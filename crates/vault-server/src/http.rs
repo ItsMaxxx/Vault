@@ -30,8 +30,8 @@ const PONG: &str = r#"{"t":"pong"}"#;
 const PING: Duration = Duration::from_secs(25);
 /// A device that takes nothing for this long is gone.
 const SEND_TIME: Duration = Duration::from_secs(60);
-/// Messages waiting for one device.
-const QUEUE: usize = 1024;
+/// Messages waiting for one device. Renaming a note sends one for every note that links to it.
+const QUEUE: usize = 100_000;
 /// Longer payloads are sent in pieces, or a slow line would give no sign of life for too long.
 const PIECE: usize = 16_000;
 

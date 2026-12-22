@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 use vault_server::crdt::{Applied, Note};
+use vault_server::folder::FolderStore;
 
 fn ack_seq(message: In) -> u64 {
     u64::from_be_bytes(message.frame(ACK).1.try_into().unwrap())
@@ -172,6 +173,35 @@ async fn renaming_adapts_links_everywhere() {
     assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[0]["id"])).await, "Heute [[Tee]] 🍵");
 
     assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
+}
+
+/// Every changed note is a message of its own.
+#[tokio::test]
+async fn renaming_a_note_with_thousands_of_links_is_answered() {
+    let server = server(false).await;
+    let hash = [0; 32];
+    let note = |text: String| vault_md::file::TextFile { text, bom: false, crlf: false };
+    let mut device = server.device().await;
+    let store = server.store.clone();
+    tokio::task::spawn_blocking(move || {
+        store.found("Ziel.md", &note("x".into()), hash).unwrap();
+        for n in 0..3000 {
+            store.found(&format!("{n}.md"), &note("[[Ziel]]".into()), hash).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let id = device.next().await.json()["id"].clone();
+    device.json(json!({ "t": "rename", "id": id, "path": "Neu.md", "re": 1 })).await;
+    let mut changed = 0;
+    loop {
+        match device.next().await {
+            In::Json(m) if m["re"] == 1 => break,
+            In::Json(_) => {}
+            In::Frame { .. } => changed += 1,
+        }
+    }
+    assert_eq!(changed, 3000);
 }
 
 #[tokio::test]
