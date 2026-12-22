@@ -9,15 +9,16 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{self, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{get, get_service};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -61,7 +62,7 @@ pub async fn serve(listener: TcpListener, store: Handle, web: &Path, any_ip: boo
         .route("/api/v1/revisions/{rev}", get(revision))
         .route("/api/v1/trash", get(trash))
         .route("/api/v1/health", get(health))
-        .fallback_service(ServeDir::new(web))
+        .fallback_service(get_service(ServeDir::new(web)).layer(CompressionLayer::new()))
         .layer(middleware::from_fn(move |request, next| guard(any_ip, request, next)))
         .with_state(store);
     Ok(axum::serve(listener, router).await?)
@@ -76,8 +77,15 @@ async fn guard(any_ip: bool, request: Request, next: Next) -> Response {
     };
     // Names in `assets` contain a hash of the content. Everything else must be asked for again, or updates would never arrive.
     let cache = if assets && response.status().is_success() { "public, max-age=31536000, immutable" } else { "no-cache" };
-    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(cache));
-    response.headers_mut().insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
+    for (name, value) in [
+        (CACHE_CONTROL, cache),
+        (CONTENT_SECURITY_POLICY, POLICY),
+        // A foreign website could otherwise load a note as a script.
+        (HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        response.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
     response
 }
 

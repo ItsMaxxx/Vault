@@ -107,7 +107,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
 - `GET /api/v1/revisions/{rev}`: der Text, sonst 404
 - `GET /api/v1/trash`: `[{"id","path","at"}]`
 - `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503
-- sonst die Website, Unbekanntes ergibt 404. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an.
+- sonst die Website, Unbekanntes ergibt 404. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an. Die Dateien der Website gehen mit gzip hinaus, wenn der Browser das kann.
 
 ## Gerät
 
@@ -172,6 +172,7 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 - Mit `--demo` lauscht er im ganzen WLAN, und `Host` darf auch eine andere IP-Adresse sein. Dann benutzt er nur seinen eigenen Ordner mit Beispielnotizen; `--notes` ist dabei verboten.
 - Mit `--container` lauscht er auf allen Adressen des Containers, `Host` bleibt streng. Das steht nur im Dockerfile; die Compose-Datei veröffentlicht den Port nur auf `127.0.0.1`.
 - Beim WebSocket muss `Origin` zu `Host` passen und darf nicht fehlen. Sonst könnte jede fremde Website im selben Browser mitlesen.
+- Jede Antwort trägt `Cross-Origin-Resource-Policy: same-origin` und `X-Content-Type-Options: nosniff`. Sonst könnte eine fremde Website eine Fassung aus dem Verlauf als Skript laden und so lesen, was darin steht.
 - Kein Vite-Proxy zum Server: Er würde die Notizen ins WLAN tragen. Die Website kommt immer vom Rust-Server.
 - `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
 - Notizinhalte, Titel und Pfade stehen nie in der Ausgabe des Servers.

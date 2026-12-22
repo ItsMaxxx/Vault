@@ -389,7 +389,12 @@ async fn foreign_websites_are_refused() {
 #[tokio::test]
 async fn the_website_is_served_with_its_headers() {
     let server = server(false).await;
-    let policy = "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n";
+    // The last two keep a foreign website from loading notes as a script.
+    let always = [
+        "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n",
+        "cross-origin-resource-policy: same-origin\r\n",
+        "x-content-type-options: nosniff\r\n",
+    ];
     for (path, status, cache) in [
         ("/", 200, "no-cache"),
         ("/index.html", 200, "no-cache"),
@@ -403,7 +408,9 @@ async fn the_website_is_served_with_its_headers() {
     ] {
         let (got, head, _) = http(server.port, "localhost", path).await;
         assert_eq!(got, status, "{path}");
-        assert!(format!("{head}\r\n").contains(policy), "{head}");
+        assert!(always.iter().all(|header| format!("{head}\r\n").contains(header)), "{path}: {head}");
         assert!(format!("{head}\r\n").contains(&format!("cache-control: {cache}\r\n")), "{path}: {head}");
     }
+    let (_, head, _) = http(server.port, "localhost\r\nAccept-Encoding: gzip", "/assets/app-1a2b.js").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
 }
