@@ -8,11 +8,14 @@ import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
 import { findNote, getNote } from './notes'
-import { findSection, sectionOnly, visibleRange } from './section'
+import { findSection, Range, sectionOnly, visibleRange } from './section'
 import { onNames } from './sync'
 
 export type Mode = 'inline' | 'sheet'
 export const settings: { mode: Mode; openSheet: (target: string) => void; tooLarge: () => void } = { mode: 'inline', openSheet: () => {}, tooLarge: () => {} }
+
+// With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
+;(EditorView as unknown as { EDIT_CONTEXT: boolean }).EDIT_CONTEXT = false
 
 /** All open editors with the text they show, so the page can check that they agree. */
 export const live = new Map<EditorView, Y.Text>()
@@ -39,6 +42,14 @@ function history(place: string, text: Y.Text) {
   return h
 }
 
+/** When the work that is running now began to build embeds. */
+let begun = 0
+/** Embeds of very large notes take long. After a while the others wait, so that the page can answer in between. */
+function busy() {
+  if (!begun) { begun = performance.now(); setTimeout(() => { begun = 0 }) }
+  return performance.now() - begun > 300
+}
+
 const heights = new Map<string, number>()
 const cleanups = new WeakMap<HTMLElement, () => void>()
 
@@ -63,10 +74,13 @@ class EmbedWidget extends WidgetType {
     let text: Y.Text | undefined
     let watched: Y.Text | undefined
 
+    let timer = 0
+    const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
     // Runs again when notes come, go or are renamed, and while a section is missing also when the text changes.
     const show = () => {
       const now = getNote(name)
       if (view && now === text) return
+      if (busy()) return later()
       if (view) destroyEditor(view)
       view = undefined
       watched?.unobserve(later)
@@ -81,18 +95,24 @@ class EmbedWidget extends WidgetType {
       const readOnly = settings.mode === 'sheet'
       dom.className = problem ? 'embed embed-message' : readOnly ? 'embed tap' : 'embed'
       dom.textContent = problem
+      if (readOnly && !problem) { dom.role = 'button'; dom.ariaLabel = `${this.target} öffnen` }
+      else dom.role = dom.ariaLabel = null
       if (problem) (watched = text)?.observe(later)
       else view = createEditor({
         parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
-        extra: [range ? sectionOnly(range, anchor) : [], leaveEmbed(host, dom)]
+        section: range ? { ...range, anchor } : undefined, extra: leaveEmbed(host, dom)
       })
     }
-    let timer = 0
-    const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
     show()
     onNames.add(show)
+    let height = 0
     const ro = new ResizeObserver(() => {
-      if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
+      // Grown above the screen, by an edit elsewhere: what is being read stays where it is.
+      if (height && this.trail.length === 1 && dom.getBoundingClientRect().bottom < 0) {
+        (dom.closest('dialog') ?? document.scrollingElement!).scrollBy(0, dom.offsetHeight - height)
+      }
+      height = dom.offsetHeight
+      if (height) heights.set(this.place, height)
       host.requestMeasure()
     })
     ro.observe(dom)
@@ -112,14 +132,19 @@ class EmbedWidget extends WidgetType {
 function embedDecorations(state: EditorState, page: string, trail: Y.Text[]): DecorationSet {
   const found = []
   const seen = new Map<string, number>()
-  for (let n = 1; n <= state.doc.lines; n++) {
-    const line = state.doc.line(n)
-    const target = EMBED.exec(line.text)?.[1].trim()
-    if (!target) continue
-    const count = seen.get(target) ?? 0
-    seen.set(target, count + 1)
-    found.push(Decoration.line({ class: 'embed-line' }).range(line.from))
-    found.push(Decoration.widget({ widget: new EmbedWidget(target, `${page}>${target}*${count}`, trail), block: true, side: 1 }).range(line.to))
+  const shown = state.field(visibleRange, false) ?? { from: 0, to: state.doc.length }
+  const first = state.doc.lineAt(shown.from)
+  let from = first.from
+  for (const text of state.doc.iterLines(first.number, state.doc.lineAt(shown.to).number + 1)) {
+    const to = from + text.length
+    const target = EMBED.exec(text)?.[1].trim()
+    if (target) {
+      const count = seen.get(target) ?? 0
+      seen.set(target, count + 1)
+      found.push(Decoration.line({ class: 'embed-line' }).range(from))
+      found.push(Decoration.widget({ widget: new EmbedWidget(target, `${page}>${target}*${count}`, trail), block: true, side: 1 }).range(to))
+    }
+    from = to + 1
   }
   return Decoration.set(found, true)
 }
@@ -131,7 +156,7 @@ const embeds = (page: string, trail: Y.Text[]) => StateField.define<DecorationSe
 })
 
 /** Moves the cursor into another editor. Chrome on Android puts it at the start unless it is there before the focus. */
-function focusAt(view: EditorView, pos: number) {
+export function focusAt(view: EditorView, pos: number) {
   view.dispatch({ selection: { anchor: pos }, scrollIntoView: true })
   const at = view.domAtPos(pos)
   getSelection()?.collapse(at.node, at.offset)
@@ -182,6 +207,8 @@ export interface EditorOptions {
   place: string
   trail?: Y.Text[]
   readOnly?: boolean
+  /** Shows only this part of the note. */
+  section?: Range & { anchor: string }
   extra?: Extension
 }
 
@@ -191,13 +218,18 @@ export function createEditor(o: EditorOptions): EditorView {
     parent: o.parent,
     state: EditorState.create({
       doc: o.text.toString(),
+      // In the hidden part, typing would do nothing or break the heading.
+      selection: { anchor: o.section?.to ?? 0 },
       extensions: [
+        o.section ? sectionOnly(o.section, o.section.anchor) : [],
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
         keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
         markdown({ base: markdownLanguage }),
         look,
         EditorView.lineWrapping,
+        // The bar stays at the top and covers what is behind it.
+        EditorView.scrollMargins.of(view => ({ top: (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar')!).clientHeight })),
         // CodeMirror turns all writing aids off by default.
         EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],

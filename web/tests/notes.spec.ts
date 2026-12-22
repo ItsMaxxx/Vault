@@ -1,8 +1,8 @@
 import { Page } from '@playwright/test'
-import { cp, mkdir, writeFile } from 'node:fs/promises'
+import { cp } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, Server, test } from './fixture'
-import { create, device, editor, has, openAt, openNote, saved, status, text, type } from './page'
+import { expect, test } from './fixture'
+import { create, device, editor, has, keyboard, openAt, openNote, reveal, saved, status, text, type, wire, write, writeLargePage } from './page'
 
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`)
 const toast = (page: Page) => page.locator('#toast')
@@ -10,10 +10,6 @@ async function rename(page: Page, name: string) {
   await page.locator('#rename').click()
   await page.locator('#name-input').fill(name)
   await page.locator('#name-ok').click()
-}
-async function write(server: Server, path: string, content: string) {
-  await mkdir(join(server.notes, path, '..'), { recursive: true })
-  await writeFile(join(server.notes, path), content)
 }
 
 test('names match by file name, by path and by its end', async ({ page, server }) => {
@@ -201,4 +197,176 @@ test('an update replaces all files together', async ({ page, server }) => {
   await page.reload()
   expect(await version()).toBe(true)
   await openNote(page, 'Koffein')
+})
+
+test('a word being typed stays whole when the note changes elsewhere', async ({ page, browser, server }) => {
+  await server.start()
+  await openAt(page, server, 'Koffein')
+  const other = await device(browser, server, 'Koffein')
+  await editor(page).focus()
+  await page.keyboard.press('Control+End')
+  const { compose, accept } = await keyboard(page)
+  await compose('S', 'Sc', 'Sch')
+  await editor(other).focus()
+  await other.keyboard.press('Control+Home')
+  await other.keyboard.type('Z')
+  await has(page, 'Koffein', 'Z## Kurz')
+  await compose('Schl', 'Schla', 'Schlaf')
+  await accept('Schlaf')
+  await saved(page)
+  expect((await text(page, 'Koffein'))!.split('\n').at(-1)).toMatch(/Schlaf$/)
+  expect((await text(page, 'Koffein'))!.match(/laf/g)).toHaveLength(1)
+})
+
+test('the enter key accepts a name', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await saved(page)
+  await page.locator('#rename').click()
+  await page.locator('#name-input').fill('Umbenannt')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#title')).toHaveText('Umbenannt')
+  if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
+  await page.locator('#new').click()
+  await page.locator('#name-input').fill('Verworfen')
+  await page.getByText('Abbrechen').click()
+  await expect(page.locator('#title')).toHaveText('Umbenannt')
+  await page.locator('#new').click()
+  await page.locator('#name-input').fill('Angelegt')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#title')).toHaveText('Angelegt')
+  expect(await text(page, 'Verworfen')).toBeUndefined()
+})
+
+test('the back button closes what is open and then leads to the place in the previous note', async ({ page, server, isMobile }) => {
+  await writeLargePage(server)
+  await server.start()
+  await openAt(page, server, 'Großtest (78 Embeds)')
+  await saved(page)
+  await reveal(page, '.embed[data-target="Baustein 9"]')
+  await page.evaluate(() => scrollBy(0, 150))
+  await page.waitForTimeout(300)
+  const top = () => page.locator('.embed[data-target="Baustein 9"]').evaluate(e => e.getBoundingClientRect().top)
+  const before = await top()
+  await openNote(page, 'Koffein')
+  if (isMobile) {
+    await page.locator('#menu').click()
+    await page.goBack()
+    await expect(page.locator('#list')).toBeHidden()
+  }
+  await page.locator('#rename').click()
+  await page.goBack()
+  await expect(page.locator('#name')).toBeHidden()
+  await expect(page.locator('#title')).toHaveText('Koffein')
+  await page.goBack()
+  await expect(page.locator('#title')).toHaveText('Großtest (78 Embeds)')
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(5)
+  await page.reload()
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(5)
+  await openNote(page, 'Adenosin')
+  expect(await page.evaluate(() => scrollY)).toBe(0)
+})
+
+for (const where of ['page', 'sheet']) test(`the line that is typed in is not under the bar of the ${where}`, async ({ page, server }) => {
+  await write(server, 'Lang.md', Array.from({ length: 120 }, (_, i) => `Zeile ${i + 1}`).join('\n'))
+  await write(server, 'Hülle.md', '![[Lang]]\n')
+  await server.start()
+  await openAt(page, server, where === 'page' ? 'Lang' : 'Hülle')
+  // The rest of the screen is the keyboard.
+  await page.setViewportSize({ width: 360, height: 430 })
+  await page.selectOption('#mode', 'sheet')
+  if (where === 'sheet') await page.locator('.embed.tap .cm-line').first().click()
+  const scroll = (y: number) => page.evaluate(([where, y]) => (where === 'page' ? document.scrollingElement! : document.querySelector('#sheet')!).scrollBy(0, y as number), [where, y])
+  await scroll(1000)
+  await page.waitForTimeout(200)
+  await page.mouse.click(60, 250)
+  await scroll(900)
+  await page.waitForTimeout(200)
+  await page.keyboard.type('Neu')
+  await page.waitForTimeout(200)
+  const { cursor, bar } = await page.evaluate(where => {
+    const view = [...(window as any).vault.live.keys()].find((v: any) => Boolean(v.dom.closest('#sheet')) === (where === 'sheet'))
+    return { cursor: view.coordsAtPos(view.state.selection.main.head).top, bar: document.querySelector(where === 'sheet' ? '#sheet .bar' : 'header')!.getBoundingClientRect().bottom }
+  }, where)
+  expect(cursor).toBeGreaterThanOrEqual(bar - 1)
+})
+
+test('without network the text stands still while typing', async ({ page, server }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await server.start('dist')
+  await page.goto(server.url)
+  await openNote(page, 'Koffein')
+  await saved(page)
+  await server.kill()
+  await expect(status(page)).toContainText('Keine Verbindung')
+  await editor(page).click()
+  const moved = await page.evaluate(() => {
+    const line = document.querySelector('.cm-line')!, first = line.getBoundingClientRect().top
+    const w = window as any
+    w.moved = 0
+    const look = () => { w.moved = Math.max(w.moved, Math.abs(line.getBoundingClientRect().top - first)); requestAnimationFrame(look) }
+    look()
+  }).then(async () => { await page.keyboard.type('Ein Satz ohne Netz', { delay: 60 }); return page.evaluate(() => (window as any).moved) })
+  await expect(status(page)).toContainText('18 Änderungen')
+  expect(moved).toBe(0)
+})
+
+test('a long name leaves the text of a sheet on the screen', async ({ page, server }) => {
+  const name = 'Zusammenfassung_Grundlagen_der_Schlafforschung_Wintersemester'
+  await write(server, `${name}.md`, 'Text')
+  await write(server, 'Seite.md', `![[${name}]]\n`)
+  await server.start()
+  await openAt(page, server, 'Seite')
+  await page.setViewportSize({ width: 360, height: 780 })
+  await page.selectOption('#mode', 'sheet')
+  await page.locator('.embed.tap').click()
+  expect(await page.locator('#sheet').evaluate(e => e.scrollWidth - e.clientWidth)).toBe(0)
+  await expect(page.locator('#sheet-close')).toBeInViewport({ ratio: 1 })
+})
+
+test('a tap below a short text puts the cursor at its end', async ({ page, server }) => {
+  await write(server, 'Kurz.md', 'Ein Satz.')
+  await server.start()
+  await openAt(page, server, 'Kurz')
+  const { x, y, width } = (await editor(page).boundingBox())!
+  await page.mouse.click(x + width / 2, y + 350)
+  await page.keyboard.type(' Noch einer.')
+  expect(await text(page, 'Kurz')).toBe('Ein Satz. Noch einer.')
+})
+
+test('the chosen way to edit embeds is still chosen after a reload', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await page.selectOption('#mode', 'inline')
+  await page.reload()
+  await expect(page.locator('#mode')).toHaveValue('inline')
+})
+
+test('a deletion whose answer is lost is not called impossible', async ({ page, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  line.fromServer = () => false
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('Einen Moment')
+  await line.cut()
+  await expect(toast(page)).toContainText('siehst du, sobald sie wieder da ist')
+  line.fromServer = () => true
+  await line.join()
+  await expect(page.locator('#editor')).toContainText('gibt es nicht mehr')
+})
+
+test('every button is high enough for a finger', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await saved(page)
+  expect(await page.evaluate(() => [...document.querySelectorAll('button')].filter(b => b.offsetHeight && b.offsetHeight < 38).map(b => b.id))).toEqual([])
+})
+
+test('the page shows that it is loading before its script runs', async ({ page, server }) => {
+  await server.start()
+  await page.route(/\.js$/, () => {})
+  await page.goto(server.url, { waitUntil: 'commit' })
+  await expect(page.locator('#editor')).toHaveText('Vault wird geladen …')
 })

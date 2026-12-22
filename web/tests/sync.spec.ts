@@ -1,11 +1,27 @@
-import { cp, rm } from 'node:fs/promises'
+import { Page } from '@playwright/test'
+import { cp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from './fixture'
 import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake, wire } from './page'
 
-const PULL = 1, PUSH = 2, ACK = 18
+const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, PART = 21
 
 const is = (kind: number) => (m: string | Buffer) => typeof m !== 'string' && m[0] === kind
+
+/** IndexedDB refuses to store anything, only the next edit or everything from now on. */
+const refuse = (page: Page, what: 'next edit' | 'everything') => page.evaluate(what => {
+  const { add, put } = IDBObjectStore.prototype
+  const failing = (original: any) => function (this: IDBObjectStore, ...a: any) {
+    const r = original.apply(this, a)
+    this.transaction.abort()
+    if (what === 'next edit') IDBObjectStore.prototype.add = add
+    return r
+  }
+  IDBObjectStore.prototype.add = failing(add)
+  if (what === 'everything') IDBObjectStore.prototype.put = failing(put)
+}, what)
+/** In one step, unlike typing. */
+const insert = (page: Page, what: string, at = 0) => page.evaluate(([what, at]) => (window as any).vault.getNote('Schlafdruck').insert(at, what), [what, at] as const)
 
 test('changes survive a reload and a restart of the server', async ({ page, server }) => {
   await server.start()
@@ -319,6 +335,291 @@ test('a different database starts fresh and offers what the old one never got', 
   page.on('dialog', d => d.accept())
   await page.getByText('Von diesem Gerät löschen').click()
   await saved(page)
+  // Closing the dialog also goes back in the history, a moment later.
+  await expect.poll(() => page.evaluate(() => history.state)).toBeNull()
   await page.reload()
   await saved(page)
+})
+
+test.describe('a device that cannot store', () => {
+  test('one edit that was not stored comes back from the server', async ({ page, browser, server }) => {
+    await server.start()
+    await openAt(page, server)
+    await saved(page)
+    await refuse(page, 'next edit')
+    await insert(page, 'Einmal ')
+    const other = await device(browser, server)
+    await has(other, 'Schlafdruck', 'Einmal')
+    await expect(status(page)).not.toContainText(/Gerät\b.*nur|geladen/)
+    await page.evaluate(() => navigator.serviceWorker.ready)
+    await server.kill()
+    await page.reload()
+    await has(page, 'Schlafdruck', 'Einmal')
+    await server.start()
+    await wake(page)
+    await wake(other)
+    await saved(other)
+    await insert(other, 'zwischen', 3)
+    await has(page, 'Schlafdruck', 'Einzwischenmal')
+    await saved(page)
+  })
+
+  test('a full storage does not stop the connection', async ({ page, browser, server }) => {
+    await server.start()
+    const line = await wire(page)
+    await openAt(page, server)
+    await saved(page)
+    const other = await device(browser, server)
+    await refuse(page, 'everything')
+    await insert(page, 'Erstens ')
+    await has(other, 'Schlafdruck', 'Erstens')
+    await insert(page, 'Zweitens ')
+    await has(other, 'Schlafdruck', 'Zweitens')
+    await line.cut()
+    await insert(page, 'Drittens ')
+    await line.join()
+    await has(other, 'Schlafdruck', 'Drittens')
+    await insert(other, 'Viertens ')
+    await has(page, 'Schlafdruck', 'Viertens')
+    await expect(status(page)).toHaveText(/^Dieses Gerät kann nichts speichern( · geöffnet in \d+ ms)?$/)
+  })
+
+  test('an edit that is only in memory is sent again after the line broke', async ({ page, browser, server }) => {
+    await server.start()
+    const line = await wire(page)
+    await openAt(page, server)
+    await saved(page)
+    await refuse(page, 'next edit')
+    let lost = 0
+    line.fromPage = m => !(is(PUSH)(m) && ++lost)
+    await insert(page, 'Unterwegs ')
+    await expect.poll(() => lost).toBe(1)
+    await line.cut()
+    line.fromPage = () => true
+    await line.join()
+    await has(await device(browser, server), 'Schlafdruck', 'Unterwegs')
+  })
+
+  test('one failed read while connecting does not end the sync', async ({ page, server }) => {
+    await server.start()
+    const line = await wire(page)
+    await openAt(page, server)
+    await saved(page)
+    await page.evaluate(() => {
+      const original = IDBDatabase.prototype.transaction
+      IDBDatabase.prototype.transaction = function (...a: any) {
+        if (a[0] !== 'meta') return original.apply(this, a)
+        IDBDatabase.prototype.transaction = original
+        throw new DOMException('Connection lost', 'UnknownError')
+      }
+    })
+    await line.cut()
+    await line.join()
+    await saved(page)
+  })
+
+  test('everything is stored again after the browser has closed the database', async ({ page, browser, server }) => {
+    await server.start()
+    await openAt(page, server)
+    await saved(page)
+    const other = await device(browser, server)
+    await page.evaluate(() => navigator.serviceWorker.ready)
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Storage.clearDataForOrigin', { origin: server.url, storageTypes: 'indexeddb' })
+    await insert(page, 'Trotzdem ')
+    await has(other, 'Schlafdruck', 'Trotzdem')
+    await saved(page)
+    await server.kill()
+    await page.reload()
+    await has(page, 'Schlafdruck', 'Trotzdem')
+    await has(page, 'Koffein', 'Kurz')
+  })
+})
+
+test('nothing typed directly before a reload is lost', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  for (let round = 0; round < 3; round++) {
+    await saved(page)
+    // An edit has to wait while IndexedDB is still busy with the answer before it. Then only the question of the browser helps.
+    await page.waitForTimeout(100)
+    const reloaded = page.waitForEvent('load')
+    await page.evaluate(round => {
+      for (let i = 0; i < 30; i++) (window as any).vault.getNote('Schlafdruck').insert(0, `${round}.${i} `)
+      location.reload()
+    }, round)
+    await reloaded
+    await has(page, 'Schlafdruck', Array.from({ length: 30 }, (_, i) => `${round}.${29 - i} `).join(''))
+  }
+})
+
+test('an open window sends what a closed one without connection left behind', async ({ page, context, browser, server }) => {
+  await server.start()
+  await openAt(page, server)
+  const second = await context.newPage()
+  const line = await wire(second)
+  await openAt(second, server)
+  await saved(second)
+  await line.cut()
+  await insert(second, 'Hinterlassen ')
+  await create(second, 'Neue Idee')
+  await stored(second)
+  await second.close()
+  await expect(status(page)).toContainText('2 Änderungen nur auf diesem Gerät')
+  const other = await device(browser, server)
+  await expect.poll(() => text(other, 'Neue Idee'), { timeout: 10_000 }).toBe('')
+  await has(other, 'Schlafdruck', 'Hinterlassen')
+  await saved(page)
+})
+
+test('a note deleted elsewhere disappears from all windows although one is slower', async ({ page, context, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  const second = await context.newPage()
+  await openAt(second, server)
+  await saved(second)
+  const other = await device(browser, server)
+  const late: (string | Buffer)[] = []
+  line.fromServer = m => { late.push(m); return false }
+  await insert(page, 'Zuletzt ')
+  await has(other, 'Schlafdruck', 'Zuletzt')
+  await other.locator('#delete').click()
+  await expect(other.locator('#toast')).toContainText('Papierkorb')
+  await expect(second.locator('#editor')).toContainText('gibt es nicht mehr')
+  line.fromServer = () => true
+  for (const m of late) line.socket!.send(m)
+  await expect(page.locator('#editor')).toContainText('gibt es nicht mehr')
+  await saved(second)
+  await saved(page)
+})
+
+test('a letter typed while a deleted note comes back is not missing', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  const other = await device(browser, server)
+  // Deletion and return arrive together, as when a third device was just typing in the note.
+  let held: string | Buffer | undefined
+  line.fromServer = m => {
+    if (typeof m !== 'string') return true
+    if (m.includes('"gone"')) { held = m; return false }
+    if (held && m.includes('"doc"')) { line.socket!.send(held); held = undefined }
+    return true
+  }
+  await page.evaluate(() => {
+    const view = [...(window as any).vault.live.keys()].find((v: any) => v.dom.parentElement.id === 'editor')
+    const parse = JSON.parse
+    JSON.parse = (...a: [any]) => {
+      const m = parse(...a)
+      if (m.t === 'doc') {
+        JSON.parse = parse
+        setTimeout(() => view.dispatch({ changes: { from: 0, insert: 'Q' }, userEvent: 'input.type' }), 10)
+      }
+      return m
+    }
+  })
+  await other.locator('#delete').click()
+  await other.locator('#toast-action').click()
+  await has(other, 'Schlafdruck', 'Q')
+  await has(page, 'Schlafdruck', 'Q')
+  await saved(page)
+})
+
+test('a refused rename is reported although somebody else types in the note', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  const other = await device(browser, server)
+  let refusal: string | Buffer | undefined
+  line.fromServer = m => !(typeof m === 'string' && m.includes('"refused"') && (refusal = m))
+  await page.locator('#rename').click()
+  await page.locator('#name-input').fill('Koffein')
+  await page.locator('#name-ok').click()
+  await expect.poll(() => refusal).toBeTruthy()
+  await insert(other, 'Dazwischen ')
+  await has(page, 'Schlafdruck', 'Dazwischen')
+  line.socket!.send(refusal!)
+  await expect(page.locator('#toast')).toContainText('gibt es schon')
+})
+
+test('long notes travel in pieces', async ({ page, browser, server }) => {
+  const long = 'Zeile mit Text\n'.repeat(5000)
+  await writeFile(join(server.notes, 'Lang.md'), long)
+  await server.start()
+  const line = await wire(page)
+  const seen = { largest: 0, down: 0, up: 0 }
+  const watch = (way: 'down' | 'up') => (m: string | Buffer) => {
+    if (typeof m !== 'string') seen.largest = Math.max(seen.largest, m.length)
+    if (is(PART)(m)) seen[way]++
+    return true
+  }
+  line.fromServer = watch('down')
+  line.fromPage = watch('up')
+  await openAt(page, server, 'Lang')
+  expect(await text(page, 'Lang')).toBe(long)
+  await insert(page, long)
+  const other = await device(browser, server)
+  await expect.poll(async () => (await text(other, 'Schlafdruck'))?.startsWith(long)).toBe(true)
+  await saved(page)
+  expect(seen).toEqual({ largest: 25 + 16 * 1024, down: 4, up: 4 })
+})
+
+test('an opened note is fetched before all others', async ({ page, server }) => {
+  for (let i = 10; i < 60; i++) await writeFile(join(server.notes, `Blatt ${i}.md`), `Inhalt ${i}`)
+  await server.start()
+  const line = await wire(page)
+  const waiting: (string | Buffer)[] = []
+  const pulls: string[] = []
+  line.fromServer = m => !is(DIFF)(m) || !waiting.push(m)
+  line.fromPage = m => { if (is(PULL)(m)) pulls.push((m as Buffer).subarray(1, 17).toString('hex')); return true }
+  await page.goto(server.url)
+  await expect.poll(() => waiting.length).toBe(20)
+  const ids = await page.locator('#entries a').evaluateAll(all => all.map(a => (a as HTMLAnchorElement).hash.slice(1)))
+  const last = ids.find(id => !pulls.includes(id.replaceAll('-', '')))!
+  await page.locator(`#entries a[href="#${last}"]`).click()
+  await expect(page.locator('#editor')).toHaveText('Wird geladen …')
+  line.socket!.send(waiting.shift()!)
+  await expect.poll(() => pulls.length).toBe(21)
+  expect(pulls.at(-1)).toBe(last.replaceAll('-', ''))
+})
+
+test('a note the server does not accept is kept and not sent again', async ({ page, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  let pushes = 0
+  line.fromPage = m => {
+    if (!is(PUSH)(m)) return true
+    pushes++
+    const id = (m as Buffer).subarray(1, 17).toString('hex').replace(/(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-')
+    line.socket!.send(JSON.stringify({ t: 'refused', id, op: 'push', reason: 'broken' }))
+    return false
+  }
+  await insert(page, 'Eins ')
+  await expect(status(page)).toContainText('1 Notiz nimmt der Server nicht an · 1 Änderung nur auf diesem Gerät')
+  await insert(page, 'Zwei ')
+  await expect(status(page)).toContainText('2 Änderungen nur auf diesem Gerät')
+  await page.waitForTimeout(200)
+  expect(pushes).toBe(1)
+  await page.reload()
+  await has(page, 'Schlafdruck', 'Zwei Eins')
+})
+
+test('the browser is asked once to keep the notes, after the first own edit', async ({ page, server }) => {
+  await page.addInitScript(() => {
+    (window as any).asked = 0
+    navigator.storage.persist = async () => { (window as any).asked++; return true }
+  })
+  await server.start()
+  await openAt(page, server)
+  await saved(page)
+  expect(await page.evaluate(() => (window as any).asked)).toBe(0)
+  await type(page, 'ab')
+  await saved(page)
+  expect(await page.evaluate(() => (window as any).asked)).toBe(1)
 })
