@@ -4,10 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "dev:lan": "vite --host",
     "build": "tsc --noEmit && vite build",
-    "test": "playwright test"
+    "test": "npm run build && vite build --mode test --outDir dist-test && playwright test"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
@@ -22,7 +20,9 @@
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.5",
+    "ws": "^8.23.4"
   }
 }

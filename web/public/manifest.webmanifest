@@ -1,0 +1,14 @@
+{
+  "name": "Vault",
+  "short_name": "Vault",
+  "lang": "de",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1c1e21",
+  "theme_color": "#1c1e21",
+  "icons": [
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

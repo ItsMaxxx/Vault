@@ -1,24 +1,24 @@
-import * as Y from 'yjs'
+import type * as Y from 'yjs'
+import { Note, notes, onNames, textOf } from './sync'
 
-/** Every note is one Y.Doc; all editors showing a note share its text. */
-const files = import.meta.glob('../demo/*.md', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
-const texts = new Map<string, Y.Text>()
+/** Names are equal if they differ only in case or in how accents are composed. */
+export const nameKey = (s: string) => s.normalize('NFC').toLowerCase()
+export const stem = (path: string) => path.replace(/\.md$/i, '')
+export const baseName = (path: string) => stem(path).split('/').pop()!
 
-function add(name: string, content: string) {
-  const text = new Y.Doc().getText('content')
-  text.insert(0, content.replace(/\r\n/g, '\n'))
-  texts.set(name.toLowerCase(), text)
-  names.push(name)
+let byName: Map<string, Note[]> | undefined
+onNames.add(() => { byName = undefined })
+
+/** Finds the note a link means: a name anywhere, or a path or the end of one. The shortest path wins, a full match is always the shortest. */
+export function findNote(target: string): Note | undefined {
+  byName ??= Map.groupBy(notes.values(), n => nameKey(baseName(n.path)))
+  const wanted = nameKey(stem(target.trim()))
+  return byName.get(wanted.split('/').pop()!)
+    ?.filter(n => `/${nameKey(stem(n.path))}`.endsWith(`/${wanted}`))
+    .sort((a, b) => a.path.length - b.path.length || (a.path < b.path ? -1 : 1))[0]
 }
 
-export const names: string[] = []
-for (const [path, content] of Object.entries(files)) add(path.split('/').pop()!.replace(/\.md$/, ''), content)
-
-// The largest real page has 78 embeds of 70 notes, so the speed test has the same shape.
-for (let i = 1; i <= 70; i++) {
-  add(`Baustein ${i}`, `## Kurz\nBaustein ${i} in einem Satz.\n\n## Erklärung\n${'Ein Absatz mit etwas Text zum Messen. '.repeat(12)}\n\n- Punkt eins\n- Punkt zwei\n`)
+export function getNote(target: string): Y.Text | undefined {
+  const note = findNote(target)
+  return note?.loaded ? textOf(note) : undefined
 }
-add('Großtest (78 Embeds)', Array.from({ length: 78 }, (_, i) => `# Abschnitt ${i + 1}\n![[Baustein ${(i % 70) + 1}]]\n`).join('\n'))
-
-export const pages = names.filter(n => !n.startsWith('Baustein '))
-export const getNote = (name: string) => texts.get(name.trim().toLowerCase())
