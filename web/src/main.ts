@@ -66,7 +66,7 @@ function showPage(rebuild = false) {
   page = undefined
   $('editor').replaceChildren()
   if (!note?.loaded) {
-    $('editor').append(el('p', 'muted', !location.hash ? 'Wähle links eine Notiz oder lege eine neue an.'
+    $('editor').append(el('p', 'muted', !location.hash ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
       : note || !ready() ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
   }
@@ -115,7 +115,12 @@ function showList() {
   if (!found.length) $('entries').append(el('p', 'muted', notes.size ? 'Nichts gefunden.' : 'Noch keine Notizen.'))
 }
 $('filter').oninput = () => { showList(); showPage() }
-$('menu').onclick = () => document.body.classList.add('list')
+$('menu').onclick = () => {
+  $<HTMLInputElement>('filter').value = ''
+  showList()
+  showPage()
+  document.body.classList.add('list')
+}
 $('list-close').onclick = () => document.body.classList.remove('list')
 
 onNames.add(() => {

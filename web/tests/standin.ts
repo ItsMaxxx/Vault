@@ -133,10 +133,17 @@ function command(c: WebSocket, m: any) {
   if (m.t === 'rename') {
     if (!valid(m.path)) return refuse('path_invalid')
     if (taken(m.path, d.id)) return refuse('path_taken')
+    const name = (path: string) => path.slice(0, -3).split('/').pop()!
+    const was = name(d.path)
     d.path = m.path
     d.seq = ++seq
     save()
     tell({ t: 'doc', ...listed(d) })
+    for (const other of docs.values()) {
+      const t = other.doc.getText('md')
+      const links = [...text(other).matchAll(/\[\[([^\]|#]+)/g)].filter(l => l[1] === was).reverse()
+      if (links.length) change(other, () => { for (const l of links) { t.delete(l.index + 2, was.length); t.insert(l.index + 2, name(m.path)) } })
+    }
   } else if (m.t === 'delete') {
     revision(d, 'delete')
     d.deleted = Date.now()

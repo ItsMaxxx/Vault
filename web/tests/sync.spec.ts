@@ -39,6 +39,33 @@ test('changes survive a reload and a restart of the server', async ({ page, serv
   await saved(page)
 })
 
+test('many stored edits become one, but never the unconfirmed ones', async ({ page, server }) => {
+  const entries = () => page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(d => d.name !== 'vault-meta')!.name!
+    const db = await new Promise<IDBDatabase>(ok => { const r = indexedDB.open(name); r.onsuccess = () => ok(r.result) })
+    const all = await new Promise<any[]>(ok => { const r = db.transaction('updates').objectStore('updates').getAll(); r.onsuccess = () => ok(r.result) })
+    db.close()
+    return [all.length, all.filter(e => e.pending).length]
+  })
+  await server.start()
+  await openAt(page, server)
+  await saved(page)
+  const [before] = await entries()
+  await type(page, 'x'.repeat(60))
+  await saved(page)
+  await page.evaluate(() => navigator.serviceWorker.ready)
+  await server.kill()
+  await expect(status(page)).toContainText('Keine Verbindung')
+  await type(page, 'offen')
+  const all = await text(page, 'Schlafdruck')
+  expect(await entries()).toEqual([before + 65, 5])
+  await page.reload()
+  await expect.poll(entries).toEqual([before + 5, 5])
+  await page.reload()
+  await expect.poll(() => text(page, 'Schlafdruck')).toBe(all)
+  await expect(status(page)).toContainText('5 Änderungen nur auf diesem Gerät')
+})
+
 test('two devices see each other type and the cursor stays in its place', async ({ page, browser, server }) => {
   await server.start()
   await openAt(page, server)
