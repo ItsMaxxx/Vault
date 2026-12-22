@@ -28,7 +28,8 @@ pub struct Server {
 }
 
 pub async fn server(any_ip: bool) -> Server {
-    let dir = tempfile::tempdir().unwrap();
+    // The database is still open when the test ends, so Windows leaves the folder behind.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     fs::create_dir_all(dir.path().join("web/assets")).unwrap();
     fs::write(dir.path().join("web/index.html"), "<p>Vault").unwrap();
     fs::write(dir.path().join("web/sw.js"), "//").unwrap();

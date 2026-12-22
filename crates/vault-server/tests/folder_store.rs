@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::PUSH;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -19,8 +21,23 @@ fn file(text: &str) -> (TextFile, Hash) {
 }
 
 struct Vault {
-    dir: tempfile::TempDir,
     store: Handle,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Vault {
+    /// Windows deletes no open file, and the store closes the database only a moment after its last user has gone.
+    fn drop(&mut self) {
+        let vault = Handle::open(Path::new(":memory:")).map(|empty| std::mem::replace(&mut self.store, empty));
+        drop(vault);
+        let gone = || std::fs::remove_dir_all(self.dir.path()).is_ok();
+        (0..100).any(|_| {
+            gone() || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                false
+            }
+        });
+    }
 }
 
 impl std::ops::Deref for Vault {
@@ -34,7 +51,7 @@ impl Vault {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Handle::open(&dir.path().join("vault.db")).unwrap();
-        Vault { dir, store }
+        Vault { store, dir }
     }
 
     /// Everything that was only in memory is gone.
