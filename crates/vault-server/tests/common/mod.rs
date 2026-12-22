@@ -172,3 +172,14 @@ impl Random {
         ((x ^ (x >> 31)) % n.max(1) as u64) as usize
     }
 }
+
+/// Replaces a random passage of whole characters.
+pub fn random_edit(random: &mut Random, note: &Note) -> Vec<u8> {
+    const PIECES: [&str; 8] = ["a", "ein Wort ", "\n", "🍵", "👩‍👧", "e\u{301}", "- [[Tee]]\n", "ü"];
+    let mut text: Vec<char> = note.text().chars().collect();
+    let start = random.below(text.len() + 1);
+    let removed = if text.len() > 2000 { 500 } else { random.below(4) };
+    let end = (start + removed).min(text.len());
+    text.splice(start..end, PIECES[random.below(PIECES.len())].chars());
+    note.edit(&String::from_iter(text))
+}

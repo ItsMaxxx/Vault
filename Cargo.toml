@@ -8,3 +8,7 @@ publish = false
 
 [profile.release]
 strip = true
+
+# Without this the tests with long histories take minutes.
+[profile.dev.package.yrs]
+opt-level = 2

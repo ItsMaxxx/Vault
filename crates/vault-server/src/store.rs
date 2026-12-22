@@ -21,6 +21,8 @@ use crate::folder::{FolderDoc, FolderStore, Hash, OnDisk, Outcome, WriteJob};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
 const BATCH: usize = 64;
+/// Notes that were changed last stay loaded: reading one with a long history takes longer than changing it.
+const CACHED: usize = 50;
 const MAX_UPDATE: usize = 16_000_000;
 const MAX_TEXT: usize = 8_000_000;
 const MINUTE: i64 = 60_000;
@@ -60,7 +62,7 @@ pub struct Handle(mpsc::Sender<Job>);
 
 impl Handle {
     pub fn open(database: &Path) -> Result<Handle> {
-        let store = Store::open(database)?;
+        let mut store = Store::open(database)?;
         let (jobs, waiting) = mpsc::channel(BATCH);
         std::thread::Builder::new().name("store".into()).spawn(move || store.run(waiting))?;
         Ok(Handle(jobs))
@@ -108,6 +110,8 @@ pub struct Store {
     /// Goes out after the commit.
     outbox: Vec<(u64, Message)>,
     problems: Vec<String>,
+    /// Always as in the database, so everything goes when a transaction is taken back.
+    cache: HashMap<Uuid, Note>,
 }
 
 struct Row {
@@ -135,10 +139,10 @@ impl Store {
         let schema: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0))?;
         ensure!(schema == 1, "Die Datenbank gehört zu einer anderen Version von Vault.");
         tx.commit()?;
-        Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new() })
+        Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new(), cache: HashMap::new() })
     }
 
-    fn run(mut self, mut jobs: mpsc::Receiver<Job>) {
+    fn run(&mut self, mut jobs: mpsc::Receiver<Job>) {
         while let Some(first) = jobs.blocking_recv() {
             match self.batch(first, &mut jobs) {
                 Ok(done) => {
@@ -155,6 +159,7 @@ impl Store {
                     let _ = self.db.execute_batch("ROLLBACK");
                     self.outbox.clear();
                     self.conns.clear();
+                    self.cache.clear();
                 }
             }
         }
@@ -180,6 +185,7 @@ impl Store {
         let result = catch_unwind(AssertUnwindSafe(|| f(self))).unwrap_or_else(|_| Err(anyhow!("a job panicked")));
         if result.is_err() {
             self.outbox.truncate(sent);
+            self.cache.clear();
             self.db.execute_batch("ROLLBACK TO job")?;
         }
         self.db.execute_batch("RELEASE job")?;
@@ -263,7 +269,19 @@ impl Store {
         self.put_at(row.id, &path)
     }
 
-    fn save(&mut self, id: Uuid, note: &Note, text_changed: bool) -> Result<i64> {
+    /// A note to be changed. Without `keep` it is read again next time.
+    fn take(&mut self, row: &Row) -> Result<Note> {
+        self.cache.remove(&row.id).map_or_else(|| Note::load(&row.state), Ok)
+    }
+
+    fn keep(&mut self, id: Uuid, note: Note) {
+        if self.cache.len() >= CACHED {
+            self.cache.clear();
+        }
+        self.cache.insert(id, note);
+    }
+
+    fn save(&mut self, id: Uuid, note: Note, text_changed: bool) -> Result<i64> {
         let seq = self.next_seq()?;
         self.db.prepare_cached("UPDATE docs SET state = ?, seq = ? WHERE id = ?")?.execute(params![note.state(), seq, id])?;
         if text_changed {
@@ -271,15 +289,19 @@ impl Store {
                 self.db.prepare_cached("UPDATE docs SET edited_at = ?1, unsaved_since = ifnull(unsaved_since, ?1) WHERE id = ?2")?;
             mark.execute(params![now(), id])?;
         }
+        self.keep(id, note);
         Ok(seq)
     }
 
     /// Changes a note on behalf of the server. The text before it goes into the history.
     fn merge(&mut self, row: &Row, kind: &str, update: Vec<u8>) -> Result<()> {
-        let note = Note::load(&row.state)?;
+        let note = self.take(row)?;
         let before = note.text();
         match note.apply(&update)? {
-            Applied::AlreadyKnown => return Ok(()),
+            Applied::AlreadyKnown => {
+                self.keep(row.id, note);
+                return Ok(());
+            }
             Applied::Missing => bail!("an own change does not fit"),
             Applied::Changed => {}
         }
@@ -287,7 +309,7 @@ impl Store {
         if text_changed {
             self.add_revision(row.id, kind, &row.path, &before)?;
         }
-        let seq = self.save(row.id, &note, text_changed)?;
+        let seq = self.save(row.id, note, text_changed)?;
         self.broadcast(None, frame(UPDATE, row.id, seq, &update));
         Ok(())
     }
@@ -392,7 +414,7 @@ impl Store {
             return self.refuse(conn, id, "push", "too_large");
         }
         let Some(row) = self.row(id)? else { return self.refuse(conn, id, "push", "unknown") };
-        let note = Note::load(&row.state)?;
+        let note = self.take(&row)?;
         let before = note.text();
         let mut seq = row.seq;
         let mut text_changed = false;
@@ -402,7 +424,7 @@ impl Store {
                 self.send(conn, frame(RESYNC, id, number, &have));
                 return Ok(());
             }
-            Applied::AlreadyKnown => {}
+            Applied::AlreadyKnown => self.keep(id, note),
             Applied::Changed => {
                 let text = note.text();
                 if text.len() > MAX_TEXT {
@@ -412,7 +434,7 @@ impl Store {
                 if row.deleted && text_changed {
                     self.revive(&row)?;
                 }
-                seq = self.save(id, &note, text_changed)?;
+                seq = self.save(id, note, text_changed)?;
                 // Also for a deleted note: a device that keeps it because of its own changes must not miss this one.
                 self.broadcast(Some(conn), frame(UPDATE, id, seq, update));
             }
@@ -772,16 +794,12 @@ mod stand_in {
 mod tests {
     use super::*;
 
-    fn text_of(store: &Handle, id: Uuid) -> String {
-        store.wait(move |s| Ok(Note::load(&s.row(id)?.unwrap().state)?.text())).unwrap()
-    }
-
     fn push_message(id: Uuid, update: &[u8]) -> Vec<u8> {
         [&[PUSH], &id.as_bytes()[..], &7i64.to_be_bytes(), update].concat()
     }
 
     /// Runs the jobs in one transaction.
-    fn together(store: Store, jobs: Vec<Job>) {
+    fn together(store: &mut Store, jobs: Vec<Job>) {
         let (sender, waiting) = mpsc::channel(BATCH);
         jobs.into_iter().for_each(|j| sender.try_send(j).ok().unwrap());
         drop(sender);
@@ -803,19 +821,24 @@ mod tests {
         let id = Uuid::now_v7();
         store.create(1, id, "Tee.md").unwrap();
         let (mut a, mut b) = (device(&mut store, 1, 9), device(&mut store, 2, 9));
-        let update = Note::new().edit("eins");
-        let (push, pushed) = job(move |s| s.receive(1, &push_message(id, &update)));
+        let note = Note::new();
+        let first = push_message(id, &note.edit("eins"));
+        let (push, pushed) = job(move |s| s.receive(1, &first));
         // SQLite checks this rule only at the commit.
         let (fail, _) = job(|s| {
             let table = "CREATE TABLE t(a INTEGER PRIMARY KEY, b REFERENCES t DEFERRABLE INITIALLY DEFERRED); INSERT INTO t VALUES (1, 2)";
             Ok(s.db.execute_batch(table)?)
         });
-        together(store, vec![push, fail]);
+        together(&mut store, vec![push, fail]);
         for device in [&mut a, &mut b] {
             assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
         }
         assert!(pushed.blocking_recv().is_err());
-        assert_eq!(text_of(&Handle::open(&file).unwrap(), id), "");
+        // The note in memory is forgotten as well: what builds on the lost change does not fit.
+        let mut a = device(&mut store, 1, 9);
+        let second = push_message(id, &note.edit("eins zwei"));
+        together(&mut store, vec![job(move |s| s.receive(1, &second)).0]);
+        assert_eq!(a.try_recv().unwrap().into_data()[0], RESYNC);
     }
 
     #[test]
@@ -825,16 +848,19 @@ mod tests {
         let mut store = Store::open(&file).unwrap();
         let (good, bad) = (Uuid::now_v7(), Uuid::now_v7());
         let mut a = device(&mut store, 1, 9);
-        let (first, _) = job(move |s| -> Result<()> {
+        let note = Note::new();
+        let [lost, next] = ["eins", "eins zwei"].map(|text| push_message(good, &note.edit(text)));
+        let create = job(move |s| s.create(1, good, "Gut.md")).0;
+        let fail = job(move |s| -> Result<()> {
             s.create(1, bad, "Falsch.md")?;
+            s.receive(1, &lost)?;
             panic!()
         });
-        let (second, created) = job(move |s| s.create(1, good, "Gut.md"));
-        together(store, vec![first, second]);
-        created.blocking_recv().unwrap().unwrap();
+        together(&mut store, vec![create, fail.0, job(move |s| s.receive(1, &next)).0]);
         assert_eq!(a.try_recv().unwrap(), doc_message(good, "Gut.md", 1));
+        assert_eq!(a.try_recv().unwrap().into_data()[0], RESYNC);
         assert!(a.try_recv().is_err());
-        assert!(Handle::open(&file).unwrap().wait(move |s| s.row(bad)).unwrap().is_none());
+        assert!(store.row(bad).unwrap().is_none());
     }
 
     #[test]
@@ -842,7 +868,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
         let (mut slow, mut fast) = (device(&mut store, 1, 2), device(&mut store, 2, 9));
-        together(store, (0..4).map(|n| job(move |s| s.create(2, Uuid::now_v7(), &format!("{n}.md"))).0).collect());
+        together(&mut store, (0..4).map(|n| job(move |s| s.create(2, Uuid::now_v7(), &format!("{n}.md"))).0).collect());
         assert!(slow.try_recv().is_ok() && slow.try_recv().is_ok() && slow.try_recv().is_err());
         assert_eq!(std::iter::from_fn(|| fast.try_recv().ok()).count(), 4);
     }
