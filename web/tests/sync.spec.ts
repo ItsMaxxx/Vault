@@ -1,30 +1,10 @@
-import { Page, WebSocketRoute } from '@playwright/test'
 import { cp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from './fixture'
-import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake } from './page'
+import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake, wire } from './page'
 
 const PULL = 1, PUSH = 2, ACK = 18
 
-/** A switch in the line between one window and the server. */
-async function wire(page: Page) {
-  const line = {
-    connected: true,
-    fromServer: (_: string | Buffer) => true,
-    fromPage: (_: string | Buffer) => true,
-    socket: undefined as WebSocketRoute | undefined,
-    async cut() { line.connected = false; await line.socket?.close(); await expect(status(page)).toContainText('Keine Verbindung') },
-    async join() { line.connected = true; await wake(page) }
-  }
-  await page.routeWebSocket(/\/api\/v1\/sync/, async ws => {
-    if (!line.connected) return ws.close()
-    line.socket = ws
-    const server = ws.connectToServer()
-    ws.onMessage(m => { if (line.fromPage(m)) server.send(m) })
-    server.onMessage(m => { if (line.fromServer(m)) ws.send(m) })
-  })
-  return line
-}
 const is = (kind: number) => (m: string | Buffer) => typeof m !== 'string' && m[0] === kind
 
 test('changes survive a reload and a restart of the server', async ({ page, server }) => {

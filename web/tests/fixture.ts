@@ -1,46 +1,73 @@
 import { test as base, expect } from '@playwright/test'
-import { ChildProcess, spawn } from 'node:child_process'
+import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { cp, mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+
+/** With VAULT_IMAGE the tests run against this Docker image instead of the program built here. */
+const image = process.env.VAULT_IMAGE
+const docker = (...args: string[]) => execFileSync('docker', args, { stdio: ['ignore', 'pipe', 'ignore'] })
+
+/** Docker gives a container a new random port at every start, but a page must find its server again. */
+const freePort = () => new Promise<number>(ok => {
+  const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address() as AddressInfo; s.close(() => ok(port)) })
+})
 
 /** One server with its own folders. The only place that knows which program the server is. */
 export class Server {
   url = ''
   private process?: ChildProcess
+  private container = ''
   constructor(readonly dir: string, private demo = false) {}
   get notes() { return join(this.dir, this.demo ? 'state/notes' : 'notes') }
   get state() { return join(this.dir, 'state') }
 
   /** Keeps its address when started again. */
   async start(web = 'dist-test') {
-    const child = this.process = spawn('../target/debug/vault-server', ['--state', this.state, '--web', web,
-      '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes]], { stdio: ['ignore', 'pipe', 'inherit'] })
-    this.url = await new Promise((ok, no) => {
-      child.stdout!.on('data', d => { const m = /Vault: (\S+)/.exec(String(d)); if (m) ok(m[1]) })
+    if (image && !this.container) {
+      this.url = `http://127.0.0.1:${await freePort()}`
+      this.container = docker('create', '-p', `127.0.0.1:${new URL(this.url).port}:8080`, '-v', `${this.notes}:/notes`, '-v', `${resolve(web)}:/web:ro`, image).toString().trim()
+    }
+    const options = { stdio: ['ignore', 'pipe', 'inherit'] as ['ignore', 'pipe', 'inherit'] }
+    const child = this.process = image ? spawn('docker', ['start', '--attach', this.container], options)
+      : spawn('../target/debug/vault-server', ['--state', this.state, '--web', web,
+        '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes]], options)
+    const url = await new Promise<string>((ok, no) => {
+      child.stdout.on('data', d => { const m = /Vault: (\S+)/.exec(String(d)); if (m) ok(m[1]) })
       child.on('exit', code => no(new Error(`server ended with ${code}`)))
     })
+    if (!image) this.url = url
   }
-  async stop(signal: NodeJS.Signals = 'SIGTERM') {
+  async stop(signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM') {
     const child = this.process
     if (!child || child.exitCode !== null || child.signalCode !== null) return
     const ended = new Promise(ok => child.once('exit', ok))
-    child.kill(signal)
+    if (image) docker('kill', '-s', signal, this.container)
+    else child.kill(signal)
     await ended
   }
   kill() { return this.stop('SIGKILL') }
-  async restart() { await this.stop(); await this.start() }
+  /** The database of the stopped server. */
+  database() {
+    if (image) docker('cp', `${this.container}:/state`, this.state)
+    return join(this.state, 'vault.db')
+  }
+  async remove() {
+    await this.kill()
+    if (this.container) docker('rm', '-v', this.container)
+    await rm(this.dir, { recursive: true, force: true, maxRetries: 5 })
+  }
 }
 
 export const test = base.extend<{ demo: boolean; server: Server; policy: void }>({
   demo: [false, { option: true }],
   server: async ({ demo }, use) => {
-    const dir = await mkdtemp(join(tmpdir(), 'vault-test-'))
-    const server = new Server(dir, demo)
+    const server = new Server(await mkdtemp(join(tmpdir(), 'vault-test-')), demo)
     if (!demo) await cp('demo', server.notes, { recursive: true })
     await use(server)
-    await server.kill()
-    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+    await server.remove()
   },
   // Every test fails if the page does something the Content-Security-Policy forbids.
   policy: [async ({ context }, use) => {

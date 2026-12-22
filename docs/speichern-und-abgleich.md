@@ -25,7 +25,7 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 
 ## Datei und Text
 
-- Notizen sind Dateien mit Endung `.md`. Alles andere (Bilder, `.base`, Punktordner, Verknüpfungen) lässt der Server unberührt.
+- Notizen sind Dateien mit Endung `.md`, klein geschrieben (`.MD` belegt nur den Namen). Alles andere (Bilder, `.base`, Punktordner, Verknüpfungen) lässt der Server unberührt.
 - Der Text im Yjs-Dokument hat nur `\n`. BOM und einheitliches `\r\n` merkt sich die Datenbank und setzt sie beim Schreiben wieder ein. (Der Editor zählt `\r\n` als ein Zeichen; mit `\r` im Text lägen die Positionen daneben.)
 - Kein gültiges UTF-8, gemischte Zeilenenden oder einzelne `\r`: keine Notiz. Die Datei bleibt unberührt und wird als Problem gemeldet.
 - Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
@@ -69,9 +69,9 @@ JSON vom Gerät:
 
 - `{"t":"hello","proto":1}` als erste Nachricht
 - `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
-- `{"t":"rename","id","path"}`: nur mit Verbindung. Passt Links in anderen Notizen an.
+- `{"t":"rename","id","path"}`: nur mit Verbindung. Passt alle Links auf die Notiz an, auch in ihr selbst.
 - `{"t":"delete","id"}`, `{"t":"restore","id"}`: nur mit Verbindung.
-- `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung.
+- `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung. Eine gelöschte Notiz lebt dabei wieder auf.
 - `{"t":"ping"}`
 
 JSON vom Server:
@@ -142,8 +142,8 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 
 **Lesen.** Größe und Änderungszeit jeder `.md`-Datei mit dem letzten Durchlauf vergleichen; beim Start und einmal pro Stunde den Inhalt aller Dateien. Eine Datei wird erst übernommen, wenn sie zwei Durchläufe lang gleich blieb; beim ersten Einlesen in eine leere Datenbank sofort.
 
-- Neu: Notiz anlegen. Gleicher Inhalt wie eine verschwundene Notiz, auf beiden Seiten eindeutig: umbenannt, die ID bleibt. Ebenso, wenn sich nur die Schreibweise des Pfads geändert hat. Wurde die Notiz auch in der App umbenannt, gilt der Name aus der App.
-- Neu, aber der Pfad gehört schon einer Notiz ohne Datei: Bei gleichem Text ist es ihre Datei. Sonst behält die Datei den Namen, und die andere Notiz bekommt den Zusatz ` 2`. Hat die andere Notiz eine eigene Datei (`a.md` und `A.md` unter Linux), wird die zweite nicht eingelesen und als Problem gemeldet.
+- Neu: Notiz anlegen. Gleicher Inhalt wie eine verschwundene Notiz, auf beiden Seiten eindeutig: umbenannt, die ID bleibt. Links in anderen Notizen bleiben dabei, wie sie sind. Ebenso, wenn sich nur die Schreibweise des Pfads geändert hat. Wurde die Notiz auch in der App umbenannt, gilt der Name aus der App.
+- Neu, aber der Pfad gehört schon einer Notiz ohne Datei an dieser Stelle: Hat sie gar keine Datei und denselben Text, ist es ihre. Sonst behält die Datei den Namen, und die andere Notiz bekommt den Zusatz ` 2`. Hat die andere Notiz dort eine eigene Datei (`a.md` und `A.md` unter Linux), wird die zweite nicht eingelesen und als Problem gemeldet.
 - Geändert: Der Server nimmt den Stand, der zuletzt im Ordner lag (`disk_state`), ändert ihn wie ein weiteres Gerät zum Dateiinhalt und führt das mit dem aktuellen Stand zusammen.
 - Verschwunden, zwei Durchläufe lang: Notiz löschen. Wurde sie seit dem letzten Schreiben geändert, wird stattdessen die Datei zurückgeschrieben; das entscheidet die Datenbank in der Transaktion.
 - Verschwunden ist eine Datei nur, wenn ihr Ordner fehlerfrei gelesen wurde oder nachweislich fehlt. Unlesbare und ungültige Dateien gelten als vorhanden. Verknüpfungen auch. Solange eine neue Datei noch nicht übernommen oder nicht lesbar ist, wird nichts gelöscht; eine neue Datei, die keine Notiz sein kann, hält nichts auf.
@@ -165,7 +165,7 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 - Der Server lauscht auf `127.0.0.1`, und `Host` muss `localhost`, `127.0.0.1` oder `[::1]` sein.
 - Mit `--demo` lauscht er im ganzen WLAN, und `Host` darf auch eine andere IP-Adresse sein. Dann benutzt er nur seinen eigenen Ordner mit Beispielnotizen; `--notes` ist dabei verboten.
 - Mit `--container` lauscht er auf allen Adressen des Containers, `Host` bleibt streng. Das steht nur im Dockerfile; die Compose-Datei veröffentlicht den Port nur auf `127.0.0.1`.
-- Beim WebSocket muss `Origin` zu `Host` passen. Sonst könnte jede fremde Website im selben Browser mitlesen.
+- Beim WebSocket muss `Origin` zu `Host` passen und darf nicht fehlen. Sonst könnte jede fremde Website im selben Browser mitlesen.
 - Kein Vite-Proxy zum Server: Er würde die Notizen ins WLAN tragen. Die Website kommt immer vom Rust-Server.
 - `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
 - Notizinhalte, Titel und Pfade stehen nie in der Ausgabe des Servers.
