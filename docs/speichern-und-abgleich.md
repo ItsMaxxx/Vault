@@ -30,6 +30,7 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 - Kein gültiges UTF-8, gemischte Zeilenenden oder einzelne `\r`: keine Notiz. Die Datei bleibt unberührt und wird als Problem gemeldet.
 - Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
 - Zwei Pfade sind gleich, wenn sie nach NFC und Kleinschreibung gleich sind (`path_key`). Neue Namen aus der Website prüft `check_path`.
+- Ein Link meint die Notiz, deren ganzer Pfad sein Ziel ist oder auf `/` + Ziel endet (verglichen mit `path_key`, fehlendes `.md` ergänzt); passen mehrere, gewinnt der kürzeste Pfad (gezählt wie `length` in JavaScript), dann der alphabetisch erste.
 
 ## Datenbank
 

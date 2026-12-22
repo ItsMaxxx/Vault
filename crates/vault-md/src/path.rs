@@ -7,23 +7,91 @@ pub fn path_key(path: &str) -> String {
     path.nfc().collect::<String>().to_lowercase()
 }
 
-/// Whether a new note may have this path. It must work on Windows, in links and in Obsidian.
+/// Splits off the ending `.md` in any case; it is empty if there is none.
+pub(crate) fn split_md(path: &str) -> (&str, &str) {
+    match path.len().checked_sub(3).and_then(|at| path.split_at_checked(at)) {
+        Some((stem, md)) if md.eq_ignore_ascii_case(".md") => (stem, md),
+        _ => (path, ""),
+    }
+}
+
+fn forbidden(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' | '#' | '^' | '[' | ']') || c.is_control()
+}
+
+/// Not allowed at either end of a file or folder name.
+fn dot_or_space(c: char) -> bool {
+    c == '.' || c.is_whitespace()
+}
+
+/// Windows opens a device instead of a file for these names, whatever follows the first dot.
+fn is_device(part: &str) -> bool {
+    let name = part.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let number = name.strip_prefix("COM").or(name.strip_prefix("LPT"));
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&name.as_str())
+        || number.is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+/// Whether a new note may have this path. It must work on Windows, on Linux, in links and in Obsidian.
 pub fn check_path(path: &str) -> bool {
     let Some(stem) = path.strip_suffix(".md") else { return false };
+    let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
     path.chars().count() <= 200
-        && !stem.contains(['<', '>', ':', '"', '\\', '|', '?', '*', '#', '^', '[', ']'])
-        && !path.chars().any(char::is_control)
+        && !path.contains(forbidden)
+        // Links are trimmed, so `[[a ]]` could never mean `a .md`.
+        && !stem.ends_with(char::is_whitespace)
+        // A folder `a.md` would stand in the way of the note `a.md`.
+        && !folders.split('/').any(|folder| !split_md(folder).1.is_empty())
         && path.split('/').all(|part| {
-            let device = part.split('.').next().unwrap_or("").trim_end().to_uppercase();
-            let numbered = |p: &str| device.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n != "0");
             !part.is_empty()
                 && part != ".md"
-                && !part.starts_with(['.', ' '])
-                && !part.ends_with(['.', ' '])
-                && !["CON", "PRN", "AUX", "NUL"].contains(&device.as_str())
-                && !numbered("COM")
-                && !numbered("LPT")
+                // The limit of Linux file systems.
+                && part.len() <= 255
+                && !part.starts_with(dot_or_space)
+                && !part.ends_with(dot_or_space)
+                && !is_device(part)
         })
+}
+
+/// Turns any wanted path into one that passes `check_path` and is not taken. An allowed free path stays as it is.
+pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    if check_path(wanted) && !taken(wanted) {
+        return wanted.to_owned();
+    }
+    let clean = |part: &str| {
+        let part: String = part.trim_start_matches(dot_or_space).chars().take(200).collect();
+        let part = part.replace(forbidden, "-").trim_end().to_owned();
+        if is_device(&part) { format!("-{part}") } else { part }
+    };
+    let wanted = split_md(wanted.trim()).0;
+    let (folders, name) = wanted.rsplit_once('/').unwrap_or(("", wanted));
+    let mut folder = String::new();
+    for part in folders.split('/').map(clean) {
+        let deeper = format!("{folder}{}/", part.trim_end_matches(dot_or_space));
+        // A folder that leaves no room for a name is left out, the note lands above it.
+        if check_path(&format!("{deeper}{}.md", "a".repeat(50))) {
+            folder = deeper;
+        }
+    }
+    let mut name = clean(name);
+    if name.is_empty() {
+        name = "Unbenannt".to_owned();
+    }
+    let mut number = String::new();
+    let mut n = 1;
+    loop {
+        let mut stem = name.clone();
+        let mut path = format!("{folder}{stem}{number}.md");
+        while !check_path(&path) {
+            stem.pop();
+            path = format!("{folder}{stem}{number}.md");
+        }
+        if !taken(&path) {
+            return path;
+        }
+        n += 1;
+        number = format!(" {n}");
+    }
 }
 
 #[cfg(test)]
@@ -32,7 +100,7 @@ mod tests {
 
     #[test]
     fn dangerous_paths_are_refused() {
-        for p in ["Notiz.md", "Ordner/Unter ordner/Größe 1.5.md", "Common.md"] {
+        for p in ["Notiz.md", "Ordner/Unter ordner/Größe 1.5.md", "Common.md", "Coma.md", "COM10.md", "usw..md"] {
             assert!(check_path(p), "{p}");
         }
         for p in [
@@ -52,10 +120,43 @@ mod tests {
             "a./b.md",
             "a#b.md",
             "a\n.md",
+            "a .md",
+            "\u{a0}a.md",
+            "conin$.md",
+            "LPT³.md",
+            "a.MD/b.md",
         ] {
             assert!(!check_path(p), "{p}");
         }
         assert!(!check_path(&format!("{}.md", "a".repeat(200))));
+        assert!(!check_path(&format!("{}.md", "😀".repeat(64))));
+    }
+
+    #[test]
+    fn any_wanted_name_becomes_a_free_path() {
+        for (wanted, path) in [
+            ("Ordner/Notiz.md", "Ordner/Notiz.md"),
+            ("usw..md", "usw..md"),
+            ("Notiz", "Notiz.md"),
+            ("Notiz.MD ", "Notiz.md"),
+            ("Was ist: das?\n", "Was ist- das-.md"),
+            ("../../.vault/id", "vault/id.md"),
+            ("/a//b./ c .md", "a/b/c.md"),
+            ("C:\\x", "C--x.md"),
+            ("nul", "-nul.md"),
+            ("AUX/b.md", "-AUX/b.md"),
+            ("a.md/b.md", "b.md"),
+            ("", "Unbenannt.md"),
+            ("Ordner/.md", "Ordner/Unbenannt.md"),
+        ] {
+            assert_eq!(free_path(wanted, |_| false), path, "{wanted:?}");
+        }
+        assert_eq!(free_path("a.md", |p| ["a.md", "a 2.md"].contains(&p)), "a 3.md");
+        let long = "ä".repeat(300);
+        assert_eq!(free_path(&long, |p| !p.ends_with(" 2.md")), format!("{} 2.md", "ä".repeat(125)));
+        assert_eq!(free_path(&format!("a/{}/b", "c".repeat(190)), |_| false), "a/b.md");
+        let deep = format!("{}/b.md", "c".repeat(190));
+        assert_eq!(free_path(&deep, |_| false), deep);
     }
 
     #[test]
