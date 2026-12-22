@@ -126,7 +126,7 @@ test('without a connection rename, delete, trash and history say that they need 
   await expect(status(page)).toContainText('Keine Verbindung')
   for (const id of ['rename', 'delete', 'history-open', 'trash-open']) {
     if (id === 'trash-open' && !await page.locator('#list').isVisible()) await page.locator('#menu').click()
-    await page.locator('#toast').evaluate(e => { e.hidden = true })
+    await page.locator('#toast').evaluate((e: HTMLElement) => { e.hidden = true })
     await page.locator(`#${id}`).click()
     await expect(toast(page), id).toContainText('nur mit Verbindung')
   }

@@ -331,6 +331,7 @@ test('a different database starts fresh and offers what the old one never got', 
   await server.start()
   await wake(page)
   await expect(status(page)).toContainText('früheren Vault')
+  await has(page, 'Schlafdruck', 'Schlafdruck ist')
   expect(await text(page, 'Schlafdruck')).not.toContain('Nie angekommen')
   await status(page).click()
   await page.locator('#info summary', { hasText: 'Schlafdruck' }).click()
