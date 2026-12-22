@@ -101,7 +101,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
 - `GET /api/v1/revisions/{rev}`: der Text, sonst 404
 - `GET /api/v1/trash`: `[{"id","path","at"}]`
 - `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503
-- sonst die Website. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an.
+- sonst die Website, Unbekanntes ergibt 404. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an.
 
 ## Gerät
 
@@ -111,19 +111,24 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 
 **Eigene Änderungen** werden sofort mit `pending: 1` gespeichert (`durability: "strict"`), dann gesendet. ACK setzt `pending: 0`. Die Anzeige „nicht auf dem Server“ zählt genau diese Einträge.
 
-**Vollständig** ist eine Notiz in einer Verbindung, wenn die `seq` im Speicher des Fensters der im `welcome` gleicht oder ein DIFF eingetroffen ist. Eine leere, selbst angelegte Notiz ist nach der Antwort auf `create` vollständig.
+**Vollständig** ist eine Notiz in einer Verbindung, wenn die `seq` im Speicher des Fensters der im `welcome` gleicht oder ein DIFF eingetroffen ist. Das gilt auch für selbst angelegte: Nach der Antwort auf `create` folgt immer ein PULL, denn ein anderes Fenster kann sie schon gefüllt haben.
 
 - Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann alle nicht vollständigen Notizen mit PULL holen. So sind alle Notizen auch ohne Netz da.
-- Bei `doc` für eine nicht vollständige Notiz: sofort PULL.
+- Unter dem Ausstehenden sind auch Änderungen anderer Fenster. Das Fenster nimmt sie zuerst in seinen Speicher auf, denn der Server schickt sie ihm nicht zurück.
+- Bei `doc` für eine nicht vollständige Notiz: sofort PULL. `doc` erhöht nie die gespeicherte `seq` der Notiz, weil es keinen Inhalt bringt.
 - UPDATE für eine nicht vollständige Notiz wird verworfen. Das DIFF kommt später und enthält es.
 - Ein DIFF speichert nicht den Unterschied, sondern den ganzen Stand, den das Fenster danach hat, zusammen mit der `seq` in einer Transaktion.
-- UPDATE und ACK schreiben Eintrag und `seq` in einer Transaktion. Die `seq` steigt nur, wenn die Zeile in `docs` noch da ist und schon eine `seq` hat; sonst bleibt sie leer und die Notiz wird beim nächsten Mal geholt.
-- Fehlt eine Notiz im `welcome` oder kommt `gone`: lokal entfernen, aber nur, wenn nichts aussteht und die gespeicherte `seq` nicht neuer ist. Steht etwas aus, bleibt alles liegen und wird gesendet.
+- UPDATE und ACK schreiben Eintrag und `seq` in einer Transaktion. Die `seq` steigt nur, wenn die Notiz vollständig ist und die Zeile in `docs` noch da ist und mindestens die `seq` hat, die das Fenster vorher im Speicher hatte; sonst bleibt sie, wie sie ist, und die Notiz wird beim nächsten Mal geholt.
+- Fehlt eine Notiz im `welcome` oder kommt `gone`: lokal entfernen, aber nur, wenn nichts aussteht und die gespeicherte `seq` nicht neuer ist als alles, was dieses Fenster auf dieser Verbindung gesehen hat. Steht etwas aus, bleibt alles liegen und wird gesendet.
 - Zusammenfassen alter Einträge geschieht in einer Transaktion und nur mit Einträgen ohne `pending`.
 
 **Andere Datenbank.** Die höchste gesehene `seq` wird vor dem Verbinden gelesen. Ist die `seq` im `welcome` kleiner, wurde die Datenbank zurückgesetzt: Das Gerät hört auf abzugleichen, sagt das und verwirft nichts. Nennt `welcome` einen anderen Vault, merkt sich das Fenster den neuen und lädt neu. Liegt im alten noch Ausstehendes, sagt die Website das und bietet diese Notizen als Text an.
 
 **Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen.
+
+**Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
+
+**Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Eine neue Fassung gilt ab dem nächsten Öffnen, nie halb. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
 
 **Ohne HTTPS** (Handy im WLAN) gibt es weder Service Worker noch `crypto.randomUUID` und Web Locks. Alles muss ohne sie gehen; nur neu laden lässt sich die Seite dann offline nicht.
 

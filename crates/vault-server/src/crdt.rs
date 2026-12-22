@@ -27,16 +27,18 @@ pub struct Note {
     md: TextRef,
 }
 
-impl Note {
+impl Default for Note {
     /// Every note in memory has a fresh random client id, so two edits of the server never share one.
-    pub fn new() -> Self {
+    fn default() -> Self {
         let doc = Doc::with_options(Options { offset_kind: OffsetKind::Utf16, ..Options::default() });
         let md = doc.get_or_insert_text("md");
         Self { doc, md }
     }
+}
 
+impl Note {
     pub fn load(state: &[u8]) -> Result<Self> {
-        let note = Self::new();
+        let note = Self::default();
         if note.apply(state)? == Applied::Missing {
             bail!("a stored note has gaps")
         }
@@ -140,7 +142,7 @@ mod tests {
     use super::*;
 
     fn note(text: &str) -> Note {
-        let note = Note::new();
+        let note = Note::default();
         note.edit(text);
         note
     }
@@ -156,7 +158,7 @@ mod tests {
             ("e\u{301}\n", "é\n"),
         ];
         for (old, new) in cases {
-            let (a, b) = (note(old), Note::new());
+            let (a, b) = (note(old), Note::default());
             b.apply(&a.state()).unwrap();
             let update = a.edit(new);
             assert_eq!(a.text(), new);
@@ -188,7 +190,7 @@ mod tests {
         let other = Note::load(&writer.state()).unwrap().edit("zwei drei");
 
         for too_early in [&second, &delete, &other] {
-            assert_eq!(Note::new().apply(too_early).unwrap(), Applied::Missing);
+            assert_eq!(Note::default().apply(too_early).unwrap(), Applied::Missing);
         }
         // Refers only to the text of someone else. That its writer has written before shows only in its number.
         let base = note("eins\nzwei\n");
@@ -197,7 +199,7 @@ mod tests {
         let later = writer.edit("eins!\nzwei?\n");
         assert_eq!(base.apply(&later).unwrap(), Applied::Missing);
 
-        let reader = Note::new();
+        let reader = Note::default();
         for update in [&first, &second, &delete, &other] {
             assert_eq!(reader.apply(update).unwrap(), Applied::Changed);
             assert_eq!(reader.apply(update).unwrap(), Applied::AlreadyKnown);

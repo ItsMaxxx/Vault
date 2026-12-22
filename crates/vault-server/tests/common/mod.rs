@@ -147,7 +147,7 @@ impl Device {
     /// Creates a note with text; returns this device's copy.
     pub async fn write(&mut self, path: &str, text: &str) -> (Uuid, Note) {
         let (id, _) = self.create(path).await;
-        let note = Note::new();
+        let note = Note::default();
         self.send(PUSH, id, 1, &note.edit(text)).await;
         self.next().await.frame(ACK);
         (id, note)

@@ -1,21 +1,21 @@
-import { networkInterfaces } from 'node:os'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { defineConfig } from 'vite'
 
-/** Addresses of virtual networks (WSL, Docker, virtual machines) exist only on this computer. */
-const virtual = new Set(Object.entries(networkInterfaces())
-  .filter(([name]) => /vEthernet|WSL|Docker|VirtualBox|VMware/i.test(name))
-  .flatMap(([, list]) => list!.map(a => a.address)))
+const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('base64')
 
 export default defineConfig({
   plugins: [{
-    name: 'print-addresses',
-    configureServer(server) {
-      server.printUrls = () => {
-        const { local = [], network = [] } = server.resolvedUrls ?? {}
-        console.log(`\n  Am PC:             ${local[0]}`)
-        for (const url of network) if (!virtual.has(new URL(url).hostname)) console.log(`  Handy im WLAN:     ${url}`)
-        console.log()
+    name: 'service-worker',
+    writeBundle({ dir }) {
+      const files: Record<string, string> = {}
+      for (const name of readdirSync(dir!, { recursive: true }) as string[]) {
+        const file = join(dir!, name)
+        if (statSync(file).isFile()) files[`/${relative(dir!, file).replaceAll('\\', '/')}`.replace('/index.html', '/')] = `sha256-${hash(readFileSync(file))}`
       }
+      const list = JSON.stringify(files)
+      writeFileSync(join(dir!, 'sw.js'), readFileSync('src/sw.js', 'utf8').replace('__FILES__', list).replace('__VERSION__', JSON.stringify(hash(list))))
     }
   }]
 })

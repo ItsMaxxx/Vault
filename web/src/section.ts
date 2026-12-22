@@ -40,14 +40,17 @@ export function findSection(doc: string, anchor: string): Range | null {
   return { from: lines[start].from, to: lines[end - 1].to }
 }
 
-export const visibleRange = StateField.define<Range>({
+export const visibleRange = StateField.define<Range & { anchor?: string }>({
   create: s => ({ from: 0, to: s.doc.length }),
   update(range, tr) {
     if (!tr.docChanged) return range
     // Local typing at an edge belongs to the section, changes from elsewhere at an edge do not.
     const remote = tr.annotation(ySyncAnnotation) !== undefined
     const from = tr.changes.mapPos(range.from, remote ? 1 : -1)
-    return { from, to: Math.max(from, tr.changes.mapPos(range.to, remote ? -1 : 1)) }
+    const to = Math.max(from, tr.changes.mapPos(range.to, remote ? -1 : 1))
+    // Unless it continues the section. It never shrinks, so nothing vanishes from under the cursor.
+    const now = remote && range.anchor ? findSection(tr.newDoc.toString(), range.anchor) : null
+    return { from, to: now?.from === from ? Math.max(to, now.to) : to, anchor: range.anchor }
   }
 })
 
@@ -58,9 +61,9 @@ export const unguarded = Annotation.define<boolean>()
 export const guard = { breaches: 0 }
 
 /** Shows only one range of the note. The whole text stays in the editor, so positions match the shared text. */
-export function sectionOnly(range: Range): Extension {
+export function sectionOnly(range: Range, anchor: string): Extension {
   return [
-    visibleRange.init(() => range),
+    visibleRange.init(() => ({ ...range, anchor })),
     EditorView.decorations.compute([visibleRange, 'doc'], state => {
       const { from, to } = state.field(visibleRange)
       const hidden = []

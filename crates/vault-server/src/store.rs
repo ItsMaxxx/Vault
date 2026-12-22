@@ -10,11 +10,11 @@ use axum::extract::ws::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use stand_in::{Names, free_path, rename_links};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use vault_md::file::TextFile;
-use vault_md::path::{check_path, path_key};
+use vault_md::links::{Names, rename_links};
+use vault_md::path::{check_path, free_path, path_key};
 
 use crate::crdt::{Applied, Note};
 use crate::folder::{FolderDoc, FolderStore, Hash, OnDisk, Outcome, WriteJob};
@@ -237,7 +237,7 @@ impl Store {
     }
 
     fn insert(&mut self, id: Uuid, path: &str, file: &TextFile) -> Result<()> {
-        let note = Note::new();
+        let note = Note::default();
         note.edit(&file.text);
         let seq = self.next_seq()?;
         self.db.execute(
@@ -765,31 +765,6 @@ fn frame(kind: u8, id: Uuid, number: i64, payload: &[u8]) -> Message {
     Message::binary([&[kind], &id.as_bytes()[..], &number.to_be_bytes(), payload].concat())
 }
 
-/// INTEGRATION: delete this module and import `vault_md::links::{Names, rename_links}` and `vault_md::path::free_path`.
-mod stand_in {
-    use vault_md::path::check_path;
-
-    pub struct Names;
-
-    impl Names {
-        pub fn new<'a>(_paths: impl Iterator<Item = &'a str>) -> Self {
-            Names
-        }
-    }
-
-    pub fn rename_links(text: &str, _before: &Names, old: &str, new: &str) -> Option<String> {
-        let link = |path: &str| format!("[[{}", path.trim_end_matches(".md"));
-        let changed = text.replace(&(link(old) + "]]"), &(link(new) + "]]"));
-        (changed != text).then_some(changed)
-    }
-
-    pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
-        let stem: String = wanted.trim_end_matches(".md").replace(['\\', ':', '?', '#'], "-").chars().take(150).collect();
-        let numbered = (2..).map(|n| format!("{stem} {n}.md"));
-        std::iter::once(format!("{stem}.md")).chain(numbered).find(|p| check_path(p) && !taken(p)).unwrap()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,7 +796,7 @@ mod tests {
         let id = Uuid::now_v7();
         store.create(1, id, "Tee.md").unwrap();
         let (mut a, mut b) = (device(&mut store, 1, 9), device(&mut store, 2, 9));
-        let note = Note::new();
+        let note = Note::default();
         let first = push_message(id, &note.edit("eins"));
         let (push, pushed) = job(move |s| s.receive(1, &first));
         // SQLite checks this rule only at the commit.
@@ -848,7 +823,7 @@ mod tests {
         let mut store = Store::open(&file).unwrap();
         let (good, bad) = (Uuid::now_v7(), Uuid::now_v7());
         let mut a = device(&mut store, 1, 9);
-        let note = Note::new();
+        let note = Note::default();
         let [lost, next] = ["eins", "eins zwei"].map(|text| push_message(good, &note.edit(text)));
         let create = job(move |s| s.create(1, good, "Gut.md")).0;
         let fail = job(move |s| -> Result<()> {
@@ -886,7 +861,7 @@ mod tests {
     fn the_history_keeps_a_text_after_a_pause_or_half_an_hour() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
-        let (id, note) = (Uuid::now_v7(), Note::new());
+        let (id, note) = (Uuid::now_v7(), Note::default());
         store.create(1, id, "Tee.md").unwrap();
         let count = |s: &Store| s.revisions(id).unwrap().as_array().unwrap().len();
         let write = |s: &mut Store, text: &str| s.receive(1, &push_message(id, &note.edit(text))).unwrap();

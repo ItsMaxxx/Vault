@@ -6,11 +6,13 @@ import { Decoration, DecorationSet, EditorView, keymap, WidgetType } from '@code
 import { tags as t } from '@lezer/highlight'
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
-import { getNote } from './notes'
+import { sizeLimit, wholeCharacters } from './limits'
+import { findNote, getNote } from './notes'
 import { findSection, sectionOnly, visibleRange } from './section'
+import { onNames } from './sync'
 
 export type Mode = 'inline' | 'sheet'
-export const settings: { mode: Mode; openSheet: (target: string) => void } = { mode: 'inline', openSheet: () => {} }
+export const settings: { mode: Mode; openSheet: (target: string) => void; tooLarge: () => void } = { mode: 'inline', openSheet: () => {}, tooLarge: () => {} }
 
 /** All open editors with the text they show, so the page can check that they agree. */
 export const live = new Map<EditorView, Y.Text>()
@@ -38,61 +40,76 @@ function history(place: string, text: Y.Text) {
 }
 
 const heights = new Map<string, number>()
-const nested = new WeakMap<HTMLElement, EditorView>()
-const observers = new WeakMap<HTMLElement, ResizeObserver>()
+const cleanups = new WeakMap<HTMLElement, () => void>()
 
 class EmbedWidget extends WidgetType {
-  constructor(readonly target: string, readonly place: string, readonly trail: string[]) { super() }
+  constructor(readonly target: string, readonly place: string, readonly trail: Y.Text[]) { super() }
   eq(o: EmbedWidget) { return o.place === this.place }
   get estimatedHeight() { return heights.get(this.place) ?? 160 }
   ignoreEvent() { return true }
 
   toDOM(host: EditorView) {
     const dom = document.createElement('div')
-    dom.className = 'embed'
     dom.contentEditable = 'false'
     dom.dataset.target = this.target
+    dom.addEventListener('click', e => {
+      if (!dom.classList.contains('tap')) return
+      e.stopPropagation()
+      settings.openSheet(this.target)
+    })
     const [name, ...rest] = this.target.split('#')
     const anchor = rest.join('#')
-    const text = getNote(name)
-    const range = text && anchor ? findSection(text.toString(), anchor) : null
-    const problem = IMAGE.test(name) ? 'Anhänge kommen später.'
-      : !text ? `„${name}“ gibt es nicht.`
-      : anchor && !range ? `„${anchor}“ gibt es in „${name}“ nicht.`
-      : this.trail.includes(name.trim().toLowerCase()) ? `„${name}“ enthält sich selbst.`
-      : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''
-    if (problem) {
-      dom.classList.add('embed-message')
+    let view: EditorView | undefined
+    let text: Y.Text | undefined
+    let watched: Y.Text | undefined
+
+    // Runs again when notes come, go or are renamed, and while a section is missing also when the text changes.
+    const show = () => {
+      const now = getNote(name)
+      if (view && now === text) return
+      if (view) destroyEditor(view)
+      view = undefined
+      watched?.unobserve(later)
+      watched = undefined
+      text = now
+      const range = text && anchor ? findSection(text.toString(), anchor) : null
+      const problem = IMAGE.test(name) ? 'Anhänge kommen später.'
+        : !text ? findNote(name) ? `„${name}“ wird geladen …` : `„${name}“ gibt es nicht.`
+        : anchor && !range ? `„${anchor}“ gibt es in „${name}“ nicht.`
+        : this.trail.includes(text) ? `„${name}“ enthält sich selbst.`
+        : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''
+      const readOnly = settings.mode === 'sheet'
+      dom.className = problem ? 'embed embed-message' : readOnly ? 'embed tap' : 'embed'
       dom.textContent = problem
-      return dom
+      if (problem) (watched = text)?.observe(later)
+      else view = createEditor({
+        parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
+        extra: [range ? sectionOnly(range, anchor) : [], leaveEmbed(host, dom)]
+      })
     }
-    const readOnly = settings.mode === 'sheet'
-    if (readOnly) {
-      dom.classList.add('tap')
-      dom.addEventListener('click', e => { e.stopPropagation(); settings.openSheet(this.target) })
-    }
-    const view = createEditor({
-      parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
-      extra: [range ? sectionOnly(range) : [], leaveEmbed(host, dom)]
-    })
-    nested.set(dom, view)
+    let timer = 0
+    const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
+    show()
+    onNames.add(show)
     const ro = new ResizeObserver(() => {
       if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
       host.requestMeasure()
     })
     ro.observe(dom)
-    observers.set(dom, ro)
+    cleanups.set(dom, () => {
+      ro.disconnect()
+      onNames.delete(show)
+      clearTimeout(timer)
+      watched?.unobserve(later)
+      if (view) destroyEditor(view)
+    })
     return dom
   }
 
-  destroy(dom: HTMLElement) {
-    observers.get(dom)?.disconnect()
-    const view = nested.get(dom)
-    if (view) destroyEditor(view)
-  }
+  destroy(dom: HTMLElement) { cleanups.get(dom)?.() }
 }
 
-function embedDecorations(state: EditorState, page: string, trail: string[]): DecorationSet {
+function embedDecorations(state: EditorState, page: string, trail: Y.Text[]): DecorationSet {
   const found = []
   const seen = new Map<string, number>()
   for (let n = 1; n <= state.doc.lines; n++) {
@@ -107,7 +124,7 @@ function embedDecorations(state: EditorState, page: string, trail: string[]): De
   return Decoration.set(found, true)
 }
 
-const embeds = (page: string, trail: string[]) => StateField.define<DecorationSet>({
+const embeds = (page: string, trail: Y.Text[]) => StateField.define<DecorationSet>({
   create: s => embedDecorations(s, page, trail),
   update: (d, tr) => tr.docChanged ? embedDecorations(tr.state, page, trail) : d,
   provide: f => EditorView.decorations.from(f)
@@ -163,13 +180,13 @@ export interface EditorOptions {
   name: string
   text: Y.Text
   place: string
-  trail?: string[]
+  trail?: Y.Text[]
   readOnly?: boolean
   extra?: Extension
 }
 
 export function createEditor(o: EditorOptions): EditorView {
-  const trail = [...(o.trail ?? []), o.name.trim().toLowerCase()]
+  const trail = [...(o.trail ?? []), o.text]
   const view = new EditorView({
     parent: o.parent,
     state: EditorState.create({
@@ -184,6 +201,8 @@ export function createEditor(o: EditorOptions): EditorView {
         // CodeMirror turns all writing aids off by default.
         EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        sizeLimit(() => settings.tooLarge()),
+        wholeCharacters,
         yCollab(o.text, null, { undoManager: history(o.place, o.text) }),
         embeds(o.place, trail)
       ]

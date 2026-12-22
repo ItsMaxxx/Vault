@@ -59,7 +59,7 @@ async fn a_change_is_confirmed_and_goes_to_the_others() {
     let (mut a, mut b) = (server.device().await, server.device().await);
     let (id, _) = a.create("Tee.md").await;
     b.next().await;
-    let note = Note::new();
+    let note = Note::default();
     let update = note.edit("Grüner Tee 🍵");
     a.send(PUSH, id, 77, &update).await;
     let (number, seq) = a.next().await.frame(ACK);
@@ -79,7 +79,7 @@ async fn a_change_is_confirmed_and_goes_to_the_others() {
     b.rest().await;
     b.send(PULL, id, 0, &known).await;
     let (seq, diff) = b.next().await.frame(DIFF);
-    assert_eq!((seq, Note::new().apply(&diff).unwrap()), (3, Applied::Missing));
+    assert_eq!((seq, Note::default().apply(&diff).unwrap()), (3, Applied::Missing));
 }
 
 #[tokio::test]
@@ -161,11 +161,11 @@ async fn renaming_adapts_links_everywhere() {
         a.json(json!({ "t": "rename", "id": id, "path": path })).await;
         assert_eq!(a.next().await.json(), json!({ "t": "refused", "id": id, "op": "rename", "reason": reason }));
     }
-    a.json(json!({ "t": "rename", "id": tea, "path": "Kräuter/Tee.md" })).await;
+    a.json(json!({ "t": "rename", "id": tea, "path": "Kräuter/Grüner Tee.md" })).await;
     for device in [&mut a, &mut b] {
-        assert_eq!(device.next().await.json(), json!({ "t": "doc", "id": tea, "path": "Kräuter/Tee.md", "seq": 5 }));
+        assert_eq!(device.next().await.json(), json!({ "t": "doc", "id": tea, "path": "Kräuter/Grüner Tee.md", "seq": 5 }));
         assert_eq!(device.next().await.frame(UPDATE).0, 6);
-        assert_eq!(device.pull(list).await.1, "Heute [[Kräuter/Tee]] 🍵");
+        assert_eq!(device.pull(list).await.1, "Heute [[Grüner Tee]] 🍵");
     }
     let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{list}/revisions")).await).unwrap();
     assert_eq!((&history[0]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));

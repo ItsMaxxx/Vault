@@ -6,7 +6,7 @@ use std::{env, fs, process, thread};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
-use vault_server::{http, store::Handle};
+use vault_server::{folder::Folder, http, store::Handle};
 
 const USAGE: &str = "vault-server --state <Ordner> --web <Ordner> [--port <n>] (--notes <Ordner> [--container] | --demo)";
 
@@ -100,28 +100,6 @@ async fn stop_signal() {
 #[cfg(not(unix))]
 async fn stop_signal() {
     let _ = tokio::signal::ctrl_c().await;
-}
-
-use stand_in::Folder;
-
-/// INTEGRATION: delete this module and import `vault_server::folder::Folder`.
-mod stand_in {
-    use std::{path::PathBuf, sync::mpsc::Receiver};
-    use vault_server::folder::FolderStore;
-
-    pub struct Folder;
-
-    impl Folder {
-        /// Checks that the folder belongs to this vault. With an empty database: marks the folder and reads all notes.
-        pub fn open(_root: PathBuf, _store: Box<dyn FolderStore>) -> anyhow::Result<Folder> {
-            Ok(Folder)
-        }
-
-        /// Works until the sender is dropped, then does one last round.
-        pub fn run(self, stop: Receiver<()>) {
-            let _ = stop.recv();
-        }
-    }
 }
 
 #[cfg(test)]

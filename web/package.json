@@ -4,10 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "dev:lan": "vite --host",
     "build": "tsc --noEmit && vite build",
-    "test": "playwright test"
+    "test": "cargo build -j 3 && npm run build && vite build --mode test --outDir dist-test && playwright test"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

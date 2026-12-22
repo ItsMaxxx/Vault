@@ -20,5 +20,6 @@ yrs = { version = "=0.28.2", features = ["small-client", "sync"] }
 
 [dev-dependencies]
 futures-util = "0.3"
+rand = "0.10"
 tempfile = "3"
 tokio-tungstenite = "0.29"

@@ -3,25 +3,58 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1c1e21">
 <title>Vault</title>
+<link rel="icon" href="/icon.svg">
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-<header>
-  <strong>Vault</strong>
-  <select id="note" aria-label="Notiz"></select>
-  <select id="mode" aria-label="Embeds bearbeiten">
-    <option value="auto">Embeds: automatisch</option>
-    <option value="inline">Embeds: direkt in der Seite</option>
-    <option value="sheet">Embeds: eigenes Blatt</option>
-  </select>
-  <span id="status" role="status"></span>
-</header>
-<main id="editor"></main>
+<nav id="list" aria-label="Notizen">
+  <div class="bar">
+    <input id="filter" type="search" placeholder="Notizen filtern" aria-label="Notizen filtern" autocomplete="off">
+    <button id="new">Neu</button>
+    <button id="list-close" class="phone" aria-label="Liste schließen">✕</button>
+  </div>
+  <div id="entries"></div>
+  <button id="trash-open" class="plain">Papierkorb</button>
+</nav>
+<div id="content">
+  <header>
+    <button id="menu" class="phone" aria-label="Liste öffnen">☰</button>
+    <h1 id="title"></h1>
+    <button id="status" class="plain" aria-live="polite"></button>
+  </header>
+  <div id="tools" hidden>
+    <button id="rename">Umbenennen</button>
+    <button id="history-open">Verlauf</button>
+    <button id="delete">Löschen</button>
+    <select id="mode" aria-label="Embeds bearbeiten">
+      <option value="auto">Embeds: automatisch</option>
+      <option value="inline">Embeds: direkt in der Seite</option>
+      <option value="sheet">Embeds: eigenes Blatt</option>
+    </select>
+  </div>
+  <main id="editor"></main>
+</div>
 <dialog id="sheet">
-  <div class="sheet-bar"><span id="sheet-title"></span><button id="sheet-close">Fertig</button></div>
+  <div class="bar"><span id="sheet-title"></span><button id="sheet-close">Fertig</button></div>
   <div id="sheet-editor"></div>
 </dialog>
+<dialog id="name">
+  <form method="dialog">
+    <div class="bar"><strong id="name-title"></strong><button value="" formnovalidate>Abbrechen</button></div>
+    <label>Name<input id="name-input" required maxlength="190" autocomplete="off"></label>
+    <p class="muted">Mit „Ordner/“ davor liegt die Notiz in einem Ordner.</p>
+    <button id="name-ok" class="main" value="ok"></button>
+  </form>
+</dialog>
+<dialog id="info">
+  <div class="bar"><strong id="info-title"></strong><button id="info-close">Schließen</button></div>
+  <div id="info-body"></div>
+</dialog>
+<div id="toast" role="alert" hidden><span id="toast-text"></span><button id="toast-action"></button></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

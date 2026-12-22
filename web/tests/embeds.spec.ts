@@ -1,4 +1,8 @@
-import { expect, Page, test } from '@playwright/test'
+import { Page } from '@playwright/test'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, Server, test } from './fixture'
+import { openNote } from './page'
 
 const note = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n).toString() as string, name)
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`).first().locator('> .cm-editor > .cm-scroller > .cm-content')
@@ -28,12 +32,25 @@ const setCursor = (page: Page, target: string, where: string, end: boolean) => p
   }
 }, [target, where, end] as const)
 
+/** The largest real page has 78 embeds of 70 notes, so the speed test has the same shape. */
+async function writeLargePage(server: Server) {
+  await mkdir(join(server.notes, 'Bausteine'), { recursive: true })
+  for (let i = 1; i <= 70; i++) {
+    await writeFile(join(server.notes, `Bausteine/Baustein ${i}.md`),
+      `## Kurz\nBaustein ${i} in einem Satz.\n\n## Erklärung\n${'Ein Absatz mit etwas Text zum Messen. '.repeat(12)}\n\n- Punkt eins\n- Punkt zwei\n`)
+  }
+  await writeFile(join(server.notes, 'Großtest (78 Embeds).md'), Array.from({ length: 78 }, (_, i) => `# Abschnitt ${i + 1}\n![[Baustein ${(i % 70) + 1}]]\n`).join('\n'))
+}
+
 let errors: string[]
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, server }) => {
   errors = []
   page.on('pageerror', e => errors.push(e.message))
   page.on('console', m => { if (m.type() === 'error' && !m.text().includes('404')) errors.push(m.text()) })
-  await page.goto('/')
+  await writeLargePage(server)
+  await server.start()
+  await page.goto(server.url)
+  await openNote(page, 'Koffein und Schlaf')
   await page.selectOption('#mode', 'inline')
   await expect(embed(page, 'Koffein')).toBeVisible()
 })
@@ -149,7 +166,7 @@ test('text composed by an input method lands once, also next to hidden text', as
 })
 
 test('the undo history survives scrolling an embed out of view', async ({ page }) => {
-  await page.selectOption('#note', 'Großtest (78 Embeds)')
+  await openNote(page, 'Großtest (78 Embeds)')
   await cursor(page, 'Baustein 1', 'einem Satz.')
   await page.keyboard.type('ZZ')
   await page.evaluate(() => scrollTo(0, document.body.scrollHeight))
@@ -162,7 +179,7 @@ test('the undo history survives scrolling an embed out of view', async ({ page }
 })
 
 test('the page with 78 embeds opens in under a second', async ({ page }) => {
-  await page.selectOption('#note', 'Großtest (78 Embeds)')
+  await openNote(page, 'Großtest (78 Embeds)')
   await expect(page.locator('#status')).toContainText('geöffnet in')
   await page.waitForTimeout(300)
   const ms = Number(/in (\d+) ms/.exec((await page.locator('#status').textContent())!)![1])
@@ -201,7 +218,7 @@ test('scrolling to the end stays at the end', async ({ page }) => {
 })
 
 test('slow scrolling through 78 embeds never jumps back', async ({ page }) => {
-  await page.selectOption('#note', 'Großtest (78 Embeds)')
+  await openNote(page, 'Großtest (78 Embeds)')
   const back = await page.evaluate(async () => {
     let worst = 0
     for (let i = 0; i < 70; i++) {
