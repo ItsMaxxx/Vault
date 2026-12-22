@@ -58,16 +58,18 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
-    fs::create_dir_all(&args.state).context("Der Ordner für --state lässt sich nicht anlegen")?;
     let demo = args.notes.is_none();
-    let notes = args.notes.unwrap_or_else(|| args.state.join("notes"));
+    // The whole network may read the example notes, so nothing of anybody else must ever lie there.
+    let state = if demo { args.state.join("demo") } else { args.state };
+    fs::create_dir_all(&state).context("Der Ordner für --state lässt sich nicht anlegen")?;
+    let notes = args.notes.unwrap_or_else(|| state.join("notes"));
     if demo && !notes.exists() {
         fs::create_dir(&notes)?;
         for (name, text) in DEMO {
             fs::write(notes.join(name), text)?;
         }
     }
-    let store = Handle::open(&args.state.join("vault.db"))?;
+    let store = Handle::open(&state.join("vault.db"))?;
     let folder = Folder::open(notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
     let (stop_folder, stopped) = mpsc::channel();
 
@@ -97,9 +99,11 @@ async fn stop_signal() {
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 async fn stop_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // When its window is closed, Windows gives the program a few seconds.
+    let mut closed = tokio::signal::windows::ctrl_close().expect("closing the window");
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = closed.recv() => {} }
 }
 
 #[cfg(test)]

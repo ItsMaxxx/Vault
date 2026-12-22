@@ -2,6 +2,9 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -51,11 +54,32 @@ impl Server {
     }
 
     pub async fn device_and_welcome(&self) -> (Device, Value) {
-        let mut device = Device::connect(self.port).await.unwrap();
-        device.json(json!({ "t": "hello", "proto": 1 })).await;
-        let welcome = device.next().await.json();
-        (device, welcome)
+        Device::hello(self.port).await
     }
+}
+
+/// The real program. Ends with the test.
+pub struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn start(dir: &Path, notes: &[&str]) -> (Running, u16) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-server"))
+        .args(["--port", "0", "--state", "state", "--web", "web"])
+        .args(notes)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("Vault: http://127.0.0.1:").expect("not started").parse().unwrap();
+    (Running(child), port)
 }
 
 #[derive(Debug)]
@@ -88,6 +112,14 @@ pub struct Device {
 }
 
 impl Device {
+    /// The device and the welcome it got.
+    pub async fn hello(port: u16) -> (Device, Value) {
+        let mut device = Device::connect(port).await.unwrap();
+        device.json(json!({ "t": "hello", "proto": 1 })).await;
+        let welcome = device.next().await.json();
+        (device, welcome)
+    }
+
     pub async fn connect(port: u16) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
         Device::connect_as(port, &format!("127.0.0.1:{port}"), &format!("http://127.0.0.1:{port}")).await
     }

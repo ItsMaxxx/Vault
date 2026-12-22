@@ -3,14 +3,10 @@
 mod common;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use common::*;
 use rusqlite::Connection;
-use serde_json::json;
 use uuid::Uuid;
 use vault_server::crdt::{Applied, Note};
 
@@ -20,36 +16,11 @@ const DEVICES: u64 = 4;
 /// Note, update, number in the database.
 type Confirmed = Vec<(Uuid, Vec<u8>, u64)>;
 
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start(dir: &Path) -> (Running, u16) {
-    let arg = |name: &str| dir.join(name).into_os_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-server"))
-        .args(["--port".into(), "0".into(), "--state".into(), arg("state"), "--web".into(), arg("web"), "--notes".into(), arg("notes")])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let port = line.trim().strip_prefix("Vault: http://127.0.0.1:").expect("not started").parse().unwrap();
-    (Running(child), port)
-}
-
 /// Writes until the connection breaks. Several changes are always on their way.
-async fn write(port: u16, ids: Vec<Uuid>, mut random: Random) -> Confirmed {
+async fn write(mut device: Device, ids: Vec<Uuid>, mut random: Random) -> Confirmed {
     let mut confirmed = Vec::new();
     let mut notes = HashMap::new();
     let mut open = HashMap::new();
-    let mut device = Device::connect(port).await.unwrap();
-    device.json(json!({ "t": "hello", "proto": 1 })).await;
-    device.next().await;
     for id in &ids {
         device.send(PULL, *id, 0, &[]).await;
     }
@@ -88,10 +59,9 @@ async fn nothing_confirmed_is_lost_when_the_program_is_killed() {
     for name in ["web", "notes"] {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
-    let (first, port) = start(dir.path());
-    let mut device = Device::connect(port).await.unwrap();
-    device.json(json!({ "t": "hello", "proto": 1 })).await;
-    let vault = device.next().await.json()["vault"].clone();
+    let (first, port) = start(dir.path(), &["--notes", "notes"]);
+    let (mut device, welcome) = Device::hello(port).await;
+    let vault = &welcome["vault"];
     let mut ids = Vec::new();
     for n in 0..3 {
         ids.push(device.create(&format!("{n}.md")).await.0);
@@ -106,11 +76,9 @@ async fn nothing_confirmed_is_lost_when_the_program_is_killed() {
         assert_eq!(healthy, "ok");
         drop(database);
 
-        let (running, port) = start(dir.path());
-        let mut device = Device::connect(port).await.unwrap();
-        device.json(json!({ "t": "hello", "proto": 1 })).await;
-        let welcome = device.next().await.json();
-        assert_eq!((&welcome["vault"], welcome["docs"].as_array().unwrap().len()), (&vault, ids.len()));
+        let (running, port) = start(dir.path(), &["--notes", "notes"]);
+        let (mut device, welcome) = Device::hello(port).await;
+        assert_eq!((&welcome["vault"], welcome["docs"].as_array().unwrap().len()), (vault, ids.len()));
         assert!(welcome["seq"].as_u64().unwrap() >= confirmed.iter().map(|c| c.2).max().unwrap_or(0));
         for id in &ids {
             device.send(PULL, *id, 0, &[]).await;
@@ -122,7 +90,11 @@ async fn nothing_confirmed_is_lost_when_the_program_is_killed() {
         if round == ROUNDS {
             break;
         }
-        let devices: Vec<_> = (0..DEVICES).map(|n| tokio::spawn(write(port, ids.clone(), Random(round * DEVICES + n)))).collect();
+        let mut devices = Vec::new();
+        for n in 0..DEVICES {
+            let (device, _) = Device::hello(port).await;
+            devices.push(tokio::spawn(write(device, ids.clone(), Random(round * DEVICES + n))));
+        }
         tokio::time::sleep(Duration::from_millis(30 + random.below(400) as u64)).await;
         drop(running);
         for device in devices {

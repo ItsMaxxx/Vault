@@ -183,7 +183,7 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 
 `vault-server --state <Ordner> --web <Ordner> [--port <n>] (--notes <Ordner> [--container] | --demo)`
 
-Mit `--demo` liegen die Notizen in `<state>/notes` und werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C und SIGTERM beenden ihn sauber.
+Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
 
 `Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben.
 
