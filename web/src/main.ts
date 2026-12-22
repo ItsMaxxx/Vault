@@ -2,6 +2,7 @@ import { EditorView } from '@codemirror/view'
 import { createEditor, destroyEditor, focusAt, live, settings } from './editor'
 import { baseName, findNote, getNote, nameKey, stem } from './notes'
 import { findSection, guard, unguarded } from './section'
+import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
@@ -321,7 +322,7 @@ let old: Awaited<ReturnType<typeof leftovers>> = []
 /** One text that must never claim more than is true. */
 function showStatus() {
   let wrong = 0
-  for (const [view, text] of live) if (view.state.doc.toString() !== text.toString()) wrong++
+  for (const [view, text] of live) if (!agrees(view, text)) wrong++
   const all = [...notes.values()]
   const refused = all.filter(n => n.refused)
   const storing = all.some(n => n.storing)

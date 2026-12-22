@@ -1,14 +1,15 @@
-import { defaultKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, indentWithTab, insertNewlineAndIndent } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
 import { Decoration, DecorationSet, EditorView, keymap, WidgetType } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
-import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
+import { yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
 import { findNote, getNote } from './notes'
 import { findSection, Range, sectionOnly, visibleRange } from './section'
+import { sharedText } from './shared'
 import { onNames } from './sync'
 
 export type Mode = 'inline' | 'sheet'
@@ -235,7 +236,7 @@ export function createEditor(o: EditorOptions): EditorView {
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
         sizeLimit(() => settings.tooLarge()),
         wholeCharacters,
-        yCollab(o.text, null, { undoManager: history(o.place, o.text) }),
+        sharedText(o.text, history(o.place, o.text)),
         embeds(o.place, trail)
       ]
     })
@@ -248,3 +249,5 @@ export function destroyEditor(view: EditorView) {
   live.delete(view)
   view.destroy()
 }
+        // Chrome on Android makes two line breaks of Enter if the selection reaches the end of a line.
+        EditorView.inputHandler.of((view, from, to, text) => text === '\n\n' && from < to && insertNewlineAndIndent(view)),
