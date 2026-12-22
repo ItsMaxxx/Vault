@@ -133,24 +133,24 @@ Eine Schleife, alle 2 Sekunden: offene Schreibvorgänge klären, lesen, schreibe
 
 Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese Notiz übersprungen, als Problem gemeldet und im nächsten Durchlauf erneut versucht.
 
-**Klären.** Temporäre Dateien liegen in `<notes>/.vault/tmp/<Notiz-ID>`. Ein begonnener Schreibvorgang wird vor allem anderen entschieden: Ist die temporäre Datei noch da, fand das Umbenennen nicht statt: löschen, `abort_write`. Ist sie weg, fand es statt: `end_write`. Erst danach wird die Datei mit dem bekannten Stand verglichen.
+**Klären.** Temporäre Dateien liegen in `<notes>/.vault/tmp/<Notiz-ID>`. Ein begonnener Schreibvorgang wird vor allem anderen entschieden: Ist die temporäre Datei noch da, fand das Umbenennen nicht statt: `abort_write`, erst danach löschen. Ist sie weg, fand es statt: `end_write`. (Andersherum sähe ein Absturz nach dem Löschen wie ein gelungener Schreibvorgang aus, und die Änderung ginge verloren.) Übrige temporäre Dateien werden gelöscht. Erst danach wird die Datei mit dem bekannten Stand verglichen.
 
 **Lesen.** Größe und Änderungszeit jeder `.md`-Datei mit dem letzten Durchlauf vergleichen; beim Start und einmal pro Stunde den Inhalt aller Dateien. Eine Datei wird erst übernommen, wenn sie zwei Durchläufe lang gleich blieb; beim ersten Einlesen in eine leere Datenbank sofort.
 
-- Neu: Notiz anlegen. Gleicher Inhalt wie eine verschwundene Notiz, auf beiden Seiten eindeutig: umbenannt, die ID bleibt.
+- Neu: Notiz anlegen. Gleicher Inhalt wie eine verschwundene Notiz, auf beiden Seiten eindeutig: umbenannt, die ID bleibt. Ebenso, wenn sich nur die Schreibweise des Pfads geändert hat. Wurde die Notiz auch in der App umbenannt, gilt der Name aus der App.
 - Neu, aber der Pfad gehört schon einer Notiz ohne Datei: Bei gleichem Text ist es ihre Datei. Sonst behält die Datei den Namen, und die andere Notiz bekommt den Zusatz ` 2`. Hat die andere Notiz eine eigene Datei (`a.md` und `A.md` unter Linux), wird die zweite nicht eingelesen und als Problem gemeldet.
 - Geändert: Der Server nimmt den Stand, der zuletzt im Ordner lag (`disk_state`), ändert ihn wie ein weiteres Gerät zum Dateiinhalt und führt das mit dem aktuellen Stand zusammen.
 - Verschwunden, zwei Durchläufe lang: Notiz löschen. Wurde sie seit dem letzten Schreiben geändert, wird stattdessen die Datei zurückgeschrieben; das entscheidet die Datenbank in der Transaktion.
-- Verschwunden ist eine Datei nur, wenn ihr Ordner fehlerfrei gelesen wurde oder nachweislich fehlt. Unlesbare und ungültige Dateien gelten als vorhanden. Solange eine neue Datei noch nicht übernommen ist, wird nichts gelöscht.
+- Verschwunden ist eine Datei nur, wenn ihr Ordner fehlerfrei gelesen wurde oder nachweislich fehlt. Unlesbare und ungültige Dateien gelten als vorhanden. Verknüpfungen auch. Solange eine neue Datei noch nicht übernommen oder nicht lesbar ist, wird nichts gelöscht; eine neue Datei, die keine Notiz sein kann, hält nichts auf.
 - Mehr als 10 verschwundene Dateien innerhalb von 10 Minuten: keine weitere Notiz löschen, Dateien zurückschreiben, Hinweis zeigen.
 
 **Schreiben.**
 
-1. Hat sich der Pfad geändert: die alte Datei direkt auf den neuen Namen umbenennen, dann `file_at`. Das Ziel muss frei sein; dieselbe Datei in anderer Schreibweise gilt als frei. Es gibt nie einen Moment mit zwei Dateien. Bricht der Server dazwischen ab, liegt am alten Pfad nichts und am Pfad der Notiz eine Datei: `file_at` nachholen.
+1. Hat sich der Pfad geändert: die alte Datei direkt auf den neuen Namen umbenennen, dann `file_at`. Das Ziel muss frei sein; dieselbe Datei in anderer Schreibweise gilt als frei. Liegt dort die Datei einer anderen Notiz, die selbst noch umzieht, wird gewartet; warten Notizen im Kreis aufeinander, bekommt eine einen freien Pfad (`occupied`), ebenso wenn dort eine fremde Datei liegt. Es gibt nie einen Moment mit zwei Dateien. Bricht der Server dazwischen ab, liegt am alten Pfad nichts und am Pfad der Notiz eine Datei: `file_at` nachholen.
 2. Ist die Notiz gelöscht: Datei löschen, falls ihr Hash der bekannte ist, dann `forget_file`. Sonst wird sie als geändert eingelesen, und die Notiz lebt wieder auf.
 3. Neuer Inhalt: `next_write` liefert ihn. In die temporäre Datei schreiben und auf die Platte zwingen.
 4. `begin_write` hält Hash und Stand in der Datenbank fest.
-5. Prüfen, dass die Zieldatei noch den bekannten Hash hat (oder fehlt, wenn die Notiz noch keine Datei hat). Sonst temporäre Datei löschen, `abort_write`; der nächste Durchlauf liest die Datei ein. Liegt dort etwas, das keine Notiz ist: `occupied`, die Notiz bekommt einen freien Pfad.
+5. Prüfen, dass die Zieldatei noch den bekannten Hash hat (oder fehlt, wenn die Notiz noch keine Datei hat). Sonst `abort_write`; der nächste Durchlauf löscht die temporäre Datei und liest die Zieldatei ein. Liegt dort etwas, das keine Notiz ist: `occupied`, die Notiz bekommt einen freien Pfad.
 6. Auf den Zielnamen umbenennen, unter Linux beide Ordner auf die Platte zwingen, dann `end_write`.
 
 **Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults. Beim Start, bevor der Server Verbindungen annimmt: Ist die Datenbank leer, wird die Datei geschrieben, bevor die erste Notiz eingelesen wird. In jedem Durchlauf: Fehlt sie oder ist sie fremd (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
