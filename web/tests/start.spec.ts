@@ -33,7 +33,7 @@ function folder(path: string, note: string) {
 const copies = () => Object.fromEntries(readdirSync(join(dir, 'daten/kopien')).map(name => [name, readdirSync(join(dir, 'daten/kopien', name, 'notizen'))]))
 
 test('folders with the same name get copies of their own', () => {
-  const start = (path: string) => spawnSync(process.execPath, [join(dir, 'start.mjs'), path], { env })
+  const start = (path: string) => spawnSync(process.execPath, [join(dir, 'start.mjs'), path], { env, windowsHide: true })
   const [work, home] = [folder('Arbeit/Notizen', 'Plan'), folder('Privat/Notizen', 'Tagebuch')]
   start(work)
   start(home)
@@ -47,7 +47,7 @@ test('a folder dropped on Start.cmd may have any name', () => {
   test.skip(process.platform !== 'win32', 'Start.cmd is for Windows')
   // As the Explorer does it: quotes only if there is a space.
   const drop = (path: string) => spawnSync('cmd.exe', ['/c', `""${join(dir, 'Start.cmd')}" ${path.includes(' ') ? `"${path}"` : path}"`],
-    { env, input: '', encoding: 'utf8', windowsVerbatimArguments: true }).stdout
+    { env, input: '', encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true }).stdout
   const names = ['Notizen', 'Meine Notizen', 'Notizen&ver', 'Öl^b(c)', '100%PATH%', 'Hallo!Du!', 'Tee & (Kaffee) ^ 5% !x!']
   for (const name of names) expect(drop(folder(name, name))).not.toContain('Microsoft Windows')
   expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))

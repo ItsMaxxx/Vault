@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 
 /** With VAULT_IMAGE the tests run against this Docker image instead of the program built here. */
 const image = process.env.VAULT_IMAGE
-const docker = (...args: string[]) => execFileSync('docker', args, { stdio: ['ignore', 'pipe', 'ignore'] })
+const docker = (...args: string[]) => execFileSync('docker', args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
 
 /** Docker gives a container a new random port at every start, but a page must find its server again. */
 const freePort = () => new Promise<number>(ok => {
@@ -30,7 +30,7 @@ export class Server {
       this.url = `http://127.0.0.1:${await freePort()}`
       this.container = docker('create', '-p', `127.0.0.1:${new URL(this.url).port}:8080`, '-v', `${this.notes}:/notes`, '-v', `${resolve(web)}:/web:ro`, image).toString().trim()
     }
-    const options = { stdio: ['ignore', 'pipe', 'inherit'] as ['ignore', 'pipe', 'inherit'] }
+    const options = { stdio: ['ignore', 'pipe', 'inherit'] as ['ignore', 'pipe', 'inherit'], windowsHide: true }
     const child = this.process = image ? spawn('docker', ['start', '--attach', this.container], options)
       : spawn('../target/debug/vault-server', ['--state', this.state, '--web', web,
         '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes]], options)

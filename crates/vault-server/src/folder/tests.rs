@@ -921,7 +921,10 @@ fn an_empty_database_needs_an_existing_folder() {
 
 #[cfg(windows)]
 fn link(target: &Path, link: &Path) {
-    let done = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target]).output().unwrap();
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("cmd");
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let done = command.args(["/c", "mklink", "/J"]).args([link, target]).output().unwrap();
     assert!(done.status.success());
 }
 #[cfg(unix)]

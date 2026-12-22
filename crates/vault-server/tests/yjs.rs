@@ -4,7 +4,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 use common::*;
 use serde_json::Value;
@@ -18,7 +17,7 @@ async fn both_kinds_of_yjs_end_with_the_same_text() {
     let (id, _) = device.create("Tee.md").await;
 
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut node = Command::new("node");
+    let mut node = command("node");
     node.arg(here.join("tests/yjs.mjs")).arg(here.join("../../web")).args([server.port.to_string(), id.to_string(), "800".into()]);
     let output = tokio::task::spawn_blocking(move || node.output().unwrap()).await.unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

@@ -68,8 +68,17 @@ impl Drop for Running {
     }
 }
 
+/// A program that never opens a console window on the screen of whoever runs the tests.
+pub fn command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
+
 pub fn start(dir: &Path, notes: &[&str]) -> (Running, u16) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-server"))
+    let mut child = command(env!("CARGO_BIN_EXE_vault-server"))
         .args(["--port", "0", "--state", "state", "--web", "web"])
         .args(notes)
         .current_dir(dir)
