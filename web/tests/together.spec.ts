@@ -23,7 +23,10 @@ function random(seed: number) {
   }
 }
 
-/** Puts the cursor at the end of a random line, or selects one of the first words, which may be deleted. */
+/**
+ * Puts the cursor at the start of a random line, or selects one of the first words, which may be deleted.
+ * Not at the end: there somebody else may be in the middle of a marker, and nobody can say whose next letter comes first.
+ */
 const place = (page: Page, pick: number, word: boolean) => page.evaluate(([pick, word]) => {
   const [[view]] = [...(window as any).vault.live]
   const { doc } = view.state
@@ -31,7 +34,7 @@ const place = (page: Page, pick: number, word: boolean) => page.evaluate(([pick,
   const line = doc.line(pick % doc.lines + 1)
   const found = words[pick % (words.length || 1)]
   view.focus()
-  view.dispatch({ selection: word && found ? { anchor: found.index, head: found.index + found[0].length } : { anchor: line.to } })
+  view.dispatch({ selection: word && found ? { anchor: found.index, head: found.index + found[0].length } : { anchor: line.from } })
   return Boolean(word && found)
 }, [pick, word] as const)
 

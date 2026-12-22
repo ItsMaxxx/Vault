@@ -102,8 +102,8 @@ test('two offline notes with the same name both stay', async ({ page, browser, s
   await saved(page)
   await wake(other)
   await saved(other)
-  await expect.poll(() => text(page, 'Doppelt 2')).toBe('zwei')
-  expect(await text(page, 'Doppelt')).toBe('eins')
+  // Who connects first keeps the name.
+  await expect.poll(async () => [await text(page, 'Doppelt'), await text(page, 'Doppelt 2')].sort()).toEqual(['eins', 'zwei'])
 })
 
 test('an answer lost after saving leads to one copy of the text, not two', async ({ page, server }) => {
