@@ -42,6 +42,14 @@ function history(place: string, text: Y.Text) {
   return h
 }
 
+/** When the work that is running now began to build embeds. */
+let begun = 0
+/** Embeds of very large notes take long. After a while the others wait, so that the page can answer in between. */
+function busy() {
+  if (!begun) { begun = performance.now(); setTimeout(() => { begun = 0 }) }
+  return performance.now() - begun > 300
+}
+
 const heights = new Map<string, number>()
 const cleanups = new WeakMap<HTMLElement, () => void>()
 
@@ -72,6 +80,7 @@ class EmbedWidget extends WidgetType {
     const show = () => {
       const now = getNote(name)
       if (view && now === text) return
+      if (busy()) return later()
       if (view) destroyEditor(view)
       view = undefined
       watched?.unobserve(later)
@@ -123,14 +132,19 @@ class EmbedWidget extends WidgetType {
 function embedDecorations(state: EditorState, page: string, trail: Y.Text[]): DecorationSet {
   const found = []
   const seen = new Map<string, number>()
-  for (let n = 1; n <= state.doc.lines; n++) {
-    const line = state.doc.line(n)
-    const target = EMBED.exec(line.text)?.[1].trim()
-    if (!target) continue
-    const count = seen.get(target) ?? 0
-    seen.set(target, count + 1)
-    found.push(Decoration.line({ class: 'embed-line' }).range(line.from))
-    found.push(Decoration.widget({ widget: new EmbedWidget(target, `${page}>${target}*${count}`, trail), block: true, side: 1 }).range(line.to))
+  const shown = state.field(visibleRange, false) ?? { from: 0, to: state.doc.length }
+  const first = state.doc.lineAt(shown.from)
+  let from = first.from
+  for (const text of state.doc.iterLines(first.number, state.doc.lineAt(shown.to).number + 1)) {
+    const to = from + text.length
+    const target = EMBED.exec(text)?.[1].trim()
+    if (target) {
+      const count = seen.get(target) ?? 0
+      seen.set(target, count + 1)
+      found.push(Decoration.line({ class: 'embed-line' }).range(from))
+      found.push(Decoration.widget({ widget: new EmbedWidget(target, `${page}>${target}*${count}`, trail), block: true, side: 1 }).range(to))
+    }
+    from = to + 1
   }
   return Decoration.set(found, true)
 }

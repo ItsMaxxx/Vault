@@ -1,6 +1,6 @@
 import { Page } from '@playwright/test'
 import { expect, test } from './fixture'
-import { device, keyboard, openNote, reveal, type, writeLargePage } from './page'
+import { device, keyboard, openNote, reveal, type, write, writeLargePage } from './page'
 
 const note = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n).toString() as string, name)
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`).first().locator('> .cm-editor > .cm-scroller > .cm-content')
@@ -243,6 +243,26 @@ test('scrolling to the end stays at the end', async ({ page }) => {
   await page.evaluate(() => scrollTo(0, document.body.scrollHeight))
   await page.waitForTimeout(300)
   expect(await page.evaluate(() => scrollY)).toBeGreaterThan(500)
+})
+
+test('nested sections of very large notes do not freeze the page', async ({ page, server }) => {
+  for (let n = 1; n <= 4; n++) {
+    await write(server, `Riese ${n}.md`, `# A\n${n < 4 ? `![[Riese ${n + 1}#A]]\n`.repeat(10) : ''}\n# Rest\n${'Zeile\n'.repeat(80_000)}`)
+  }
+  await server.stop()
+  await server.start()
+  await page.reload()
+  await expect(page.locator('#status')).toContainText('Alles auf dem Server', { timeout: 10_000 })
+  await page.evaluate(() => {
+    const w = window as any
+    let last = performance.now()
+    w.longest = 0
+    setInterval(() => { const now = performance.now(); w.longest = Math.max(w.longest, now - last); last = now }, 20)
+  })
+  await openNote(page, 'Riese 1')
+  await expect(page.locator('.embed[data-target="Riese 4#A"]').first()).toBeVisible()
+  await expect(page.locator('.embed-message', { hasText: 'Zu tief' })).toHaveCount(0)
+  expect(await page.evaluate(() => (window as any).longest)).toBeLessThan(1500)
 })
 
 test('slow scrolling through 78 embeds never jumps back', async ({ page }) => {
