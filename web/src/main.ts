@@ -2,7 +2,7 @@ import { EditorView } from '@codemirror/view'
 import { createEditor, destroyEditor, live, settings } from './editor'
 import { baseName, findNote, getNote, nameKey, stem } from './notes'
 import { findSection, guard, sectionOnly, unguarded } from './section'
-import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf } from './sync'
+import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const modeSelect = $<HTMLSelectElement>('mode')
@@ -41,6 +41,7 @@ function toast(text: string, action?: string, run?: () => void) {
 }
 const reasons: Record<string, string> = {
   offline: 'Das geht nur mit Verbindung zum Server.',
+  lost: 'Die Verbindung ist dabei abgebrochen. Ob es geklappt hat, siehst du, sobald sie wieder da ist.',
   path_taken: 'Eine Notiz mit diesem Namen gibt es schon.',
   path_invalid: 'Dieser Name geht nicht. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]',
   too_large: 'Das ist zu groß für den Server.'
@@ -57,6 +58,7 @@ const open = (note: Note) => { location.hash = note.id; document.body.classList.
 
 function showPage(rebuild = false) {
   const note = current()
+  sync.open = note?.id ?? ''
   document.title = note ? `${baseName(note.path)} – Vault` : 'Vault'
   $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
   $('tools').hidden = !note
@@ -67,7 +69,7 @@ function showPage(rebuild = false) {
   $('editor').replaceChildren()
   if (!note?.loaded) {
     $('editor').append(el('p', 'muted', !location.hash ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
-      : note || !ready() ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
+      : note || !ready() ? sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
   }
   // A narrow touch screen edits embeds in a sheet, everything else in place.
@@ -239,17 +241,17 @@ function showStatus() {
   let wrong = 0
   for (const [view, text] of live) if (view.state.doc.toString() !== text.toString()) wrong++
   const all = [...notes.values()]
-  const large = all.filter(n => n.tooLarge)
+  const refused = all.filter(n => n.refused)
   const storing = all.some(n => n.storing)
-  const unsent = sync.pending + all.filter(n => n.isNew).length
+  const unsent = unsentCount() + all.filter(n => n.isNew).length
   const local = unsent ? `${count(unsent, 'Änderung', 'Änderungen')} nur auf diesem Gerät` : ''
   const missing = all.filter(n => !n.complete && !n.isNew).length
-  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || large.length || old.length
+  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused.length || old.length
   const text = [
     wrong || guard.breaches ? 'Fehler in der Anzeige, bitte neu laden' : '',
     sync.broken ? 'Dieses Gerät kann nichts speichern' : '',
     sync.state === 'reset' ? 'Server-Datenbank wurde zurückgesetzt, Abgleich angehalten' : '',
-    large.length ? `${count(large.length, 'Notiz', 'Notizen')} zu groß für den Server` : '',
+    refused.length ? `${count(refused.length, 'Notiz nimmt', 'Notizen nimmt')} der Server nicht an` : '',
     old.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
     sync.state === 'connecting' ? 'Verbinde …' : sync.state === 'offline' ? 'Keine Verbindung' : '',
     storing ? 'Speichert …' : '',
@@ -262,15 +264,19 @@ function showStatus() {
   if (status.textContent !== text) status.textContent = text
   status.classList.toggle('bad', Boolean(bad))
 }
-sync.onStatus = showStatus
+let shownState = sync.state
+sync.onStatus = () => {
+  showStatus()
+  if (shownState !== sync.state) { shownState = sync.state; showPage() }
+}
 setInterval(showStatus, 1000)
 
 status.onclick = () => {
-  const large = [...notes.values()].filter(n => n.tooLarge)
+  const refused = [...notes.values()].filter(n => n.refused)
   showInfo('Stand',
     el('p', '', status.textContent!),
     ...sync.state === 'reset' ? [el('p', '', 'Auf dem Server liegt ein älterer Stand als auf diesem Gerät. Hier wird nichts verworfen, aber auch nichts mehr gesendet oder geholt.')] : [],
-    ...large.map(n => el('p', '', `Zu groß: ${stem(n.path)}`)),
+    ...refused.map(n => el('p', '', `Zu groß oder beschädigt, wird nicht gesendet: ${stem(n.path)}`)),
     ...sync.problems.length ? [el('h2', '', 'Hinweise zum Ordner'), ...sync.problems.map(p => el('p', '', p))] : [],
     ...old.flatMap(o => [
       el('h2', '', 'Aus einem früheren Vault'),
