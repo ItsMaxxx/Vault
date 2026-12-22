@@ -30,15 +30,17 @@ impl TextFile {
         if !file.text.contains('\r') && file.encode() == bytes { Ok(file) } else { Err(NotANote::MixedLineEndings) }
     }
 
+    /// A `\r` in the text, which only a faulty device could send, becomes a line break. Otherwise `decode` would refuse our own file.
     pub fn encode(&self) -> Vec<u8> {
+        let text = self.text.replace("\r\n", "\n").replace('\r', "\n");
         let mut out = String::with_capacity(self.text.len() + 3);
         if self.bom {
             out.push_str(BOM);
         }
         if self.crlf {
-            out.push_str(&self.text.replace('\n', "\r\n"))
+            out.push_str(&text.replace('\n', "\r\n"))
         } else {
-            out.push_str(&self.text)
+            out.push_str(&text)
         }
         out.into_bytes()
     }
@@ -59,6 +61,10 @@ mod tests {
     fn files_that_would_change_are_refused() {
         for s in ["a\r\nb\n", "a\rb", "a\r\r\n", "a\nb\r"] {
             assert_eq!(TextFile::decode(s.as_bytes()), Err(NotANote::MixedLineEndings), "{s:?}");
+        }
+        for crlf in [false, true] {
+            let file = TextFile { text: "a\rb\r\nc\n".into(), bom: false, crlf };
+            assert_eq!(TextFile::decode(&file.encode()).unwrap().text, "a\nb\nc\n");
         }
         assert_eq!(TextFile::decode(b"\xff\xfe"), Err(NotANote::NotUtf8));
     }
