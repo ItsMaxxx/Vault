@@ -20,6 +20,7 @@ class Device {
   number = 0
   open = new Map()
   resyncs = 0
+  parts = []
 
   constructor() {
     this.doc.on('update', (update, origin) => {
@@ -35,10 +36,12 @@ class Device {
       socket.onerror = reject
       socket.onmessage = ({ data }) => {
         if (typeof data === 'string') {
+          if (data === '{"t":"pong"}') return
           if (JSON.parse(data).t !== 'welcome') throw new Error(data)
           this.socket = socket
           this.complete = false
           this.sent = new Set()
+          this.parts = []
           this.frame(1, 0, Y.encodeStateVector(this.doc))
           resolve()
         } else this.receive(Buffer.from(data))
@@ -48,7 +51,9 @@ class Device {
 
   receive(message) {
     const number = Number(message.readBigUInt64BE(17))
-    const payload = message.subarray(25)
+    this.parts.push(message.subarray(25))
+    if (message[0] === 21) return
+    const payload = Buffer.concat(this.parts.splice(0))
     if (message[0] === 17) {
       Y.applyUpdate(this.doc, payload, this)
       this.complete = true
@@ -61,6 +66,8 @@ class Device {
   }
 
   frame(kind, number, payload) {
+    // Longer messages travel in pieces.
+    for (; payload.length > 16_000; payload = payload.subarray(16_000)) this.frame(21, 0, payload.subarray(0, 16_000))
     const head = Buffer.alloc(25)
     head[0] = kind
     idBytes.copy(head, 1)

@@ -77,14 +77,14 @@ JSON vom Gerät:
 - `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung. Eine gelöschte Notiz lebt dabei wieder auf.
 - `{"t":"ping"}`
 
-`rename`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Nur diese Antwort beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag.
+`rename`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Diese Antwort kommt zusätzlich zu den Meldungen, die an alle gehen, und nach ihnen. Nur sie beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag.
 
 JSON vom Server:
 
 - `{"t":"welcome","vault","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen.
 - `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
-- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `unknown` oder `too_large`.
+- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"pong"}`
 
@@ -95,8 +95,9 @@ Regeln des Servers:
 - PUSH mit fehlenden Vorgängern: nichts speichern, RESYNC. Das Gerät sendet dann alles, was dem Zustandsvektor fehlt.
 - PUSH auf eine gelöschte Notiz: Ändert er den Text, lebt die Notiz wieder auf (Pfad belegt: Zusatz ` 2`), `doc` an alle und danach das UPDATE an die anderen. Sonst ACK und `gone`. Das UPDATE geht bei jeder wirksamen Änderung hinaus, auch wenn die Notiz gelöscht bleibt: Ein Gerät, das sie wegen eigener Änderungen behalten hat, würde sonst etwas verpassen.
 - PULL auf eine gelöschte Notiz: `gone`. Auf eine unbekannte: `refused` mit `unknown`.
-- Unverständliches (kaputtes Update, unbekannter Befehl, kein `hello`): Die Verbindung wird geschlossen, die anderen laufen weiter.
+- Unverständliches (unbekannter Befehl, kein `hello`): Die Verbindung wird geschlossen, die anderen laufen weiter.
 - Ein Update über 16 MB oder ein Text über 8 MB: `refused` mit `too_large`. Das Gerät sendet diese Notiz nicht mehr und sagt das.
+- Ein Update darf nur enthalten, woraus der Text einer Notiz besteht: Zeichen und Löschungen im Text `md`. Alles andere, auch Unlesbares: `refused` mit `broken`, nichts wird gespeichert. Das Gerät verhält sich wie bei `too_large`. (Der Server prüft das, bevor yrs das Update liest: Tief verschachtelte Werte würden sonst den ganzen Server beenden.)
 - PUSH auf eine unbekannte ID: `refused` mit `unknown`. Das Gerät sendet `create` und danach den ganzen Zustand.
 - Läuft die Warteschlange einer Verbindung voll, wird sie geschlossen.
 

@@ -16,14 +16,14 @@ use vault_md::file::TextFile;
 use vault_md::links::{Names, rename_links};
 use vault_md::path::{check_path, free_path, path_key};
 
-use crate::crdt::{Applied, Note};
+use crate::crdt::{Applied, Note, check};
 use crate::folder::{FolderDoc, FolderStore, Hash, OnDisk, Outcome, WriteJob};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
 const BATCH: usize = 64;
 /// Notes that were changed last stay loaded: reading one with a long history takes longer than changing it.
 const CACHED: usize = 50;
-const MAX_UPDATE: usize = 16_000_000;
+pub const MAX_UPDATE: usize = 16_000_000;
 const MAX_TEXT: usize = 8_000_000;
 const MINUTE: i64 = 60_000;
 
@@ -33,6 +33,9 @@ const DIFF: u8 = 17;
 const ACK: u8 = 18;
 const UPDATE: u8 = 19;
 const RESYNC: u8 = 20;
+pub const PART: u8 = 21;
+/// Kind, note and number in front of every payload.
+pub const HEAD: usize = 25;
 
 const TABLES: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
@@ -52,6 +55,9 @@ CREATE TABLE revisions(
 CREATE INDEX revisions_doc ON revisions(doc_id, id);
 INSERT INTO meta VALUES ('schema', 1), ('seq', 0);
 ";
+
+/// Why a request was refused, if it was.
+type Refused = Option<&'static str>;
 
 /// Runs in the store thread; what it returns runs after the commit.
 type Job = Box<dyn FnOnce(&mut Store) -> Box<dyn FnOnce()> + Send>;
@@ -207,7 +213,7 @@ impl Store {
     }
 
     fn refuse(&mut self, conn: u64, id: Uuid, op: &str, reason: &str) -> Result<()> {
-        self.send_json(conn, json!({ "t": "refused", "id": id, "op": op, "reason": reason }));
+        self.send_json(conn, refused_message(id, op, reason));
         Ok(())
     }
 
@@ -249,7 +255,7 @@ impl Store {
     }
 
     fn announce(&mut self, id: Uuid, path: &str, seq: i64) {
-        self.broadcast(None, doc_message(id, path, seq));
+        self.broadcast(None, Message::text(doc_message(id, path, seq).to_string()));
     }
 
     /// Gives a note its path; a deleted one lives again.
@@ -318,7 +324,7 @@ impl Store {
         self.add_revision(row.id, "delete", &row.path, &Note::load(&row.state)?.text())?;
         let seq = self.next_seq()?;
         self.db.execute("UPDATE docs SET deleted_at = ?, seq = ? WHERE id = ?", params![now(), seq, row.id])?;
-        self.broadcast(None, gone_message(row.id));
+        self.broadcast(None, Message::text(gone_message(row.id).to_string()));
         Ok(())
     }
 
@@ -388,12 +394,12 @@ impl Store {
     }
 
     pub fn receive(&mut self, conn: u64, message: &[u8]) -> Result<()> {
-        ensure!(message.len() >= 25, "a message is too short");
-        let id = Uuid::from_slice(&message[1..17])?;
-        let number = i64::from_be_bytes(message[17..25].try_into()?);
-        match message[0] {
-            PULL => self.pull(conn, id, &message[25..]),
-            PUSH => self.push(conn, id, number, &message[25..]),
+        let (head, payload) = message.split_at_checked(HEAD).context("a message is too short")?;
+        let id = Uuid::from_slice(&head[1..17])?;
+        let number = i64::from_be_bytes(head[17..].try_into()?);
+        match head[0] {
+            PULL => self.pull(conn, id, payload),
+            PUSH => self.push(conn, id, number, payload),
             _ => bail!("a message has an unknown kind"),
         }
     }
@@ -401,7 +407,7 @@ impl Store {
     fn pull(&mut self, conn: u64, id: Uuid, state_vector: &[u8]) -> Result<()> {
         let Some(row) = self.row(id)? else { return self.refuse(conn, id, "pull", "unknown") };
         if row.deleted {
-            self.send(conn, gone_message(id));
+            self.send_json(conn, gone_message(id));
         } else {
             let diff = Note::load(&row.state)?.diff(state_vector)?;
             self.send(conn, frame(DIFF, id, row.seq, &diff));
@@ -418,7 +424,8 @@ impl Store {
         let before = note.text();
         let mut seq = row.seq;
         let mut text_changed = false;
-        match note.apply(update)? {
+        let Ok(applied) = check(update).and_then(|()| note.apply(update)) else { return self.refuse(conn, id, "push", "broken") };
+        match applied {
             Applied::Missing => {
                 let have = Note::load(&row.state)?.state_vector();
                 self.send(conn, frame(RESYNC, id, number, &have));
@@ -441,15 +448,15 @@ impl Store {
         }
         self.send(conn, frame(ACK, id, number, &seq.to_be_bytes()));
         if row.deleted && !text_changed {
-            self.send(conn, gone_message(id));
+            self.send_json(conn, gone_message(id));
         }
         Ok(())
     }
 
     pub fn create(&mut self, conn: u64, id: Uuid, path: &str) -> Result<()> {
         match self.row(id)? {
-            Some(row) if row.deleted => self.send(conn, gone_message(id)),
-            Some(row) => self.send(conn, doc_message(id, &row.path, row.seq)),
+            Some(row) if row.deleted => self.send_json(conn, gone_message(id)),
+            Some(row) => self.send_json(conn, doc_message(id, &row.path, row.seq)),
             None => {
                 let path = free(path, &self.live_keys()?);
                 self.insert(id, &path, &TextFile { text: String::new(), bom: false, crlf: false })?;
@@ -458,17 +465,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn rename(&mut self, conn: u64, id: Uuid, path: &str) -> Result<()> {
-        let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return self.refuse(conn, id, "rename", "unknown") };
+    /// Does what a device asks for. Besides the messages for everybody, the device gets one answer with the number of its request.
+    pub fn answer(&mut self, conn: u64, re: u64, id: Uuid, op: &str, f: impl FnOnce(&mut Store) -> Result<Refused>) -> Result<()> {
+        let mut answer = match (f(self)?, self.row(id)?) {
+            (Some(reason), _) => refused_message(id, op, reason),
+            (None, Some(row)) if !row.deleted => doc_message(id, &row.path, row.seq),
+            _ => gone_message(id),
+        };
+        answer["re"] = re.into();
+        self.send_json(conn, answer);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, id: Uuid, path: &str) -> Result<Refused> {
+        let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return Ok(Some("unknown")) };
         if row.path == path {
-            self.send(conn, doc_message(id, path, row.seq));
-            return Ok(());
+            return Ok(None);
         }
         if !check_path(path) {
-            return self.refuse(conn, id, "rename", "path_invalid");
+            return Ok(Some("path_invalid"));
         }
         if self.at_path(path)?.is_some_and(|other| other != id) {
-            return self.refuse(conn, id, "rename", "path_taken");
+            return Ok(Some("path_taken"));
         }
         let mut query = self.db.prepare("SELECT id, path FROM docs WHERE deleted_at IS NULL")?;
         let all = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(Uuid, String)>>>()?;
@@ -483,40 +501,35 @@ impl Store {
                 self.merge(&other, "links", note.edit(&text))?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    pub fn delete(&mut self, conn: u64, id: Uuid) -> Result<()> {
-        match self.row(id)? {
-            None => self.refuse(conn, id, "delete", "unknown"),
-            Some(row) if row.deleted => {
-                self.send(conn, gone_message(id));
-                Ok(())
-            }
-            Some(row) => self.delete_note(&row),
+    pub fn delete(&mut self, id: Uuid) -> Result<Refused> {
+        let Some(row) = self.row(id)? else { return Ok(Some("unknown")) };
+        if !row.deleted {
+            self.delete_note(&row)?;
         }
+        Ok(None)
     }
 
-    pub fn restore(&mut self, conn: u64, id: Uuid) -> Result<()> {
-        match self.row(id)? {
-            None => self.refuse(conn, id, "restore", "unknown"),
-            Some(row) if row.deleted => self.revive(&row),
-            Some(row) => {
-                self.send(conn, doc_message(id, &row.path, row.seq));
-                Ok(())
-            }
+    pub fn restore(&mut self, id: Uuid) -> Result<Refused> {
+        let Some(row) = self.row(id)? else { return Ok(Some("unknown")) };
+        if row.deleted {
+            self.revive(&row)?;
         }
+        Ok(None)
     }
 
-    pub fn revert(&mut self, conn: u64, id: Uuid, rev: i64) -> Result<()> {
+    pub fn revert(&mut self, id: Uuid, rev: i64) -> Result<Refused> {
         let text = "SELECT text FROM revisions WHERE id = ? AND doc_id = ?";
         let text: Option<String> = self.db.query_row(text, params![rev, id], |r| r.get(0)).optional()?;
-        let (Some(text), Some(row)) = (text, self.row(id)?) else { return self.refuse(conn, id, "revert", "unknown") };
+        let (Some(text), Some(row)) = (text, self.row(id)?) else { return Ok(Some("unknown")) };
         if row.deleted {
             self.revive(&row)?;
         }
         let update = Note::load(&row.state)?.edit(&text);
-        self.merge(&row, "revert", update)
+        self.merge(&row, "revert", update)?;
+        Ok(None)
     }
 }
 
@@ -753,12 +766,16 @@ fn free(wanted: &str, taken: &HashSet<String>) -> String {
     free_path(wanted, |path| taken.contains(&path_key(path)))
 }
 
-fn doc_message(id: Uuid, path: &str, seq: i64) -> Message {
-    Message::text(json!({ "t": "doc", "id": id, "path": path, "seq": seq }).to_string())
+fn doc_message(id: Uuid, path: &str, seq: i64) -> Value {
+    json!({ "t": "doc", "id": id, "path": path, "seq": seq })
 }
 
-fn gone_message(id: Uuid) -> Message {
-    Message::text(json!({ "t": "gone", "id": id }).to_string())
+fn gone_message(id: Uuid) -> Value {
+    json!({ "t": "gone", "id": id })
+}
+
+fn refused_message(id: Uuid, op: &str, reason: &str) -> Value {
+    json!({ "t": "refused", "id": id, "op": op, "reason": reason })
 }
 
 fn frame(kind: u8, id: Uuid, number: i64, payload: &[u8]) -> Message {
@@ -832,7 +849,7 @@ mod tests {
             panic!()
         });
         together(&mut store, vec![create, fail.0, job(move |s| s.receive(1, &next)).0]);
-        assert_eq!(a.try_recv().unwrap(), doc_message(good, "Gut.md", 1));
+        assert_eq!(a.try_recv().unwrap(), Message::text(doc_message(good, "Gut.md", 1).to_string()));
         assert_eq!(a.try_recv().unwrap().into_data()[0], RESYNC);
         assert!(a.try_recv().is_err());
         assert!(store.row(bad).unwrap().is_none());

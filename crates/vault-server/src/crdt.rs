@@ -2,9 +2,15 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
-use yrs::updates::{decoder::Decode, encoder::Encode};
+use yrs::block::{
+    BLOCK_GC_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB,
+    HAS_RIGHT_ORIGIN,
+};
+use yrs::encoding::read::Read;
+use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
+use yrs::updates::encoder::Encode;
 use yrs::{Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, TextRef, Transact, Update};
 
 /// Comparing two very different texts stops here; what is left is replaced as a whole.
@@ -20,6 +26,48 @@ pub enum Applied {
     AlreadyKnown,
     /// The update builds on changes this note does not have. The note must not be used any more.
     Missing,
+}
+
+/// Whether an update from outside holds only what the text of a note consists of: strings and deletions in `md`. Yjs knows much more,
+/// and yrs reads nested values without a limit until its stack overflows, which would end the whole program.
+pub fn check(update: &[u8]) -> Result<()> {
+    let mut update = DecoderV1::from(update);
+    let end = |start: u32, len: u32| start.checked_add(len).context("a position is too large");
+    for _client in 0..update.read_var::<u32>()? {
+        let blocks: u32 = update.read_var()?;
+        update.read_client()?;
+        let mut clock: u32 = update.read_var()?;
+        for _ in 0..blocks {
+            let info = update.read_info()?;
+            let len = if [BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER].contains(&info) {
+                update.read_len()?
+            } else {
+                ensure!(info & HAS_PARENT_SUB == 0, "a map");
+                if info & HAS_ORIGIN != 0 {
+                    update.read_left_id()?;
+                }
+                if info & HAS_RIGHT_ORIGIN != 0 {
+                    update.read_right_id()?;
+                }
+                if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
+                    ensure!(update.read_parent_info()? && update.read_string()? == "md", "not in the text");
+                }
+                match info & 0b1111 {
+                    BLOCK_ITEM_DELETED_REF_NUMBER => update.read_len()?,
+                    BLOCK_ITEM_STRING_REF_NUMBER => utf16(update.read_string()?),
+                    _ => bail!("not a string"),
+                }
+            };
+            clock = end(clock, len)?;
+        }
+    }
+    for _client in 0..update.read_var::<u32>()? {
+        update.read_var::<u64>()?;
+        for _ in 0..update.read_var::<u32>()? {
+            end(update.read_ds_clock()?, update.read_ds_len()?)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct Note {
@@ -139,6 +187,8 @@ fn utf16(s: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use yrs::{Any, ArrayPrelim, Map, TransactionMut};
+
     use super::*;
 
     fn note(text: &str) -> Note {
@@ -205,6 +255,55 @@ mod tests {
             assert_eq!(reader.apply(update).unwrap(), Applied::AlreadyKnown);
         }
         assert_eq!(reader.text(), "zwei drei");
+    }
+
+    #[test]
+    fn only_text_is_accepted_from_outside() {
+        let note = note("Tee 🍵\nzwei\n");
+        let first = note.edit("Tee 🍵!\n");
+        note.edit("Kaffee 🍵!\n");
+        let third = note.edit("Kaffee 🍵\n");
+        for fine in [&first, &note.state(), &Note::default().state(), &yrs::merge_updates_v1([&first, &third]).unwrap()] {
+            check(fine).unwrap();
+        }
+
+        let foreign = |name: &str, change: &dyn Fn(&TextRef, &mut TransactionMut)| {
+            let doc = Doc::new();
+            let text = doc.get_or_insert_text(name);
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, "abc");
+            change(&text, &mut txn);
+            txn.encode_update_v1()
+        };
+        check(&foreign("md", &|_, _| ())).unwrap();
+        for (what, update) in [
+            ("another text", foreign("other", &|_, _| ())),
+            ("bold", foreign("md", &|text, txn| text.format(txn, 0, 1, [("b".into(), Any::Bool(true))].into()))),
+            (
+                "a value",
+                foreign("md", &|text, txn| {
+                    text.insert_embed(txn, 1, Any::Bool(true));
+                }),
+            ),
+            (
+                "a list",
+                foreign("md", &|text, txn| {
+                    text.insert_embed(txn, 1, ArrayPrelim::default());
+                }),
+            ),
+            ("a map", {
+                let doc = Doc::new();
+                let map = doc.get_or_insert_map("md");
+                let mut txn = doc.transact_mut();
+                map.insert(&mut txn, "a", 1);
+                txn.encode_update_v1()
+            }),
+            ("cut off", first[..first.len() - 1].to_vec()),
+            ("too long", vec![1, 1, 1, 255, 255, 255, 255, 15, 10, 1, 0]),
+            ("many clients", vec![255, 255, 255, 255, 15]),
+        ] {
+            assert!(check(&update).is_err(), "{what}");
+        }
     }
 
     #[test]

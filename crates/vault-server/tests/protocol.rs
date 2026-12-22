@@ -17,8 +17,9 @@ fn ack_seq(message: In) -> u64 {
 async fn http(port: u16, host: &str, path: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer.split_once("\r\n\r\n").unwrap();
     (head[9..12].parse().unwrap(), head.to_lowercase(), body.to_owned())
 }
@@ -42,8 +43,7 @@ async fn create_always_succeeds_and_can_be_repeated() {
     b.rest().await;
     a.json(json!({ "t": "create", "id": id, "path": "Anders.md" })).await;
     assert_eq!(a.next().await.json(), doc);
-    a.json(json!({ "t": "delete", "id": id })).await;
-    a.next().await;
+    a.ask(json!({ "t": "delete", "id": id })).await;
     a.json(json!({ "t": "create", "id": id, "path": "Tee.md" })).await;
     assert_eq!(a.next().await.json(), json!({ "t": "gone", "id": id }));
     assert_eq!(b.rest().await.len(), 1, "only the deletion concerns others");
@@ -107,8 +107,7 @@ async fn an_edit_wins_against_a_deletion() {
     let (id, note) = a.write("Tee.md", "eins").await;
     let old = note.state();
     b.rest().await;
-    b.json(json!({ "t": "delete", "id": id })).await;
-    assert_eq!(b.next().await.json()["t"], "gone");
+    assert_eq!(b.ask(json!({ "t": "delete", "id": id })).await["t"], "gone");
     assert_eq!(a.next().await.json()["t"], "gone");
     b.create("Tee.md").await;
     a.next().await;
@@ -158,21 +157,21 @@ async fn renaming_adapts_links_everywhere() {
         (tea, "../Tee.md", "path_invalid"),
         (Uuid::now_v7(), "Neu.md", "unknown"),
     ] {
-        a.json(json!({ "t": "rename", "id": id, "path": path })).await;
-        assert_eq!(a.next().await.json(), json!({ "t": "refused", "id": id, "op": "rename", "reason": reason }));
+        let answer = a.ask(json!({ "t": "rename", "id": id, "path": path })).await;
+        assert_eq!(answer, json!({ "t": "refused", "id": id, "op": "rename", "reason": reason }));
     }
-    a.json(json!({ "t": "rename", "id": tea, "path": "Kräuter/Grüner Tee.md" })).await;
+    b.json(json!({ "t": "rename", "id": tea, "path": "Kräuter/Grüner Tee.md", "re": 1 })).await;
     for device in [&mut a, &mut b] {
         assert_eq!(device.next().await.json(), json!({ "t": "doc", "id": tea, "path": "Kräuter/Grüner Tee.md", "seq": 5 }));
         assert_eq!(device.next().await.frame(UPDATE).0, 6);
+        device.rest().await;
         assert_eq!(device.pull(list).await.1, "Heute [[Grüner Tee]] 🍵");
     }
     let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{list}/revisions")).await).unwrap();
     assert_eq!((&history[0]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));
     assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[0]["id"])).await, "Heute [[Tee]] 🍵");
 
-    a.json(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await;
-    assert_eq!(a.next().await.json()["path"], "LISTE.md", "only the spelling changes");
+    assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
 }
 
 #[tokio::test]
@@ -180,12 +179,10 @@ async fn deleted_notes_and_old_texts_come_back() {
     let server = server(false).await;
     let (mut a, mut b) = (server.device().await, server.device().await);
     let (id, note) = a.write("Tee.md", "alt").await;
-    a.json(json!({ "t": "delete", "id": id })).await;
-    assert_eq!(a.next().await.json()["t"], "gone");
+    assert_eq!(a.ask(json!({ "t": "delete", "id": id })).await["t"], "gone");
     let trash: Value = serde_json::from_str(&get(&server, "/api/v1/trash").await).unwrap();
     assert_eq!((&trash[0]["id"], &trash[0]["path"]), (&json!(id), &json!("Tee.md")));
-    a.json(json!({ "t": "restore", "id": id })).await;
-    assert_eq!(a.next().await.json()["path"], "Tee.md");
+    assert_eq!(a.ask(json!({ "t": "restore", "id": id })).await["path"], "Tee.md");
     assert_eq!(get(&server, "/api/v1/trash").await, "[]");
 
     a.send(PUSH, id, 2, &note.edit("neu")).await;
@@ -194,15 +191,82 @@ async fn deleted_notes_and_old_texts_come_back() {
     let path = format!("/api/v1/docs/{id}/revisions");
     let history: Value = serde_json::from_str(&get(&server, &path).await).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 1);
-    a.json(json!({ "t": "revert", "id": id, "rev": history[0]["id"] })).await;
+    a.json(json!({ "t": "revert", "id": id, "rev": history[0]["id"], "re": 1 })).await;
     assert_eq!(a.next().await.frame(UPDATE), b.next().await.frame(UPDATE));
     assert_eq!(b.pull(id).await.1, "alt");
     let history: Value = serde_json::from_str(&get(&server, &path).await).unwrap();
     assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[0]["id"])).await, "neu");
 
     let (other, _) = a.create("Anders.md").await;
-    a.json(json!({ "t": "revert", "id": other, "rev": history[0]["id"] })).await;
-    assert_eq!(a.next().await.json()["reason"], "unknown", "a text of another note");
+    let answer = a.ask(json!({ "t": "revert", "id": other, "rev": history[0]["id"] })).await;
+    assert_eq!(answer["reason"], "unknown", "a text of another note");
+}
+
+#[tokio::test]
+async fn every_request_gets_its_number_back_exactly_once() {
+    let server = server(false).await;
+    let (mut a, mut b) = (server.device().await, server.device().await);
+    let (id, _) = a.write("Tee.md", "eins").await;
+    a.create("Kaffee.md").await;
+    a.ask(json!({ "t": "delete", "id": id })).await;
+    a.ask(json!({ "t": "restore", "id": id })).await;
+    let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{id}/revisions")).await).unwrap();
+    let rev = &history[0]["id"];
+    b.rest().await;
+    // Also when nothing changes: the note already has this name, this text, is there or is gone.
+    for (re, (request, answer)) in [
+        (json!({ "t": "rename", "path": "Chai.md" }), "doc"),
+        (json!({ "t": "rename", "path": "Chai.md" }), "doc"),
+        (json!({ "t": "rename", "path": "Kaffee.md" }), "refused"),
+        (json!({ "t": "revert", "rev": rev }), "doc"),
+        (json!({ "t": "revert", "rev": 999 }), "refused"),
+        (json!({ "t": "restore" }), "doc"),
+        (json!({ "t": "delete" }), "gone"),
+        (json!({ "t": "delete" }), "gone"),
+        (json!({ "t": "rename", "path": "Tee.md" }), "refused"),
+        (json!({ "t": "revert", "rev": rev }), "doc"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut numbered = request.clone();
+        (numbered["id"], numbered["re"]) = (json!(id), json!(re));
+        a.json(numbered).await;
+        let answers: Vec<Value> = a.rest().await.into_iter().filter_map(|m| if let In::Json(m) = m { Some(m) } else { None }).collect();
+        let mine: Vec<&Value> = answers.iter().filter(|m| m["re"] == re).collect();
+        assert!(mine.len() == 1 && mine[0]["t"] == answer && mine[0]["id"] == json!(id), "{request}: {answers:?}");
+    }
+    for message in b.rest().await {
+        assert!(!matches!(message, In::Json(m) if m.get("re").is_some()), "the number concerns only the sender");
+    }
+}
+
+/// On a slow line a long message in one piece would look like a dead connection.
+#[tokio::test]
+async fn long_messages_travel_in_pieces() {
+    let server = server(false).await;
+    let (mut a, mut b) = (server.device().await, server.device().await);
+    let (id, _) = a.create("Tee.md").await;
+    b.next().await;
+    let note = Note::default();
+    let update = note.edit(&"Grüner Tee 🍵\n".repeat(5000));
+    let pieces: Vec<&[u8]> = update.chunks(PIECE).collect();
+    let (last, first) = pieces.split_last().unwrap();
+    assert!(first.len() > 3);
+    for piece in first {
+        a.send_one(PART, id, 0, piece).await;
+        assert_eq!(a.next().await.json(), json!({ "t": "pong" }), "every piece is answered");
+    }
+    a.json(json!({ "t": "ping" })).await;
+    assert_eq!(a.next().await.json()["t"], "pong", "JSON may come in between");
+    a.send_one(PUSH, id, 9, last).await;
+    assert_eq!(a.next().await.frame(ACK).0, 9);
+    // The device of the tests refuses longer messages and puts the pieces together.
+    assert_eq!(b.next().await.frame(UPDATE), (2, update));
+    assert_eq!(b.pull(id).await.1, note.text());
+    // The next message starts afresh.
+    a.send(PUSH, id, 10, &note.edit("kurz")).await;
+    assert_eq!(a.next().await.frame(ACK).0, 10);
 }
 
 #[tokio::test]
@@ -267,12 +331,27 @@ async fn broken_messages_only_end_their_own_connection() {
     wrong.json(json!({ "t": "hello", "proto": 2 })).await;
     assert!(wrong.try_next().await.is_none());
     let mut broken = server.device().await;
-    broken.send(PUSH, id, 1, &[9, 9, 9]).await;
+    broken.send(99, id, 1, &[]).await;
     assert!(broken.try_next().await.is_none());
 
     good.json(json!({ "t": "ping" })).await;
     assert_eq!(good.next().await.json(), json!({ "t": "pong" }));
     assert_eq!(good.pull(id).await.1, "eins");
+}
+
+/// A connection that starts again would only send it again.
+#[tokio::test]
+async fn a_broken_update_is_refused() {
+    let server = server(false).await;
+    let mut a = server.device().await;
+    let (id, _) = a.write("Tee.md", "eins").await;
+    // A list in a list in a list. Reading it would end the whole program.
+    let nested = [&[1, 1, 1, 0, 8, 1, 2, b'm', b'd', 1], &[117, 1].repeat(7_900)[..], &[126, 0]].concat();
+    for update in [&nested[..], &[9, 9, 9]] {
+        a.send(PUSH, id, 2, update).await;
+        assert_eq!(a.next().await.json(), json!({ "t": "refused", "id": id, "op": "push", "reason": "broken" }));
+    }
+    assert_eq!(a.pull(id).await.1, "eins");
 }
 
 #[tokio::test]

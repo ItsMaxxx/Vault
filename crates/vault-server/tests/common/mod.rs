@@ -20,6 +20,9 @@ pub const DIFF: u8 = 17;
 pub const ACK: u8 = 18;
 pub const UPDATE: u8 = 19;
 pub const RESYNC: u8 = 20;
+pub const PART: u8 = 21;
+/// Longer payloads travel in pieces.
+pub const PIECE: usize = 16_000;
 
 pub struct Server {
     pub port: u16,
@@ -33,7 +36,7 @@ pub async fn server(any_ip: bool) -> Server {
     fs::create_dir_all(dir.path().join("web/assets")).unwrap();
     fs::write(dir.path().join("web/index.html"), "<p>Vault").unwrap();
     fs::write(dir.path().join("web/sw.js"), "//").unwrap();
-    fs::write(dir.path().join("web/assets/app-1a2b.js"), "//").unwrap();
+    fs::write(dir.path().join("web/assets/app-1a2b.js"), "// Vault\n".repeat(500)).unwrap();
     let store = Handle::open(&dir.path().join("vault.db")).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -76,7 +79,13 @@ impl In {
     }
 }
 
-pub struct Device(pub WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub struct Device {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Pieces of a message that is not complete.
+    parts: Vec<u8>,
+    /// Answers to own pieces that have not arrived yet.
+    pongs: usize,
+}
 
 impl Device {
     pub async fn connect(port: u16) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
@@ -90,22 +99,29 @@ impl Device {
             request.headers_mut().insert("origin", origin.parse().unwrap());
         }
         request.headers_mut().insert("sec-websocket-protocol", "vault-sync.v1".parse().unwrap());
-        let config = WebSocketConfig::default().max_frame_size(Some(64 << 20));
-        Ok(Device(connect_async_with_config(request, Some(config), true).await?.0))
+        // No message is long, except the list of notes.
+        let config = WebSocketConfig::default().max_frame_size(Some(64 << 10));
+        let (socket, _) = connect_async_with_config(request, Some(config), true).await?;
+        Ok(Device { socket, parts: Vec::new(), pongs: 0 })
     }
 
     /// `None` when the connection is over.
     pub async fn try_next(&mut self) -> Option<In> {
         loop {
-            match timeout(Duration::from_secs(20), self.0.next()).await.expect("no message") {
+            match timeout(Duration::from_secs(20), self.socket.next()).await.expect("no message") {
+                Some(Ok(Message::Text(text))) if self.pongs > 0 && text.as_str() == r#"{"t":"pong"}"# => self.pongs -= 1,
                 Some(Ok(Message::Text(text))) => return Some(In::Json(serde_json::from_str(&text).unwrap())),
                 Some(Ok(Message::Binary(b))) => {
-                    return Some(In::Frame {
-                        kind: b[0],
-                        id: Uuid::from_slice(&b[1..17]).unwrap(),
-                        number: u64::from_be_bytes(b[17..25].try_into().unwrap()),
-                        payload: b[25..].to_vec(),
-                    });
+                    assert!(b.len() <= 25 + PIECE);
+                    self.parts.extend(&b[25..]);
+                    if b[0] != PART {
+                        return Some(In::Frame {
+                            kind: b[0],
+                            id: Uuid::from_slice(&b[1..17]).unwrap(),
+                            number: u64::from_be_bytes(b[17..25].try_into().unwrap()),
+                            payload: std::mem::take(&mut self.parts),
+                        });
+                    }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 _ => return None,
@@ -118,12 +134,38 @@ impl Device {
     }
 
     pub async fn json(&mut self, message: Value) {
-        self.0.send(Message::text(message.to_string())).await.unwrap()
+        self.socket.send(Message::text(message.to_string())).await.unwrap()
     }
 
     pub async fn send(&mut self, kind: u8, id: Uuid, number: u64, payload: &[u8]) -> bool {
+        let mut pieces: Vec<&[u8]> = payload.chunks(PIECE).collect();
+        let last = pieces.pop().unwrap_or(&[]);
+        for piece in pieces {
+            self.pongs += 1;
+            if !self.send_one(PART, id, 0, piece).await {
+                return false;
+            }
+        }
+        self.send_one(kind, id, number, last).await
+    }
+
+    pub async fn send_one(&mut self, kind: u8, id: Uuid, number: u64, payload: &[u8]) -> bool {
         let frame = [&[kind], &id.as_bytes()[..], &number.to_be_bytes(), payload].concat();
-        self.0.send(Message::binary(frame)).await.is_ok()
+        self.socket.send(Message::binary(frame)).await.is_ok()
+    }
+
+    /// Sends a request with a number and returns the answer that carries it. What arrives before is left out.
+    pub async fn ask(&mut self, mut request: Value) -> Value {
+        request["re"] = json!(7);
+        self.json(request).await;
+        loop {
+            if let In::Json(mut answer) = self.next().await
+                && answer["re"] == 7
+            {
+                answer.as_object_mut().unwrap().remove("re");
+                return answer;
+            }
+        }
     }
 
     /// Everything the server has sent so far.

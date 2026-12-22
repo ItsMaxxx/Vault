@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{self, Request, State};
@@ -21,25 +21,28 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
-use crate::store::{Handle, now};
+use crate::store::{HEAD, Handle, MAX_UPDATE, PART, now};
 
 const PROTOCOL: &str = "vault-sync.v1";
 const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const PONG: &str = r#"{"t":"pong"}"#;
 const PING: Duration = Duration::from_secs(25);
 /// A device that takes nothing for this long is gone.
 const SEND_TIME: Duration = Duration::from_secs(60);
 /// Messages waiting for one device.
 const QUEUE: usize = 1024;
+/// Longer payloads are sent in pieces, or a slow line would give no sign of life for too long.
+const PIECE: usize = 16_000;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Command {
     Hello { proto: u32 },
     Create { id: Uuid, path: String },
-    Rename { id: Uuid, path: String },
-    Delete { id: Uuid },
-    Restore { id: Uuid },
-    Revert { id: Uuid, rev: i64 },
+    Rename { id: Uuid, re: u64, path: String },
+    Delete { id: Uuid, re: u64 },
+    Restore { id: Uuid, re: u64 },
+    Revert { id: Uuid, re: u64, rev: i64 },
     Ping,
 }
 
@@ -99,7 +102,7 @@ async fn sync(State(store): State<Handle>, headers: HeaderMap, upgrade: WebSocke
     if origin.split_once("://").is_none_or(|(_, host)| host != header(&headers, HOST)) {
         return (StatusCode::FORBIDDEN, "Fremde Website.").into_response();
     }
-    let upgrade = upgrade.protocols([PROTOCOL]).max_frame_size(64 << 20);
+    let upgrade = upgrade.protocols([PROTOCOL]);
     if upgrade.selected_protocol().is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -120,6 +123,7 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut alive = true;
+    let mut parts = Vec::new();
     loop {
         tokio::select! {
             // Answers first: a device that asks for everything at once must not fill its own queue.
@@ -127,7 +131,7 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
             message = waiting.recv() => {
                 // The store has closed this connection.
                 let Some(message) = message else { return Ok(()) };
-                timeout(SEND_TIME, socket.send(message)).await??;
+                send(&mut socket, message).await?;
                 alive = true;
             }
             _ = ping.tick() => {
@@ -135,27 +139,61 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
                     bail!("no answer")
                 }
                 alive = false;
-                timeout(SEND_TIME, socket.send(Message::Ping(Default::default()))).await??;
+                send(&mut socket, Message::Ping(Default::default())).await?;
             }
             message = socket.recv() => {
                 let Some(message) = message else { return Ok(()) };
                 alive = true;
                 match message? {
-                    Message::Binary(message) => store.tell(conn, move |s| s.receive(conn, &message)).await?,
+                    Message::Binary(message) => {
+                        let (head, piece) = message.split_at_checked(HEAD).context("a message is too short")?;
+                        // What is too large is refused at the end, but not kept until then.
+                        if parts.len() <= MAX_UPDATE {
+                            parts.extend_from_slice(piece);
+                        }
+                        if head[0] == PART {
+                            send(&mut socket, Message::text(PONG)).await?;
+                        } else {
+                            let message = [head, &std::mem::take(&mut parts)].concat();
+                            store.tell(conn, move |s| s.receive(conn, &message)).await?
+                        }
+                    }
                     Message::Text(text) => match serde_json::from_str(&text)? {
                         Command::Hello { .. } => bail!("second hello"),
-                        Command::Ping => timeout(SEND_TIME, socket.send(Message::text(r#"{"t":"pong"}"#))).await??,
+                        Command::Ping => send(&mut socket, Message::text(PONG)).await?,
                         Command::Create { id, path } => store.tell(conn, move |s| s.create(conn, id, &path)).await?,
-                        Command::Rename { id, path } => store.tell(conn, move |s| s.rename(conn, id, &path)).await?,
-                        Command::Delete { id } => store.tell(conn, move |s| s.delete(conn, id)).await?,
-                        Command::Restore { id } => store.tell(conn, move |s| s.restore(conn, id)).await?,
-                        Command::Revert { id, rev } => store.tell(conn, move |s| s.revert(conn, id, rev)).await?,
+                        Command::Rename { id, re, path } => {
+                            store.tell(conn, move |s| s.answer(conn, re, id, "rename", |s| s.rename(id, &path))).await?
+                        }
+                        Command::Delete { id, re } => store.tell(conn, move |s| s.answer(conn, re, id, "delete", |s| s.delete(id))).await?,
+                        Command::Restore { id, re } => {
+                            store.tell(conn, move |s| s.answer(conn, re, id, "restore", |s| s.restore(id))).await?
+                        }
+                        Command::Revert { id, re, rev } => {
+                            store.tell(conn, move |s| s.answer(conn, re, id, "revert", |s| s.revert(id, rev))).await?
+                        }
                     },
                     _ => {}
                 }
             }
         }
     }
+}
+
+async fn send(socket: &mut WebSocket, message: Message) -> Result<()> {
+    if let Message::Binary(long) = &message
+        && long.len() > HEAD + PIECE
+    {
+        let (head, payload) = long.split_at(HEAD);
+        let part = [&[PART], &head[1..17], &[0; 8]].concat();
+        let mut pieces = payload.chunks(PIECE).peekable();
+        while let Some(piece) = pieces.next() {
+            let head = if pieces.peek().is_some() { &part } else { head };
+            timeout(SEND_TIME, socket.send(Message::binary([head, piece].concat()))).await??;
+        }
+        return Ok(());
+    }
+    Ok(timeout(SEND_TIME, socket.send(message)).await??)
 }
 
 struct Failed;

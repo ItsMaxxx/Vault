@@ -286,7 +286,7 @@ fn a_vanished_file_deletes_only_an_unchanged_note() {
 fn a_deleted_note_stays_listed_until_its_file_is_gone_and_lives_again_if_the_file_changed() {
     let vault = Vault::new();
     let id = vault.import("Tee.md", "eins\n");
-    vault.wait(move |s| s.delete(1, id)).unwrap();
+    vault.wait(move |s| s.delete(id)).unwrap();
     let doc = vault.doc(id);
     assert!(doc.deleted && doc.stale && doc.disk.is_some());
     assert!(vault.next_write(id).is_err());
@@ -296,7 +296,7 @@ fn a_deleted_note_stays_listed_until_its_file_is_gone_and_lives_again_if_the_fil
     assert!(!vault.doc(id).deleted);
     assert_eq!(vault.text(id), "eins\nzwei\n");
 
-    vault.wait(move |s| s.delete(1, id)).unwrap();
+    vault.wait(move |s| s.delete(id)).unwrap();
     vault.forget_file(id).unwrap();
     assert!(vault.docs().unwrap().is_empty());
 }
