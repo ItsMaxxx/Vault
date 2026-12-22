@@ -1,4 +1,6 @@
 import { Browser, Page, WebSocketRoute } from '@playwright/test'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { expect, Server } from './fixture'
 
 export const status = (page: Page) => page.locator('#status')
@@ -67,4 +69,39 @@ export async function wire(page: Page) {
     server.onMessage(m => { if (line.fromServer(m)) ws.send(m) })
   })
   return line
+}
+
+/** Embeds far from the screen are not built, so scroll down like a reader until this one is. */
+export async function reveal(page: Page, selector: string) {
+  await page.evaluate(() => scrollTo(0, 0))
+  for (let i = 0; i < 40 && !await page.locator(selector).count(); i++) {
+    await page.evaluate(() => scrollBy(0, 300))
+    await page.waitForTimeout(50)
+  }
+  await page.locator(selector).first().scrollIntoViewIfNeeded()
+}
+
+/** Writes files into the folder of a server that has not started yet. */
+export async function write(server: Server, path: string, content: string) {
+  await mkdir(join(server.notes, path, '..'), { recursive: true })
+  await writeFile(join(server.notes, path), content)
+}
+
+/** The largest real page has 78 embeds of 70 notes, so tests of long pages have the same shape. */
+export async function writeLargePage(server: Server) {
+  for (let i = 1; i <= 70; i++) {
+    await write(server, `Bausteine/Baustein ${i}.md`,
+      `## Kurz\nBaustein ${i} in einem Satz.\n\n## Erklärung\n${'Ein Absatz mit etwas Text zum Messen. '.repeat(12)}\n\n- Punkt eins\n- Punkt zwei\n`)
+  }
+  await write(server, 'Großtest (78 Embeds).md', Array.from({ length: 78 }, (_, i) => `# Abschnitt ${i + 1}\n![[Baustein ${(i % 70) + 1}]]\n`).join('\n'))
+}
+
+/** Composes a word letter by letter like the keyboard of a phone. */
+export async function keyboard(page: Page) {
+  const cdp = await page.context().newCDPSession(page)
+  const compose = async (...parts: string[]) => {
+    for (const text of parts) await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+  }
+  const accept = (text: string) => cdp.send('Input.insertText', { text })
+  return { compose, accept }
 }

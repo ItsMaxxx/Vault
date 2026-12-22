@@ -137,7 +137,9 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 
 **Andere Datenbank.** Die höchste gesehene `seq` wird vor dem Verbinden gelesen; geht das nicht, gilt die höchste, die das Fenster selbst gesehen hat. Ist die `seq` im `welcome` kleiner, wurde die Datenbank zurückgesetzt: Das Gerät hört auf abzugleichen, sagt das und verwirft nichts. Nennt `welcome` einen anderen Vault, merkt sich das Fenster den neuen und lädt neu. Liegt im alten noch Ausstehendes, sagt die Website das und bietet diese Notizen als Text an.
 
-**Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen.
+**Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen. Die Schnittstelle `EditContext` bleibt abgeschaltet: Mit ihr verdoppelt Chrome unter Android Buchstaben, wenn sich die Notiz während eines Wortes anderswo ändert. Der Editor eines Abschnitts beginnt mit der Schreibmarke an dessen Ende, nie im verborgenen Teil.
+
+**Bedienung.** Es gibt nur ein Blatt. Ein Embed in einem Blatt ersetzt dessen Inhalt, „Fertig“ führt zurück zum äußeren. Liste, Blatt und Dialoge haben je einen Eintrag im Verlauf des Browsers: Die Zurück-Taste schließt zuerst sie und führt dann zur vorigen Notiz an die Stelle, an der man war. Diese Stellen merkt sich der Tab (`sessionStorage`), die Wahl für Embeds der Browser (`localStorage`).
 
 **Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
 

@@ -1,23 +1,11 @@
 import { Page } from '@playwright/test'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { expect, Server, test } from './fixture'
-import { openNote } from './page'
+import { expect, test } from './fixture'
+import { device, keyboard, openNote, reveal, type, writeLargePage } from './page'
 
 const note = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n).toString() as string, name)
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`).first().locator('> .cm-editor > .cm-scroller > .cm-content')
 const breaches = (page: Page) => page.evaluate(() => (window as any).vault.guard.breaches as number)
 const inSync = (page: Page) => page.evaluate(() => [...(window as any).vault.live].every(([v, t]: any) => v.state.doc.toString() === t.toString()))
-
-/** Embeds far from the screen are not built, so scroll down like a reader until this one is. */
-async function reveal(page: Page, selector: string) {
-  await page.evaluate(() => scrollTo(0, 0))
-  for (let i = 0; i < 40 && !await page.locator(selector).count(); i++) {
-    await page.evaluate(() => scrollBy(0, 300))
-    await page.waitForTimeout(50)
-  }
-  await page.locator(selector).first().scrollIntoViewIfNeeded()
-}
 
 /** Puts the cursor into the editor that shows the target, at a place in the note's text. */
 async function cursor(page: Page, target: string, where: string, end = true) {
@@ -31,16 +19,6 @@ const setCursor = (page: Page, target: string, where: string, end: boolean) => p
     v.dispatch({ selection: { anchor: at } }); v.focus()
   }
 }, [target, where, end] as const)
-
-/** The largest real page has 78 embeds of 70 notes, so the speed test has the same shape. */
-async function writeLargePage(server: Server) {
-  await mkdir(join(server.notes, 'Bausteine'), { recursive: true })
-  for (let i = 1; i <= 70; i++) {
-    await writeFile(join(server.notes, `Bausteine/Baustein ${i}.md`),
-      `## Kurz\nBaustein ${i} in einem Satz.\n\n## Erklärung\n${'Ein Absatz mit etwas Text zum Messen. '.repeat(12)}\n\n- Punkt eins\n- Punkt zwei\n`)
-  }
-  await writeFile(join(server.notes, 'Großtest (78 Embeds).md'), Array.from({ length: 78 }, (_, i) => `# Abschnitt ${i + 1}\n![[Baustein ${(i % 70) + 1}]]\n`).join('\n'))
-}
 
 let errors: string[]
 test.beforeEach(async ({ page, server }) => {
@@ -152,11 +130,8 @@ test('arrow keys walk into an embed and out again', async ({ page }) => {
 })
 
 test('text composed by an input method lands once, also next to hidden text', async ({ page }) => {
-  const cdp = await page.context().newCDPSession(page)
-  const compose = async (parts: string[]) => {
-    for (const p of parts) await cdp.send('Input.imeSetComposition', { text: p, selectionStart: p.length, selectionEnd: p.length })
-    await cdp.send('Input.insertText', { text: parts.at(-1)! })
-  }
+  const phone = await keyboard(page)
+  const compose = async (parts: string[]) => { await phone.compose(...parts); await phone.accept(parts.at(-1)!) }
   await cursor(page, 'Adenosin#Wirkung', 'wieder abgebaut.\n')
   await compose(['W', 'Wo', 'Wor', 'Wort'])
   expect(await note(page, 'Adenosin')).toContain('abgebaut.\nWort\n## Verwandt')
@@ -197,6 +172,59 @@ test('the sheet edits the same note', async ({ page }) => {
   await page.locator('#sheet-close').click()
   expect(await note(page, 'Adenosin')).toContain('Blatt.')
   await expect(embed(page, 'Adenosin#Wirkung')).toContainText('Blatt.')
+})
+
+test('a word typed right after a section opened in the sheet lands at its end', async ({ page }) => {
+  await page.selectOption('#mode', 'sheet')
+  await page.locator('.embed[data-target="Adenosin#Wirkung"]').click()
+  const { compose, accept } = await keyboard(page)
+  await compose('E', 'Er', 'Ers')
+  await accept('Erstens')
+  await page.keyboard.type(' zweitens')
+  expect(await note(page, 'Adenosin')).toContain('Erstens zweitens\n## Verwandt')
+  expect(await note(page, 'Adenosin')).toContain('\n## Wirkung\n')
+})
+
+test('an embed inside a sheet takes its place until it is closed', async ({ page }) => {
+  await page.selectOption('#mode', 'sheet')
+  await reveal(page, '.embed[data-target="Schlafdruck"]')
+  await page.locator('.embed[data-target="Schlafdruck"] .cm-line').first().click()
+  const title = page.locator('#sheet-title'), editors = page.locator('#sheet-editor > .cm-editor')
+  await page.locator('#sheet-editor .embed.tap').first().click()
+  await expect(title).toHaveText('Adenosin#Kurz')
+  await expect(editors).toHaveCount(1)
+  await page.locator('#sheet-close').click()
+  await expect(title).toHaveText('Schlafdruck')
+  await expect(editors).toHaveCount(1)
+  await expect(editors).toContainText('Schlafdruck ist')
+  await page.locator('#sheet-editor .embed.tap').first().click()
+  await expect(title).toHaveText('Adenosin#Kurz')
+  await page.goBack()
+  await expect(title).toHaveText('Schlafdruck')
+  await page.goBack()
+  await expect(page.locator('#sheet')).toBeHidden()
+  await expect(editors).toHaveCount(0)
+  await expect(page.locator('#title')).toContainText('Koffein und Schlaf')
+})
+
+test('a screen reader hears what a tap opens and which dialog is open', async ({ page }) => {
+  await page.selectOption('#mode', 'sheet')
+  await page.getByRole('button', { name: 'Koffein öffnen', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'Koffein' })).toBeVisible()
+})
+
+test('what is being read stays in place when an embed above it grows on another device', async ({ page, browser, server }) => {
+  await openNote(page, 'Großtest (78 Embeds)')
+  await reveal(page, '.embed[data-target="Baustein 10"]')
+  const top = () => page.locator('.embed[data-target="Baustein 10"]').evaluate(e => e.getBoundingClientRect().top)
+  await page.evaluate(y => scrollBy(0, y + 120), await top())
+  await page.waitForTimeout(300)
+  const before = await top()
+  const other = await device(browser, server, 'Baustein 9')
+  await type(other, Array.from({ length: 8 }, (_, i) => `neu ${i}`).join('\n'))
+  await expect.poll(() => note(page, 'Baustein 9')).toContain('neu 7')
+  await page.waitForTimeout(300)
+  expect(Math.abs(await top() - before)).toBeLessThan(30)
 })
 
 test('an edit forced past the section check is counted', async ({ page }) => {

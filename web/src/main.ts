@@ -1,7 +1,7 @@
 import { EditorView } from '@codemirror/view'
-import { createEditor, destroyEditor, live, settings } from './editor'
+import { createEditor, destroyEditor, focusAt, live, settings } from './editor'
 import { baseName, findNote, getNote, nameKey, stem } from './notes'
-import { findSection, guard, sectionOnly, unguarded } from './section'
+import { findSection, guard, unguarded } from './section'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
@@ -49,12 +49,76 @@ const reasons: Record<string, string> = {
 const explain = (reason: string) => toast(reasons[reason] ?? 'Der Server konnte das nicht ausführen.')
 const online = () => sync.state === 'online' || void explain('offline')
 
+/** Asks the server to do something, and says so if it takes a while or did not happen. */
+async function ask(...what: Parameters<typeof request>): Promise<boolean> {
+  const timer = setTimeout(() => toast('Einen Moment …'), 500)
+  const reason = await request(...what)
+  clearTimeout(timer)
+  $('toast').hidden = true
+  if (reason) explain(reason)
+  return !reason
+}
+
+// --- What lies above the page: the list on a phone, the sheet, the dialogs. Each has an entry in the history, so the back button closes it.
+
+interface Layer { close: () => void; dialog?: HTMLDialogElement }
+const layers: Layer[] = []
+/** The browser goes back a little later. Everything that changes the history waits for it. */
+let traffic = Promise.resolve()
+let arrived: (() => void) | undefined
+
+function cover(layer: Layer) {
+  const depth = layers.push(layer)
+  traffic = traffic.then(() => history.pushState(depth, ''))
+}
+function uncover(depth: number): Promise<void> {
+  const closing = layers.splice(depth).reverse()
+  for (const layer of closing) layer.close()
+  if (closing.length) traffic = traffic.then(() => new Promise(ok => { arrived = ok; history.go(-closing.length) }))
+  return traffic
+}
+addEventListener('popstate', () => {
+  if (arrived) { arrived(); arrived = undefined; return }
+  while (layers.length > (history.state ?? 0)) layers.pop()!.close()
+})
+// After a reload nothing is open any more.
+if (history.state) history.go(-history.state)
+
+function openDialog(dialog: HTMLDialogElement) {
+  cover({ dialog, close: () => dialog.close() })
+  dialog.showModal()
+}
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('cancel', e => { e.preventDefault(); uncover(layers.length - 1) })
+  dialog.addEventListener('close', () => {
+    const depth = layers.findIndex(l => l.dialog === dialog)
+    if (depth >= 0) uncover(depth)
+  })
+}
+
 // --- The open note
 
 let page: { view: EditorView; note: Note } | undefined
 let openedIn = 0
 const current = () => notes.get(location.hash.slice(1))
-const open = (note: Note) => { location.hash = note.id; document.body.classList.remove('list') }
+async function go(id: string) {
+  await uncover(0)
+  document.body.classList.remove('list')
+  location.hash = id
+  showPage()
+}
+
+/** The line at the top of the screen in each note, and how far it is scrolled out. */
+const places: Record<string, { line: number; offset: number }> = JSON.parse(sessionStorage.getItem('places') ?? '{}')
+addEventListener('scroll', () => {
+  if (!page) return
+  const height = $('bar').getBoundingClientRect().bottom - page.view.documentTop
+  const line = page.view.lineBlockAtHeight(height)
+  if (scrollY) places[page.note.id] = { line: line.from, offset: height - line.top }
+  else delete places[page.note.id]
+  sessionStorage.setItem('places', JSON.stringify(places))
+}, { passive: true })
+history.scrollRestoration = 'manual'
 
 function showPage(rebuild = false) {
   const note = current()
@@ -77,26 +141,45 @@ function showPage(rebuild = false) {
   settings.mode = modeSelect.value === 'auto' ? (phone ? 'sheet' : 'inline') : modeSelect.value as 'inline' | 'sheet'
   const begin = performance.now()
   page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id }) }
+  const place = places[note.id]
+  if (place) page.view.dispatch({ effects: EditorView.scrollIntoView(Math.min(place.line, page.view.state.doc.length), { y: 'start', yMargin: -place.offset }) })
+  else scrollTo(0, 0)
   requestAnimationFrame(() => setTimeout(() => { openedIn = Math.round(performance.now() - begin); showStatus() }))
 }
-modeSelect.onchange = () => showPage(true)
-addEventListener('hashchange', () => { scrollTo(0, 0); showPage() })
+modeSelect.value = localStorage.getItem('mode') ?? 'auto'
+modeSelect.onchange = () => { localStorage.setItem('mode', modeSelect.value); showPage(true) }
+addEventListener('hashchange', () => { document.body.classList.toggle('list', !location.hash); showPage() })
+// A short note is a small target. Below it there is nothing else to tap.
+$('editor').onclick = e => { if (page && e.target === $('editor')) focusAt(page.view, page.view.state.doc.length) }
 
+/** Shows one embed at a time. An embed inside of it takes its place until it is closed. */
 let sheetOpen: { view: EditorView; note: Note } | undefined
-settings.openSheet = target => {
+const targets: string[] = []
+function showSheet() {
+  if (sheetOpen) destroyEditor(sheetOpen.view)
+  sheetOpen = undefined
+  const target = targets.at(-1)
+  if (target === undefined) return sheet.close()
   const [name, ...rest] = target.split('#')
-  const note = findNote(name)!
+  const note = findNote(name)
+  // Deleted or renamed while another one lay above it.
+  if (!note?.loaded) return void uncover(layers.length - 1)
   const text = textOf(note)
   const anchor = rest.join('#')
   const range = anchor ? findSection(text.toString(), anchor) : null
   $('sheet-title').textContent = target
-  sheet.showModal()
-  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, extra: range ? sectionOnly(range, anchor) : [] }) }
+  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, section: range ? { ...range, anchor } : undefined }) }
+  sheet.scrollTop = 0
   sheetOpen.view.focus()
 }
+settings.openSheet = target => {
+  targets.push(target)
+  cover({ dialog: sheet, close: () => { targets.pop(); showSheet() } })
+  if (!sheet.open) sheet.showModal()
+  showSheet()
+}
 settings.tooLarge = () => toast('Nicht übernommen: Eine Notiz darf höchstens 1 Million Zeichen haben.')
-$('sheet-close').onclick = () => sheet.close()
-sheet.addEventListener('close', () => { if (sheetOpen) destroyEditor(sheetOpen.view); sheetOpen = undefined })
+$('sheet-close').onclick = () => uncover(layers.length - 1)
 
 // --- List
 
@@ -111,7 +194,11 @@ function showList() {
   $('entries').replaceChildren(...found.map(n => {
     const a = el('a', '', el('span', '', baseName(n.path)), el('span', 'muted', folderOf(n.path)))
     a.href = `#${n.id}`
-    a.onclick = () => document.body.classList.remove('list')
+    a.onclick = e => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return
+      e.preventDefault()
+      go(n.id)
+    }
     return a
   }))
   if (!found.length) $('entries').append(el('p', 'muted', notes.size ? 'Nichts gefunden.' : 'Noch keine Notizen.'))
@@ -122,8 +209,9 @@ $('menu').onclick = () => {
   showList()
   showPage()
   document.body.classList.add('list')
+  cover({ close: () => document.body.classList.remove('list') })
 }
-$('list-close').onclick = () => document.body.classList.remove('list')
+$('list-close').onclick = () => { document.body.classList.remove('list'); uncover(0) }
 
 onNames.add(() => {
   showList()
@@ -140,12 +228,14 @@ function askName(title: string, ok: string, value: string): Promise<string> {
   $('name-ok').textContent = ok
   input.value = value
   dialog.returnValue = ''
-  dialog.showModal()
+  openDialog(dialog)
   input.focus()
   return new Promise(resolve => {
     dialog.onclose = () => resolve(dialog.returnValue && stem(input.value.trim()))
   })
 }
+
+$('name-close').onclick = () => $<HTMLDialogElement>('name').close()
 
 $('new').onclick = async () => {
   if (!ready()) return toast('Beim allerersten Mal braucht Vault eine Verbindung zum Server.')
@@ -153,8 +243,7 @@ $('new').onclick = async () => {
   if (!name) return
   const same = [...notes.values()].find(n => nameKey(n.path) === nameKey(`${name}.md`))
   if (same) toast('Diese Notiz gibt es schon.')
-  open(same ?? create(`${name}.md`))
-  showPage()
+  await go((same ?? create(`${name}.md`)).id)
   page?.view.focus()
 }
 $('rename').onclick = async () => {
@@ -162,22 +251,15 @@ $('rename').onclick = async () => {
   if (!note || !online()) return
   const name = await askName('Umbenennen', 'Umbenennen', stem(note.path))
   if (!name || `${name}.md` === note.path) return
-  const reason = await request('rename', note.id, { path: `${name}.md` })
-  if (reason) explain(reason)
+  ask('rename', note.id, { path: `${name}.md` })
 }
 $('delete').onclick = async () => {
   const note = current()
   if (!note) return
-  const reason = await request('delete', note.id)
-  if (reason) return explain(reason)
-  toast(`„${baseName(note.path)}“ ist im Papierkorb.`, 'Rückgängig', () => restore(note.id))
+  if (await ask('delete', note.id)) toast(`„${baseName(note.path)}“ ist im Papierkorb.`, 'Rückgängig', () => restore(note.id))
 }
 async function restore(id: string) {
-  const reason = await request('restore', id)
-  if (reason) return explain(reason)
-  info.close()
-  location.hash = id
-  document.body.classList.remove('list')
+  if (await ask('restore', id)) go(id)
 }
 
 // --- Trash, history, status
@@ -185,7 +267,7 @@ async function restore(id: string) {
 function showInfo(title: string, ...body: (string | Node)[]) {
   $('info-title').textContent = title
   $('info-body').replaceChildren(...body)
-  if (!info.open) info.showModal()
+  if (!info.open) openDialog(info)
 }
 $('info-close').onclick = () => info.close()
 
@@ -225,7 +307,7 @@ $('history-open').onclick = async () => {
       back.onclick = () => {
         if (!online()) return
         info.close()
-        request('revert', note.id, { rev: rev.id }).then(reason => reason && explain(reason))
+        ask('revert', note.id, { rev: rev.id })
       }
     })
     versions.append(b)

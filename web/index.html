@@ -21,7 +21,7 @@
   <button id="trash-open" class="plain">Papierkorb</button>
 </nav>
 <div id="content">
-  <header>
+  <header id="bar">
     <button id="menu" class="phone" aria-label="Liste öffnen">☰</button>
     <h1 id="title"></h1>
     <button id="status" class="plain" aria-live="polite"></button>
@@ -36,21 +36,21 @@
       <option value="sheet">Embeds: eigenes Blatt</option>
     </select>
   </div>
-  <main id="editor"></main>
+  <main id="editor"><p class="muted">Vault wird geladen …</p></main>
 </div>
-<dialog id="sheet">
+<dialog id="sheet" aria-labelledby="sheet-title">
   <div class="bar"><span id="sheet-title"></span><button id="sheet-close">Fertig</button></div>
   <div id="sheet-editor"></div>
 </dialog>
-<dialog id="name">
+<dialog id="name" aria-labelledby="name-title">
   <form method="dialog">
-    <div class="bar"><strong id="name-title"></strong><button value="" formnovalidate>Abbrechen</button></div>
+    <div class="bar"><strong id="name-title"></strong><button id="name-close" type="button">Abbrechen</button></div>
     <label>Name<input id="name-input" required maxlength="190" autocomplete="off"></label>
     <p class="muted">Mit „Ordner/“ davor liegt die Notiz in einem Ordner.</p>
     <button id="name-ok" class="main" value="ok"></button>
   </form>
 </dialog>
-<dialog id="info">
+<dialog id="info" aria-labelledby="info-title">
   <div class="bar"><strong id="info-title"></strong><button id="info-close">Schließen</button></div>
   <div id="info-body"></div>
 </dialog>

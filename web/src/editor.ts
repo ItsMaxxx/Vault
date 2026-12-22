@@ -8,11 +8,14 @@ import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
 import { findNote, getNote } from './notes'
-import { findSection, sectionOnly, visibleRange } from './section'
+import { findSection, Range, sectionOnly, visibleRange } from './section'
 import { onNames } from './sync'
 
 export type Mode = 'inline' | 'sheet'
 export const settings: { mode: Mode; openSheet: (target: string) => void; tooLarge: () => void } = { mode: 'inline', openSheet: () => {}, tooLarge: () => {} }
+
+// With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
+;(EditorView as unknown as { EDIT_CONTEXT: boolean }).EDIT_CONTEXT = false
 
 /** All open editors with the text they show, so the page can check that they agree. */
 export const live = new Map<EditorView, Y.Text>()
@@ -63,6 +66,8 @@ class EmbedWidget extends WidgetType {
     let text: Y.Text | undefined
     let watched: Y.Text | undefined
 
+    let timer = 0
+    const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
     // Runs again when notes come, go or are renamed, and while a section is missing also when the text changes.
     const show = () => {
       const now = getNote(name)
@@ -81,18 +86,24 @@ class EmbedWidget extends WidgetType {
       const readOnly = settings.mode === 'sheet'
       dom.className = problem ? 'embed embed-message' : readOnly ? 'embed tap' : 'embed'
       dom.textContent = problem
+      if (readOnly && !problem) { dom.role = 'button'; dom.ariaLabel = `${this.target} öffnen` }
+      else dom.role = dom.ariaLabel = null
       if (problem) (watched = text)?.observe(later)
       else view = createEditor({
         parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
-        extra: [range ? sectionOnly(range, anchor) : [], leaveEmbed(host, dom)]
+        section: range ? { ...range, anchor } : undefined, extra: leaveEmbed(host, dom)
       })
     }
-    let timer = 0
-    const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
     show()
     onNames.add(show)
+    let height = 0
     const ro = new ResizeObserver(() => {
-      if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
+      // Grown above the screen, by an edit elsewhere: what is being read stays where it is.
+      if (height && this.trail.length === 1 && dom.getBoundingClientRect().bottom < 0) {
+        (dom.closest('dialog') ?? document.scrollingElement!).scrollBy(0, dom.offsetHeight - height)
+      }
+      height = dom.offsetHeight
+      if (height) heights.set(this.place, height)
       host.requestMeasure()
     })
     ro.observe(dom)
@@ -131,7 +142,7 @@ const embeds = (page: string, trail: Y.Text[]) => StateField.define<DecorationSe
 })
 
 /** Moves the cursor into another editor. Chrome on Android puts it at the start unless it is there before the focus. */
-function focusAt(view: EditorView, pos: number) {
+export function focusAt(view: EditorView, pos: number) {
   view.dispatch({ selection: { anchor: pos }, scrollIntoView: true })
   const at = view.domAtPos(pos)
   getSelection()?.collapse(at.node, at.offset)
@@ -182,6 +193,8 @@ export interface EditorOptions {
   place: string
   trail?: Y.Text[]
   readOnly?: boolean
+  /** Shows only this part of the note. */
+  section?: Range & { anchor: string }
   extra?: Extension
 }
 
@@ -191,13 +204,18 @@ export function createEditor(o: EditorOptions): EditorView {
     parent: o.parent,
     state: EditorState.create({
       doc: o.text.toString(),
+      // In the hidden part, typing would do nothing or break the heading.
+      selection: { anchor: o.section?.to ?? 0 },
       extensions: [
+        o.section ? sectionOnly(o.section, o.section.anchor) : [],
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
         keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
         markdown({ base: markdownLanguage }),
         look,
         EditorView.lineWrapping,
+        // The bar stays at the top and covers what is behind it.
+        EditorView.scrollMargins.of(view => ({ top: (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar')!).clientHeight })),
         // CodeMirror turns all writing aids off by default.
         EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
