@@ -33,10 +33,10 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 
 ## Datenbank
 
-SQLite, `journal_mode=WAL`, `synchronous=FULL`.
+SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zweiter Server auf derselben Datenbank startet nicht.
 
 - `meta(key, value)`: `schema`, `vault` (UUID, neu bei neuer Datenbank), `seq`.
-- `docs`: `id` (UUIDv7, 16 Byte), `path`, `path_key` (eindeutig unter nicht gelöschten), `bom`, `crlf`, `state` (ganzer Yjs-Zustand), `seq`, `created_at`, `edited_at`, `deleted_at`,
+- `docs`: `id` (UUIDv7, 16 Byte), `path`, `path_key` (eindeutig unter nicht gelöschten), `bom`, `crlf`, `state` (ganzer Yjs-Zustand), `seq`, `created_at`, `edited_at`, `deleted_at`, `unsaved_since` (seit wann eine Änderung noch in keiner Fassung steht),
   `disk_path`, `disk_hash`, `disk_state`, `disk_seq` (was zuletzt sicher im Ordner stand),
   `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang).
 - `revisions(id, doc_id, created_at, kind, path, text)`: Verlauf als Klartext.
@@ -47,7 +47,7 @@ Alle Befehle laufen nacheinander im Datenbank-Thread. Was gleichzeitig wartet, k
 
 Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederherstellen) nutzt eine frische zufällige Yjs-Client-ID.
 
-**Verlauf.** Eine Fassung entsteht nur, wenn der Text sich von der letzten unterscheidet: beim ersten Einlesen, nach 5 Minuten Ruhe, spätestens alle 30 Minuten während des Schreibens und immer vor einer Änderung von außen, vor dem Anpassen von Links, vor dem Löschen und vor dem Wiederherstellen einer Fassung.
+**Verlauf.** Eine Fassung entsteht nur, wenn der Text sich von der letzten unterscheidet: beim ersten Einlesen, nach 5 Minuten Ruhe, spätestens alle 30 Minuten während des Schreibens und immer vor einer Änderung von außen, vor dem Anpassen von Links, vor dem Löschen und vor dem Wiederherstellen einer Fassung. `kind` nennt den Anlass: `import`, `edit`, `outside`, `links`, `delete`, `revert`.
 
 ## Abgleich
 
@@ -78,7 +78,7 @@ JSON vom Server:
 - `{"t":"welcome","vault","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen.
 - `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
-- `{"t":"refused","id","op","reason"}`: `path_taken`, `path_invalid`, `unknown`, `too_large`.
+- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `unknown` oder `too_large`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"pong"}`
 
@@ -87,12 +87,20 @@ Regeln des Servers:
 - Welcome-Liste und Anmeldung für UPDATEs geschehen in einem Schritt; dazwischen geht nichts verloren.
 - PUSH ohne Wirkung (schon bekannt): ACK mit der aktuellen `seq`, kein UPDATE.
 - PUSH mit fehlenden Vorgängern: nichts speichern, RESYNC. Das Gerät sendet dann alles, was dem Zustandsvektor fehlt.
-- PUSH auf eine gelöschte Notiz: Ändert er den Text, lebt die Notiz wieder auf (Pfad belegt: Zusatz ` 2`), `doc` an alle. Sonst ACK und `gone`.
+- PUSH auf eine gelöschte Notiz: Ändert er den Text, lebt die Notiz wieder auf (Pfad belegt: Zusatz ` 2`), `doc` an alle und danach das UPDATE an die anderen. Sonst ACK und `gone`. Das UPDATE geht bei jeder wirksamen Änderung hinaus, auch wenn die Notiz gelöscht bleibt: Ein Gerät, das sie wegen eigener Änderungen behalten hat, würde sonst etwas verpassen.
+- PULL auf eine gelöschte Notiz: `gone`. Auf eine unbekannte: `refused` mit `unknown`.
+- Unverständliches (kaputtes Update, unbekannter Befehl, kein `hello`): Die Verbindung wird geschlossen, die anderen laufen weiter.
 - Ein Update über 16 MB oder ein Text über 8 MB: `refused` mit `too_large`. Das Gerät sendet diese Notiz nicht mehr und sagt das.
 - PUSH auf eine unbekannte ID: `refused` mit `unknown`. Das Gerät sendet `create` und danach den ganzen Zustand.
 - Läuft die Warteschlange einer Verbindung voll, wird sie geschlossen.
 
-HTTP: `GET /api/v1/docs/{id}/revisions` (Liste), `GET /api/v1/revisions/{rev}` (Text), `GET /api/v1/trash`, `GET /api/v1/health`, sonst die Website.
+HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
+
+- `GET /api/v1/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
+- `GET /api/v1/revisions/{rev}`: der Text, sonst 404
+- `GET /api/v1/trash`: `[{"id","path","at"}]`
+- `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503
+- sonst die Website. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an.
 
 ## Gerät
 
