@@ -32,6 +32,13 @@ fn is_device(part: &str) -> bool {
         || number.is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
+/// Windows gives long names such a second one: `VAULT~1` is `.vault`, and the note would land there.
+fn is_short_name(part: &str) -> bool {
+    let name = part.split('.').next().unwrap_or("");
+    let number = name.rsplit_once('~').map_or("", |(_, number)| number);
+    name.chars().count() <= 8 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Whether a new note may have this path. It must work on Windows, on Linux, in links and in Obsidian.
 pub fn check_path(path: &str) -> bool {
     let Some(stem) = path.strip_suffix(".md") else { return false };
@@ -50,6 +57,7 @@ pub fn check_path(path: &str) -> bool {
                 && !part.starts_with(dot_or_space)
                 && !part.ends_with(dot_or_space)
                 && !is_device(part)
+                && !is_short_name(part)
         })
 }
 
@@ -61,6 +69,7 @@ pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
     let clean = |part: &str| {
         let part: String = part.trim_start_matches(dot_or_space).chars().take(200).collect();
         let part = part.replace(forbidden, "-").trim_end().to_owned();
+        let part = if is_short_name(&part) { part.replace('~', "-") } else { part };
         if is_device(&part) { format!("-{part}") } else { part }
     };
     let wanted = split_md(wanted.trim()).0;
@@ -100,7 +109,17 @@ mod tests {
 
     #[test]
     fn dangerous_paths_are_refused() {
-        for p in ["Notiz.md", "Ordner/Unter ordner/Größe 1.5.md", "Common.md", "Coma.md", "COM10.md", "usw..md"] {
+        for p in [
+            "Notiz.md",
+            "Ordner/Unter ordner/Größe 1.5.md",
+            "Common.md",
+            "Coma.md",
+            "COM10.md",
+            "usw..md",
+            "ca. ~5.md",
+            "Langer Name~1.md",
+            "~a.md",
+        ] {
             assert!(check_path(p), "{p}");
         }
         for p in [
@@ -125,6 +144,9 @@ mod tests {
             "conin$.md",
             "LPT³.md",
             "a.MD/b.md",
+            "VAULT~1/a.md",
+            "LANGEN~1.md",
+            "GI2A~12.txt.md",
         ] {
             assert!(!check_path(p), "{p}");
         }
@@ -145,6 +167,7 @@ mod tests {
             ("C:\\x", "C--x.md"),
             ("nul", "-nul.md"),
             ("AUX/b.md", "-AUX/b.md"),
+            ("VAULT~1/LANGEN~2.md", "VAULT-1/LANGEN-2.md"),
             ("a.md/b.md", "b.md"),
             ("", "Unbenannt.md"),
             ("Ordner/.md", "Ordner/Unbenannt.md"),

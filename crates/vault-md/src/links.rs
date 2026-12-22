@@ -154,6 +154,15 @@ impl Fence {
 fn scan(text: &str, block: Range<usize>, inline_code: bool, out: &mut Vec<Link>) {
     let bytes = &text.as_bytes()[..block.end];
     let backticks = |at: usize| bytes[at..].iter().take_while(|b| **b == b'`').count();
+    // Where the last run of each length starts. Runs that are never closed would otherwise each be searched for up to the end.
+    let mut last = HashMap::new();
+    let mut at = block.start;
+    while let Some(next) = bytes[at..].iter().position(|b| *b == b'`') {
+        at += next;
+        let len = backticks(at);
+        last.insert(len, at);
+        at += len;
+    }
     let mut i = block.start;
     while i < bytes.len() {
         let embed = bytes[i..].starts_with(b"![[");
@@ -163,14 +172,13 @@ fn scan(text: &str, block: Range<usize>, inline_code: bool, out: &mut Vec<Link>)
         } else if bytes[i] == b'`' && inline_code {
             let len = backticks(i);
             i += len;
-            let mut at = i;
-            while let Some(next) = bytes[at..].iter().position(|b| *b == b'`') {
-                at += next;
-                let found = backticks(at);
-                at += found;
-                if found == len {
-                    i = at;
-                    break;
+            if last.get(&len).is_some_and(|at| *at >= i) {
+                loop {
+                    let found = backticks(i);
+                    i += found.max(1);
+                    if found == len {
+                        break;
+                    }
                 }
             }
         } else if bytes[open..].starts_with(b"[[") && bytes.get(open + 2) != Some(&b'[') {
@@ -344,6 +352,15 @@ mod tests {
         ] {
             assert_eq!(found(text), ["yes"], "{text}");
         }
+    }
+
+    /// Backticks in runs of 1, 2, 3 …: none is ever closed, and each used to be compared with all others.
+    #[test]
+    fn many_open_backticks_take_little_time() {
+        let text: String = (1..700).map(|n| "`".repeat(n) + "a").collect();
+        let start = std::time::Instant::now();
+        assert_eq!(found(&(text + "[[Tee]]")), ["Tee"]);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]

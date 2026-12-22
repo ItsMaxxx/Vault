@@ -103,7 +103,8 @@ fn renaming_keeps_everything_but_the_name() {
 #[test]
 fn free_paths_are_always_allowed() {
     let long = "ä".repeat(90);
-    let pieces = ["a", "NUL", "com", "1", ".", "..", " ", "/", "/", "\\", ":", "\n", ".md", ".MD", "😀", "e\u{301}", "\u{a0}", "\0", &long];
+    let pieces =
+        ["a", "NUL", "com", "1", "~", ".", "..", " ", "/", "/", "\\", ":", "\n", ".md", ".MD", "😀", "e\u{301}", "\u{a0}", "\0", &long];
     let mut random = Random(2);
     for _ in 0..20_000 {
         let wanted = random.text(&pieces, 12);
