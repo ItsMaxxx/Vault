@@ -171,9 +171,14 @@ function store(note: Note, data: Uint8Array<ArrayBuffer>) {
 
 export function create(path: string): Note {
   const note = addNote({ id: uuidv7(), path, seq: null, isNew: true })
+  note.storing++
   const { tx, docs } = write('strict')
   docs.put({ id: note.id, path, seq: null, isNew: true })
-  tx.oncomplete = () => { if (sync.state === 'online') send({ t: 'create', id: note.id, path }) }
+  tx.oncomplete = () => {
+    note.storing--
+    if (sync.state === 'online') send({ t: 'create', id: note.id, path })
+    sync.onStatus()
+  }
   namesChanged()
   sync.onStatus()
   return note

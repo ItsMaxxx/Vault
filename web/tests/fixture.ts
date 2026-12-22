@@ -1,4 +1,4 @@
-import { test as base, expect, Page } from '@playwright/test'
+import { test as base, expect } from '@playwright/test'
 import { ChildProcess, spawn } from 'node:child_process'
 import { cp, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -51,11 +51,3 @@ export const test = base.extend<{ demo: boolean; server: Server; policy: void }>
   }, { auto: true }]
 })
 export { expect }
-
-/** Opens a note the way a reader does: list, filter, tap. */
-export async function openNote(page: Page, name: string) {
-  if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
-  await page.locator('#filter').fill(name)
-  await page.locator('#entries a').filter({ has: page.getByText(name, { exact: true }) }).click()
-  await expect(page.locator('#title')).toContainText(name)
-}

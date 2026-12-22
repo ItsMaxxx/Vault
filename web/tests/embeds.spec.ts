@@ -1,7 +1,8 @@
 import { Page } from '@playwright/test'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, openNote, Server, test } from './fixture'
+import { expect, Server, test } from './fixture'
+import { openNote } from './page'
 
 const note = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n).toString() as string, name)
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`).first().locator('> .cm-editor > .cm-scroller > .cm-content')

@@ -85,10 +85,11 @@ settings.openSheet = target => {
   const [name, ...rest] = target.split('#')
   const note = findNote(name)!
   const text = textOf(note)
-  const range = rest.length ? findSection(text.toString(), rest.join('#')) : null
+  const anchor = rest.join('#')
+  const range = anchor ? findSection(text.toString(), anchor) : null
   $('sheet-title').textContent = target
   sheet.showModal()
-  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, extra: range ? sectionOnly(range) : [] }) }
+  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, extra: range ? sectionOnly(range, anchor) : [] }) }
   sheetOpen.view.focus()
 }
 settings.tooLarge = () => toast('Nicht übernommen: Eine Notiz darf höchstens 1 Million Zeichen haben.')
@@ -234,7 +235,8 @@ function showStatus() {
   for (const [view, text] of live) if (view.state.doc.toString() !== text.toString()) wrong++
   const all = [...notes.values()]
   const large = all.filter(n => n.tooLarge)
-  const unsent = sync.pending + all.reduce((n, note) => n + note.storing + Number(note.isNew), 0)
+  const storing = all.some(n => n.storing)
+  const unsent = sync.pending + all.filter(n => n.isNew).length
   const local = unsent ? `${count(unsent, 'Änderung', 'Änderungen')} nur auf diesem Gerät` : ''
   const missing = all.filter(n => !n.complete && !n.isNew).length
   const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || large.length || old.length
@@ -245,9 +247,10 @@ function showStatus() {
     large.length ? `${count(large.length, 'Notiz', 'Notizen')} zu groß für den Server` : '',
     old.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
     sync.state === 'connecting' ? 'Verbinde …' : sync.state === 'offline' ? 'Keine Verbindung' : '',
+    storing ? 'Speichert …' : '',
     local,
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
-    sync.state === 'online' && !unsent && !missing && !bad ? 'Alles auf dem Server' : '',
+    sync.state === 'online' && !storing && !unsent && !missing && !bad ? 'Alles auf dem Server' : '',
     sync.problems.length ? count(sync.problems.length, 'Hinweis zum Ordner', 'Hinweise zum Ordner') : '',
     import.meta.env.MODE === 'test' ? `geöffnet in ${openedIn} ms` : ''
   ].filter(Boolean).join(' · ')

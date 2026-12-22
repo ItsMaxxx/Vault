@@ -84,7 +84,7 @@ class EmbedWidget extends WidgetType {
       if (problem) (watched = text)?.observe(later)
       else view = createEditor({
         parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
-        extra: [range ? sectionOnly(range) : [], leaveEmbed(host, dom)]
+        extra: [range ? sectionOnly(range, anchor) : [], leaveEmbed(host, dom)]
       })
     }
     let timer = 0
