@@ -13,7 +13,7 @@ Festlegung für den Server, den Markdown-Ordner und die Website. Gilt, bis hier 
 ## Ordneraufteilung
 
 ```
-crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Überschriften, Links, Embeds. Ohne Ein-/Ausgabe.
+crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds. Ohne Ein-/Ausgabe.
 crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenführen
                        store.rs   Datenbank und alle Regeln; läuft in genau einem Thread
                        http.rs    Website ausliefern, WebSocket, Verlauf
@@ -28,6 +28,7 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 - Notizen sind Dateien mit Endung `.md`. Alles andere (Bilder, `.base`, Punktordner, Verknüpfungen) lässt der Server unberührt.
 - Der Text im Yjs-Dokument hat nur `\n`. BOM und einheitliches `\r\n` merkt sich die Datenbank und setzt sie beim Schreiben wieder ein. (Der Editor zählt `\r\n` als ein Zeichen; mit `\r` im Text lägen die Positionen daneben.)
 - Kein gültiges UTF-8, gemischte Zeilenenden oder einzelne `\r`: keine Notiz. Die Datei bleibt unberührt und wird als Problem gemeldet.
+- Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
 - Zwei Pfade sind gleich, wenn sie nach NFC und Kleinschreibung gleich sind (`path_key`). Neue Namen aus der Website prüft `check_path`.
 
 ## Datenbank
@@ -66,7 +67,7 @@ Binär: `Art (1 Byte) | Notiz-ID (16) | Zahl (8, big endian) | Nutzlast`
 JSON vom Gerät:
 
 - `{"t":"hello","proto":1}` als erste Nachricht
-- `{"t":"create","id","path"}`: anlegen. Bekannte ID: keine Wirkung. Pfad belegt: der Server hängt ` 2`, ` 3` … an.
+- `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
 - `{"t":"rename","id","path"}`: nur mit Verbindung. Passt Links in anderen Notizen an.
 - `{"t":"delete","id"}`, `{"t":"restore","id"}`: nur mit Verbindung.
 - `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung.
@@ -75,7 +76,7 @@ JSON vom Gerät:
 JSON vom Server:
 
 - `{"t":"welcome","vault","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen.
-- `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender.
+- `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
 - `{"t":"refused","id","op","reason"}`: `path_taken`, `path_invalid`, `unknown`, `too_large`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
@@ -87,6 +88,7 @@ Regeln des Servers:
 - PUSH ohne Wirkung (schon bekannt): ACK mit der aktuellen `seq`, kein UPDATE.
 - PUSH mit fehlenden Vorgängern: nichts speichern, RESYNC. Das Gerät sendet dann alles, was dem Zustandsvektor fehlt.
 - PUSH auf eine gelöschte Notiz: Ändert er den Text, lebt die Notiz wieder auf (Pfad belegt: Zusatz ` 2`), `doc` an alle. Sonst ACK und `gone`.
+- Ein Update über 16 MB oder ein Text über 8 MB: `refused` mit `too_large`. Das Gerät sendet diese Notiz nicht mehr und sagt das.
 - PUSH auf eine unbekannte ID: `refused` mit `unknown`. Das Gerät sendet `create` und danach den ganzen Zustand.
 - Läuft die Warteschlange einer Verbindung voll, wird sie geschlossen.
 
@@ -94,44 +96,76 @@ HTTP: `GET /api/v1/docs/{id}/revisions` (Liste), `GET /api/v1/revisions/{rev}` (
 
 ## Gerät
 
-IndexedDB `vault-<vault>`: `docs {id, path, seq, isNew}` und `updates {doc, data, pending}` (nur anhängen). Außerdem `vault-meta`: zuletzt benutzter Vault und höchste gesehene `seq`.
+IndexedDB `vault-<vault>`: `docs {id, path, seq, isNew}`, `updates {doc, data, pending}` (nur anhängen) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde.
 
-- Jede eigene Änderung wird sofort mit `pending: 1` gespeichert (`durability: "strict"`), dann gesendet. ACK setzt `pending: 0`. Die Anzeige „nicht auf dem Server“ zählt genau diese Einträge.
-- Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann jede Notiz mit anderer `seq` holen. So sind alle Notizen auch ohne Netz da.
-- `seq` einer Notiz wird nur übernommen, wenn die Notiz in dieser Verbindung schon vollständig war (gleiche `seq` im `welcome` oder DIFF erhalten).
-- Notiz fehlt im `welcome` und nichts steht aus: lokal entfernen. Steht etwas aus: senden.
-- Mehrere Fenster teilen sich die IndexedDB. Zusammenfassen alter Einträge geschieht in einer Transaktion.
-- Ist die `seq` im `welcome` kleiner als die höchste gesehene, wurde die Datenbank zurückgesetzt: Das Gerät hört auf abzugleichen und sagt das. Es verwirft nichts.
-- Funktioniert auch ohne Service Worker und Web Locks, weil es die im WLAN ohne HTTPS nicht gibt. Dann lässt sich die Seite offline nur nicht neu laden.
+Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Einträge, noch keine Yjs-Dokumente). Danach zählt für das Fenster nur, was es selbst im Speicher hat; andere Fenster teilen sich mit ihm die IndexedDB, aber nicht den Speicher.
+
+**Eigene Änderungen** werden sofort mit `pending: 1` gespeichert (`durability: "strict"`), dann gesendet. ACK setzt `pending: 0`. Die Anzeige „nicht auf dem Server“ zählt genau diese Einträge.
+
+**Vollständig** ist eine Notiz in einer Verbindung, wenn die `seq` im Speicher des Fensters der im `welcome` gleicht oder ein DIFF eingetroffen ist. Eine leere, selbst angelegte Notiz ist nach der Antwort auf `create` vollständig.
+
+- Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann alle nicht vollständigen Notizen mit PULL holen. So sind alle Notizen auch ohne Netz da.
+- Bei `doc` für eine nicht vollständige Notiz: sofort PULL.
+- UPDATE für eine nicht vollständige Notiz wird verworfen. Das DIFF kommt später und enthält es.
+- Ein DIFF speichert nicht den Unterschied, sondern den ganzen Stand, den das Fenster danach hat, zusammen mit der `seq` in einer Transaktion.
+- UPDATE und ACK schreiben Eintrag und `seq` in einer Transaktion. Die `seq` steigt nur, wenn die Zeile in `docs` noch da ist und schon eine `seq` hat; sonst bleibt sie leer und die Notiz wird beim nächsten Mal geholt.
+- Fehlt eine Notiz im `welcome` oder kommt `gone`: lokal entfernen, aber nur, wenn nichts aussteht und die gespeicherte `seq` nicht neuer ist. Steht etwas aus, bleibt alles liegen und wird gesendet.
+- Zusammenfassen alter Einträge geschieht in einer Transaktion und nur mit Einträgen ohne `pending`.
+
+**Andere Datenbank.** Die höchste gesehene `seq` wird vor dem Verbinden gelesen. Ist die `seq` im `welcome` kleiner, wurde die Datenbank zurückgesetzt: Das Gerät hört auf abzugleichen, sagt das und verwirft nichts. Nennt `welcome` einen anderen Vault, merkt sich das Fenster den neuen und lädt neu. Liegt im alten noch Ausstehendes, sagt die Website das und bietet diese Notizen als Text an.
+
+**Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen.
+
+**Ohne HTTPS** (Handy im WLAN) gibt es weder Service Worker noch `crypto.randomUUID` und Web Locks. Alles muss ohne sie gehen; nur neu laden lässt sich die Seite dann offline nicht.
 
 ## Markdown-Ordner
 
-Eine Schleife, alle 2 Sekunden: erst lesen, dann schreiben. Kein Dateiwächter, weil Änderungen aus Windows im Docker-Container keinen auslösen würden.
+Eine Schleife, alle 2 Sekunden: offene Schreibvorgänge klären, lesen, schreiben. Kein Dateiwächter, weil Änderungen aus Windows im Docker-Container keinen auslösen würden. Beim Beenden folgt ein letzter Durchlauf.
 
-**Lesen.** Größe und Änderungszeit jeder `.md`-Datei mit dem letzten Durchlauf vergleichen; beim Start und einmal pro Stunde den Inhalt aller Dateien. Eine Datei wird erst übernommen, wenn sie zwei Durchläufe lang gleich blieb.
+Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese Notiz übersprungen, als Problem gemeldet und im nächsten Durchlauf erneut versucht.
+
+**Klären.** Temporäre Dateien liegen in `<notes>/.vault/tmp/<Notiz-ID>`. Ein begonnener Schreibvorgang wird vor allem anderen entschieden: Ist die temporäre Datei noch da, fand das Umbenennen nicht statt: löschen, `abort_write`. Ist sie weg, fand es statt: `end_write`. Erst danach wird die Datei mit dem bekannten Stand verglichen.
+
+**Lesen.** Größe und Änderungszeit jeder `.md`-Datei mit dem letzten Durchlauf vergleichen; beim Start und einmal pro Stunde den Inhalt aller Dateien. Eine Datei wird erst übernommen, wenn sie zwei Durchläufe lang gleich blieb; beim ersten Einlesen in eine leere Datenbank sofort.
 
 - Neu: Notiz anlegen. Gleicher Inhalt wie eine verschwundene Notiz, auf beiden Seiten eindeutig: umbenannt, die ID bleibt.
+- Neu, aber der Pfad gehört schon einer Notiz ohne Datei: Bei gleichem Text ist es ihre Datei. Sonst behält die Datei den Namen, und die andere Notiz bekommt den Zusatz ` 2`. Hat die andere Notiz eine eigene Datei (`a.md` und `A.md` unter Linux), wird die zweite nicht eingelesen und als Problem gemeldet.
 - Geändert: Der Server nimmt den Stand, der zuletzt im Ordner lag (`disk_state`), ändert ihn wie ein weiteres Gerät zum Dateiinhalt und führt das mit dem aktuellen Stand zusammen.
-- Verschwunden, zwei Durchläufe lang: Notiz löschen. Mehr als 10 auf einmal: nichts löschen, Dateien zurückschreiben, Hinweis zeigen.
+- Verschwunden, zwei Durchläufe lang: Notiz löschen. Wurde sie seit dem letzten Schreiben geändert, wird stattdessen die Datei zurückgeschrieben; das entscheidet die Datenbank in der Transaktion.
+- Verschwunden ist eine Datei nur, wenn ihr Ordner fehlerfrei gelesen wurde oder nachweislich fehlt. Unlesbare und ungültige Dateien gelten als vorhanden. Solange eine neue Datei noch nicht übernommen ist, wird nichts gelöscht.
+- Mehr als 10 verschwundene Dateien innerhalb von 10 Minuten: keine weitere Notiz löschen, Dateien zurückschreiben, Hinweis zeigen.
 
-**Schreiben.** Jede Notiz, deren `seq` größer als `disk_seq` ist:
+**Schreiben.**
 
-1. `begin_write`: Inhalt, Hash und Stand als begonnenen Schreibvorgang in der Datenbank festhalten.
-2. In eine temporäre Datei schreiben, auf die Platte zwingen.
-3. Prüfen, dass die Zieldatei noch den bekannten Hash hat (oder fehlt, wenn sie neu ist). Sonst abbrechen, der nächste Durchlauf liest sie ein.
-4. Umbenennen auf den Zielnamen. Bei geändertem Pfad danach die alte Datei löschen, falls ihr Hash der bekannte ist.
-5. `end_write`: Der begonnene Vorgang wird der bekannte Stand.
+1. Hat sich der Pfad geändert: die alte Datei direkt auf den neuen Namen umbenennen, dann `file_at`. Das Ziel muss frei sein; dieselbe Datei in anderer Schreibweise gilt als frei. Es gibt nie einen Moment mit zwei Dateien. Bricht der Server dazwischen ab, liegt am alten Pfad nichts und am Pfad der Notiz eine Datei: `file_at` nachholen.
+2. Ist die Notiz gelöscht: Datei löschen, falls ihr Hash der bekannte ist, dann `forget_file`. Sonst wird sie als geändert eingelesen, und die Notiz lebt wieder auf.
+3. Neuer Inhalt: `next_write` liefert ihn. In die temporäre Datei schreiben und auf die Platte zwingen.
+4. `begin_write` hält Hash und Stand in der Datenbank fest.
+5. Prüfen, dass die Zieldatei noch den bekannten Hash hat (oder fehlt, wenn die Notiz noch keine Datei hat). Sonst temporäre Datei löschen, `abort_write`; der nächste Durchlauf liest die Datei ein. Liegt dort etwas, das keine Notiz ist: `occupied`, die Notiz bekommt einen freien Pfad.
+6. Auf den Zielnamen umbenennen, unter Linux beide Ordner auf die Platte zwingen, dann `end_write`.
 
-Bricht der Server zwischen 1 und 5 ab, erkennt er seine eigene Datei am Hash aus Schritt 1 und liest sie nicht als fremde Änderung ein. Sonst stünde Text doppelt da.
-
-**Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults. Fehlt sie oder ist sie fremd, obwohl die Datenbank schon Notizen hat (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
+**Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults. Beim Start, bevor der Server Verbindungen annimmt: Ist die Datenbank leer, wird die Datei geschrieben, bevor die erste Notiz eingelesen wird. In jedem Durchlauf: Fehlt sie oder ist sie fremd (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
 
 ## Sicherheit ohne Anmeldung
 
-- Der Server lauscht auf `127.0.0.1`. Andere Adressen lehnt er ab, außer mit `--demo` (eigene Beispielnotizen, kein frei wählbarer Ordner) oder im Container, dessen Port nur auf `127.0.0.1` veröffentlicht wird.
-- `Host` muss `localhost` oder eine IP-Adresse sein, und beim WebSocket muss `Origin` dazu passen. Sonst könnte jede fremde Website im selben Browser mitlesen.
-- Strenge Content-Security-Policy. Notizinhalte und Notiztitel stehen nie im Protokoll des Servers.
+- Der Server lauscht auf `127.0.0.1`, und `Host` muss `localhost`, `127.0.0.1` oder `[::1]` sein.
+- Mit `--demo` lauscht er im ganzen WLAN, und `Host` darf auch eine andere IP-Adresse sein. Dann benutzt er nur seinen eigenen Ordner mit Beispielnotizen; `--notes` ist dabei verboten.
+- Mit `--container` lauscht er auf allen Adressen des Containers, `Host` bleibt streng. Das steht nur im Dockerfile; die Compose-Datei veröffentlicht den Port nur auf `127.0.0.1`.
+- Beim WebSocket muss `Origin` zu `Host` passen. Sonst könnte jede fremde Website im selben Browser mitlesen.
+- Kein Vite-Proxy zum Server: Er würde die Notizen ins WLAN tragen. Die Website kommt immer vom Rust-Server.
+- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
+- Notizinhalte, Titel und Pfade stehen nie in der Ausgabe des Servers.
+
+## Starten
+
+`vault-server --state <Ordner> --web <Ordner> [--port <n>] (--notes <Ordner> [--container] | --demo)`
+
+Mit `--demo` liegen die Notizen in `<state>/notes` und werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C und SIGTERM beenden ihn sauber.
+
+## Tests
+
+Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder Test startet einen eigenen Server mit eigenem Temp-Ordner und Port 0. Die Notizen für den Großtest legt der Test selbst an, nicht die Website.
 
 ## Bewusst nicht dabei
 
-Anhänge, `.base`, Suche im Text, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Anhänge, `.base`, Gliederung, Suche im Text, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
