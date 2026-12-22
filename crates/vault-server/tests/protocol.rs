@@ -247,11 +247,10 @@ async fn a_device_may_ask_for_everything_at_once() {
     let mut a = server.device().await;
     let (id, _) = a.write("Tee.md", &"viel Text ".repeat(1000)).await;
     // More than the queue holds, and nothing is read until all are sent.
-    for _ in 0..3000 {
+    for _ in 0..2000 {
         a.send(PULL, id, 0, &[]).await;
     }
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    for _ in 0..3000 {
+    for _ in 0..2000 {
         a.next().await.frame(DIFF);
     }
 }

@@ -190,11 +190,12 @@ mod tests {
         for too_early in [&second, &delete, &other] {
             assert_eq!(Note::new().apply(too_early).unwrap(), Applied::Missing);
         }
-        // Does not refer to what is before it, only its number shows the gap.
-        let independent = Note::new();
-        independent.edit("a");
-        let front = independent.edit("ba");
-        assert_eq!(Note::new().apply(&front).unwrap(), Applied::Missing);
+        // Refers only to the text of someone else. That its writer has written before shows only in its number.
+        let base = note("eins\nzwei\n");
+        let writer = Note::load(&base.state()).unwrap();
+        writer.edit("eins!\nzwei\n");
+        let later = writer.edit("eins!\nzwei?\n");
+        assert_eq!(base.apply(&later).unwrap(), Applied::Missing);
 
         let reader = Note::new();
         for update in [&first, &second, &delete, &other] {

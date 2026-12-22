@@ -30,8 +30,6 @@ const PING: Duration = Duration::from_secs(25);
 const SEND_TIME: Duration = Duration::from_secs(60);
 /// Messages waiting for one device.
 const QUEUE: usize = 1024;
-/// With more answers than this waiting, nothing new is read from the device. So its own requests never fill the queue.
-const UNANSWERED: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -124,13 +122,22 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
     let mut alive = true;
     loop {
         tokio::select! {
+            // Answers first: a device that asks for everything at once must not fill its own queue.
+            biased;
             message = waiting.recv() => {
                 // The store has closed this connection.
                 let Some(message) = message else { return Ok(()) };
                 timeout(SEND_TIME, socket.send(message)).await??;
                 alive = true;
             }
-            message = socket.recv(), if waiting.len() < UNANSWERED => {
+            _ = ping.tick() => {
+                if !alive {
+                    bail!("no answer")
+                }
+                alive = false;
+                timeout(SEND_TIME, socket.send(Message::Ping(Default::default()))).await??;
+            }
+            message = socket.recv() => {
                 let Some(message) = message else { return Ok(()) };
                 alive = true;
                 match message? {
@@ -146,13 +153,6 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
                     },
                     _ => {}
                 }
-            }
-            _ = ping.tick() => {
-                if !alive {
-                    bail!("no answer")
-                }
-                alive = false;
-                timeout(SEND_TIME, socket.send(Message::Ping(Default::default()))).await??;
             }
         }
     }
