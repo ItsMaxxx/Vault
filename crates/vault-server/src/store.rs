@@ -767,3 +767,118 @@ mod stand_in {
         std::iter::once(format!("{stem}.md")).chain(numbered).find(|p| check_path(p) && !taken(p)).unwrap()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_of(store: &Handle, id: Uuid) -> String {
+        store.wait(move |s| Ok(Note::load(&s.row(id)?.unwrap().state)?.text())).unwrap()
+    }
+
+    fn push_message(id: Uuid, update: &[u8]) -> Vec<u8> {
+        [&[PUSH], &id.as_bytes()[..], &7i64.to_be_bytes(), update].concat()
+    }
+
+    /// Runs the jobs in one transaction.
+    fn together(store: Store, jobs: Vec<Job>) {
+        let (sender, waiting) = mpsc::channel(BATCH);
+        jobs.into_iter().for_each(|j| sender.try_send(j).ok().unwrap());
+        drop(sender);
+        store.run(waiting);
+    }
+
+    fn device(store: &mut Store, conn: u64, queue: usize) -> mpsc::Receiver<Message> {
+        let (sender, receiver) = mpsc::channel(queue);
+        store.guarded(|s| s.connect(conn, sender)).unwrap();
+        store.outbox.clear();
+        receiver
+    }
+
+    #[test]
+    fn a_failed_commit_confirms_nothing_and_closes_all_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.db");
+        let mut store = Store::open(&file).unwrap();
+        let id = Uuid::now_v7();
+        store.create(1, id, "Tee.md").unwrap();
+        let (mut a, mut b) = (device(&mut store, 1, 9), device(&mut store, 2, 9));
+        let update = Note::new().edit("eins");
+        let (push, pushed) = job(move |s| s.receive(1, &push_message(id, &update)));
+        // SQLite checks this rule only at the commit.
+        let (fail, _) = job(|s| {
+            let table = "CREATE TABLE t(a INTEGER PRIMARY KEY, b REFERENCES t DEFERRABLE INITIALLY DEFERRED); INSERT INTO t VALUES (1, 2)";
+            Ok(s.db.execute_batch(table)?)
+        });
+        together(store, vec![push, fail]);
+        for device in [&mut a, &mut b] {
+            assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+        }
+        assert!(pushed.blocking_recv().is_err());
+        assert_eq!(text_of(&Handle::open(&file).unwrap(), id), "");
+    }
+
+    #[test]
+    fn a_failed_job_leaves_nothing_and_the_others_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.db");
+        let mut store = Store::open(&file).unwrap();
+        let (good, bad) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut a = device(&mut store, 1, 9);
+        let (first, _) = job(move |s| -> Result<()> {
+            s.create(1, bad, "Falsch.md")?;
+            panic!()
+        });
+        let (second, created) = job(move |s| s.create(1, good, "Gut.md"));
+        together(store, vec![first, second]);
+        created.blocking_recv().unwrap().unwrap();
+        assert_eq!(a.try_recv().unwrap(), doc_message(good, "Gut.md", 1));
+        assert!(a.try_recv().is_err());
+        assert!(Handle::open(&file).unwrap().wait(move |s| s.row(bad)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_device_that_does_not_keep_up_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let (mut slow, mut fast) = (device(&mut store, 1, 2), device(&mut store, 2, 9));
+        together(store, (0..4).map(|n| job(move |s| s.create(2, Uuid::now_v7(), &format!("{n}.md"))).0).collect());
+        assert!(slow.try_recv().is_ok() && slow.try_recv().is_ok() && slow.try_recv().is_err());
+        assert_eq!(std::iter::from_fn(|| fast.try_recv().ok()).count(), 4);
+    }
+
+    #[test]
+    fn a_second_server_cannot_use_the_same_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.db");
+        drop(Store::open(&file).unwrap());
+        let _first = Store::open(&file).unwrap();
+        assert!(Store::open(&file).is_err());
+    }
+
+    #[test]
+    fn the_history_keeps_a_text_after_a_pause_or_half_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let (id, note) = (Uuid::now_v7(), Note::new());
+        store.create(1, id, "Tee.md").unwrap();
+        let count = |s: &Store| s.revisions(id).unwrap().as_array().unwrap().len();
+        let write = |s: &mut Store, text: &str| s.receive(1, &push_message(id, &note.edit(text))).unwrap();
+        write(&mut store, "eins");
+        store.save_revisions(now() + 4 * MINUTE).unwrap();
+        assert_eq!(count(&store), 0);
+        store.save_revisions(now() + 5 * MINUTE).unwrap();
+        store.save_revisions(now() + 50 * MINUTE).unwrap();
+        assert_eq!(count(&store), 1);
+        // Someone has been writing for half an hour, the last letter just now.
+        write(&mut store, "eins zwei");
+        store.db.execute("UPDATE docs SET unsaved_since = unsaved_since - ?", [30 * MINUTE]).unwrap();
+        store.save_revisions(now()).unwrap();
+        assert_eq!(count(&store), 2);
+        // Back to the last text kept: nothing new.
+        write(&mut store, "eins");
+        write(&mut store, "eins zwei");
+        store.save_revisions(now() + 5 * MINUTE).unwrap();
+        assert_eq!(count(&store), 2);
+    }
+}

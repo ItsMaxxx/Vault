@@ -250,6 +250,7 @@ async fn a_device_may_ask_for_everything_at_once() {
     for _ in 0..3000 {
         a.send(PULL, id, 0, &[]).await;
     }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     for _ in 0..3000 {
         a.next().await.frame(DIFF);
     }
