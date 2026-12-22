@@ -17,6 +17,8 @@ export interface Note {
   refused: boolean
   /** Edits on their way into IndexedDB. */
   storing: number
+  /** IndexedDB lacks something of it, because a write failed. */
+  unstored: boolean
   /** Updates kept until someone needs the text. */
   waiting: Uint8Array<ArrayBuffer>[]
   text?: Y.Text
@@ -60,7 +62,7 @@ function namesChanged() {
 // --- Memory
 
 function addNote(row: Row, loaded = row.isNew || row.seq !== null): Note {
-  const note: Note = { ...row, loaded, complete: false, refused: false, storing: 0, waiting: [] }
+  const note: Note = { ...row, loaded, complete: false, refused: false, storing: 0, unstored: false, waiting: [] }
   notes.set(note.id, note)
   return note
 }
@@ -86,8 +88,17 @@ const whole = (note: Note) => note.text ? Y.encodeStateAsUpdate(note.text.doc!) 
 
 // --- IndexedDB
 
-const result = <T>(r: IDBRequest<T>) => new Promise<T>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
-const done = (tx: IDBTransaction) => new Promise<void>((ok, no) => { tx.addEventListener('complete', () => ok()); tx.addEventListener('abort', () => no(tx.error)) })
+/** What still waits for IndexedDB, and how to let it fail: after the browser has closed the database no answer comes any more. */
+const unanswered = new Set<(error: unknown) => void>()
+function answer<T>(listen: (ok: (value: T) => void, no: (error: unknown) => void) => void): Promise<T> {
+  return new Promise((ok, no) => {
+    const fail = (error: unknown) => { unanswered.delete(fail); no(error) }
+    unanswered.add(fail)
+    listen(value => { unanswered.delete(fail); ok(value) }, fail)
+  })
+}
+const result = <T>(r: IDBRequest<T>) => answer<T>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
+const done = (tx: IDBTransaction) => answer<void>((ok, no) => { tx.addEventListener('complete', () => ok()); tx.addEventListener('abort', () => no(tx.error)) })
 
 function openDb(name: string, create: (db: IDBDatabase) => void): Promise<IDBDatabase> {
   const r = indexedDB.open(name, 1)
@@ -135,7 +146,10 @@ async function remember(id: string) {
 
 async function connectDb() {
   db = await openVault(vault!)
-  db.onclose = () => { db = undefined }
+  db.onclose = () => {
+    db = undefined
+    for (const fail of unanswered) fail(new Error('IndexedDB was closed'))
+  }
 }
 
 async function load(id: string) {
@@ -162,11 +176,34 @@ async function load(id: string) {
 async function reopen() {
   await remember(vault!)
   await connectDb()
+  for (const edit of unsent()) edit.key = undefined
+  for (const note of notes.values()) note.unstored = true
+  await mend()
+}
+
+/** Stores again what could not be stored before. */
+async function mend() {
+  const loose = unsent().filter(e => e.key === undefined)
+  if (loose.length && !await storeEdits(loose)) return
+  // A note that is not complete yet is stored when it comes from the server.
+  for (const note of notes.values()) if (note.unstored && (note.isNew || note.seq !== null) && !await storeNote(note)) return
   sync.broken = false
-  await storeEdits(unsent())
-  for (const note of notes.values()) note.seq = null
-  // The next connection fetches every note without a number.
-  if (ws) drop(ws)
+  sync.onStatus()
+}
+
+/** Stores the whole note as confirmed, so edits that are not must be stored on their own before. */
+async function storeNote(note: Note): Promise<boolean> {
+  const { id } = note
+  note.unstored = false
+  const loose = unsent().filter(e => e.id === id && e.key === undefined)
+  const ok = (!loose.length || await storeEdits(loose)) && await save(async w => {
+    const row = await result<Row | undefined>(w.docs.get(id))
+    w.docs.put({ id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
+    await compact(w, id, [whole(note)])
+    await seeSeq(w, note.seq ?? 0)
+  })
+  if (!ok) note.unstored = true
+  return ok
 }
 
 /** Replaces the confirmed entries of a note by one. Entries without confirmation stay as they are. */
@@ -226,8 +263,9 @@ function keep() {
 export function create(path: string): Note {
   const note = addNote({ id: uuidv7(), path, seq: null, isNew: true })
   note.storing++
-  save(w => { w.docs.put({ id: note.id, path, seq: null, isNew: true }) }, 'strict').then(() => {
+  save(w => { w.docs.put({ id: note.id, path, seq: null, isNew: true }) }, 'strict').then(ok => {
     note.storing--
+    if (!ok) note.unstored = true
     if (sync.state === 'online') send({ t: 'create', id: note.id, path })
     sync.onStatus()
     keep()
@@ -252,6 +290,7 @@ function adopt(entries: Entry[], rows: Row[] = []) {
 
 /** Looks for what other windows have left behind. */
 async function check() {
+  if (sync.broken) await mend()
   const tx = db!.transaction(['docs', 'updates'])
   const pending = tx.objectStore('updates').index('pending')
   const [rows, keys] = await Promise.all([result<Row[]>(tx.objectStore('docs').getAll()), result(pending.getAllKeys(1))])
@@ -579,15 +618,17 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
   const number = Number(new DataView(frame.buffer).getBigUint64(17))
   const note = notes.get(id)
   const before = note?.seq ?? null
+  // What an edit in line was missing may come with this.
+  if ((kind === UPDATE || kind === DIFF) && outbox.some(e => e.id === id)) outboxTimer ||= window.setTimeout(flush, 80)
   if (kind === UPDATE) {
     seen = Math.max(seen, number)
     if (!note?.complete) return
     apply(note, data)
     note.seq = number
-    await save(async w => {
+    if (!await save(async w => {
       if (await result(w.docs.count(id))) w.updates.add({ doc: id, data, pending: 0 })
       await raise(w, id, before, number)
-    })
+    })) note.unstored = true
   } else if (kind === DIFF) {
     seen = Math.max(seen, number)
     pulled(id)
@@ -596,14 +637,7 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     note.seq = Math.max(before ?? 0, number)
     note.complete = true
     if (!note.loaded) { note.loaded = true; namesChanged() }
-    // The whole note counts as confirmed, so edits that are not must be stored on their own before.
-    const loose = unsent().filter(e => e.id === id && e.key === undefined)
-    if (!loose.length || await storeEdits(loose)) await save(async w => {
-      const row = await result<Row | undefined>(w.docs.get(id))
-      w.docs.put({ id, path: note.path, isNew: false, seq: Math.max(row?.seq ?? 0, number) })
-      await compact(w, id, [whole(note)])
-      await seeSeq(w, number)
-    })
+    await storeNote(note)
     sync.onStatus()
   } else if (kind === ACK) {
     const seq = Number(new DataView(data.buffer).getBigUint64(0))
@@ -612,7 +646,7 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     // IndexedDB lacks one of these edits. The answer to a PULL stores the whole note.
     if (note && edits.some(e => e.key === undefined)) { note.complete = false; pull(id) }
     if (note?.complete) note.seq = Math.max(before ?? 0, seq)
-    await save(async w => {
+    const ok = await save(async w => {
       for (const { key } of edits) {
         const entry = key !== undefined && await result<Entry | undefined>(w.updates.get(key))
         if (entry) w.updates.put({ ...entry, pending: 0 })
@@ -620,13 +654,15 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
       if (note?.complete) await raise(w, id, before, seq)
       else await seeSeq(w, seq)
     })
+    if (!ok && note) note.unstored = true
     sync.onStatus()
   } else if (kind === RESYNC) {
     const p = inflight.get(number)
-    // Asked twice, we do not have it either. It stays in line, and the status says so.
-    if (!note || !p || p.again) return
+    if (!note || !p) return
     inflight.delete(number)
-    push(id, [Y.encodeStateAsUpdate(textOf(note).doc!, data)], p.edits, true)
+    // Asked twice, we do not have it either: another window could not store it. It has to bring it itself.
+    if (p.again) outbox.push(...p.edits)
+    else push(id, [Y.encodeStateAsUpdate(textOf(note).doc!, data)], p.edits, true)
   }
 }
 
