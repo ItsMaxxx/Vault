@@ -1,0 +1,199 @@
+import { defaultKeymap, indentWithTab } from '@codemirror/commands'
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
+import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
+import { Decoration, DecorationSet, EditorView, keymap, WidgetType } from '@codemirror/view'
+import { tags as t } from '@lezer/highlight'
+import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
+import * as Y from 'yjs'
+import { getNote } from './notes'
+import { findSection, sectionOnly, visibleRange } from './section'
+
+export type Mode = 'inline' | 'sheet'
+export const settings: { mode: Mode; openSheet: (target: string) => void } = { mode: 'inline', openSheet: () => {} }
+
+/** All open editors with the text they show, so the page can check that they agree. */
+export const live = new Map<EditorView, Y.Text>()
+
+const MAX_DEPTH = 3
+const EMBED = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/
+const IMAGE = /\.(png|jpe?g|gif|webp|svg|pdf)(#.*)?$/i
+
+const look = syntaxHighlighting(HighlightStyle.define([
+  { tag: t.heading1, fontSize: '1.5em', fontWeight: '700' },
+  { tag: t.heading2, fontSize: '1.25em', fontWeight: '700' },
+  { tag: t.heading3, fontSize: '1.1em', fontWeight: '700' },
+  { tag: t.strong, fontWeight: '700' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.monospace, fontFamily: 'ui-monospace, monospace' },
+  { tag: t.processingInstruction, color: 'var(--muted)' }
+]))
+
+/** Undo history per place in a page. It outlives the editor, which CodeMirror drops when scrolled away. */
+const histories = new Map<string, Y.UndoManager>()
+function history(place: string, text: Y.Text) {
+  let h = histories.get(place)
+  if (!h || h.scope[0] !== text) histories.set(place, h = new Y.UndoManager(text))
+  return h
+}
+
+const heights = new Map<string, number>()
+const nested = new WeakMap<HTMLElement, EditorView>()
+const observers = new WeakMap<HTMLElement, ResizeObserver>()
+
+class EmbedWidget extends WidgetType {
+  constructor(readonly target: string, readonly place: string, readonly trail: string[]) { super() }
+  eq(o: EmbedWidget) { return o.place === this.place }
+  get estimatedHeight() { return heights.get(this.place) ?? 160 }
+  ignoreEvent() { return true }
+
+  toDOM(host: EditorView) {
+    const dom = document.createElement('div')
+    dom.className = 'embed'
+    dom.contentEditable = 'false'
+    dom.dataset.target = this.target
+    const [name, ...rest] = this.target.split('#')
+    const anchor = rest.join('#')
+    const text = getNote(name)
+    const range = text && anchor ? findSection(text.toString(), anchor) : null
+    const problem = IMAGE.test(name) ? 'Anhänge kommen später.'
+      : !text ? `„${name}“ gibt es nicht.`
+      : anchor && !range ? `„${anchor}“ gibt es in „${name}“ nicht.`
+      : this.trail.includes(name.trim().toLowerCase()) ? `„${name}“ enthält sich selbst.`
+      : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''
+    if (problem) {
+      dom.classList.add('embed-message')
+      dom.textContent = problem
+      return dom
+    }
+    const readOnly = settings.mode === 'sheet'
+    if (readOnly) {
+      dom.classList.add('tap')
+      dom.addEventListener('click', e => { e.stopPropagation(); settings.openSheet(this.target) })
+    }
+    const view = createEditor({
+      parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
+      extra: [range ? sectionOnly(range) : [], leaveEmbed(host, dom)]
+    })
+    nested.set(dom, view)
+    const ro = new ResizeObserver(() => {
+      if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
+      host.requestMeasure()
+    })
+    ro.observe(dom)
+    observers.set(dom, ro)
+    return dom
+  }
+
+  destroy(dom: HTMLElement) {
+    observers.get(dom)?.disconnect()
+    const view = nested.get(dom)
+    if (view) destroyEditor(view)
+  }
+}
+
+function embedDecorations(state: EditorState, page: string, trail: string[]): DecorationSet {
+  const found = []
+  const seen = new Map<string, number>()
+  for (let n = 1; n <= state.doc.lines; n++) {
+    const line = state.doc.line(n)
+    const target = EMBED.exec(line.text)?.[1].trim()
+    if (!target) continue
+    const count = seen.get(target) ?? 0
+    seen.set(target, count + 1)
+    found.push(Decoration.line({ class: 'embed-line' }).range(line.from))
+    found.push(Decoration.widget({ widget: new EmbedWidget(target, `${page}>${target}*${count}`, trail), block: true, side: 1 }).range(line.to))
+  }
+  return Decoration.set(found, true)
+}
+
+const embeds = (page: string, trail: string[]) => StateField.define<DecorationSet>({
+  create: s => embedDecorations(s, page, trail),
+  update: (d, tr) => tr.docChanged ? embedDecorations(tr.state, page, trail) : d,
+  provide: f => EditorView.decorations.from(f)
+})
+
+/** Moves the cursor into another editor. Chrome on Android puts it at the start unless it is there before the focus. */
+function focusAt(view: EditorView, pos: number) {
+  view.dispatch({ selection: { anchor: pos }, scrollIntoView: true })
+  const at = view.domAtPos(pos)
+  getSelection()?.collapse(at.node, at.offset)
+  view.focus()
+}
+
+/** Arrow keys walk from an embed back into the page around it. */
+function leaveEmbed(host: EditorView, dom: HTMLElement): Extension {
+  const leave = (dir: -1 | 1) => (view: EditorView) => {
+    const sel = view.state.selection.main
+    if (!sel.empty) return false
+    const range = view.state.field(visibleRange, false) ?? { from: 0, to: view.state.doc.length }
+    const next = view.moveVertically(sel, dir > 0)
+    const edge = view.state.doc.lineAt(dir < 0 ? range.from : range.to)
+    if (view.state.doc.lineAt(sel.head).number !== edge.number) return false
+    // Inside a wrapped line there may still be a row to move to.
+    if (next.head !== sel.head && next.head > edge.from && next.head < edge.to) return false
+    const line = host.state.doc.lineAt(host.posAtDOM(dom))
+    focusAt(host, dir < 0 ? line.to : Math.min(host.state.doc.length, line.to + 1))
+    return true
+  }
+  return Prec.highest(keymap.of([{ key: 'ArrowUp', run: leave(-1) }, { key: 'ArrowDown', run: leave(1) }]))
+}
+
+function enterEmbed(dir: -1 | 1) {
+  return (view: EditorView) => {
+    const sel = view.state.selection.main
+    if (!sel.empty || settings.mode === 'sheet') return false
+    const here = view.state.doc.lineAt(sel.head)
+    const n = dir > 0 ? here.number : here.number - 1
+    if (n < 1 || !EMBED.test(view.state.doc.line(n).text)) return false
+    const at = view.state.doc.line(n).to
+    for (const [inner] of live) {
+      const dom = inner.dom.parentElement
+      if (!dom?.classList.contains('embed') || dom.closest('.cm-editor') !== view.dom || view.posAtDOM(dom) !== at) continue
+      const range = inner.state.field(visibleRange, false) ?? { from: 0, to: inner.state.doc.length }
+      focusAt(inner, dir > 0 ? range.from : range.to)
+      return true
+    }
+    return false
+  }
+}
+
+export interface EditorOptions {
+  parent: HTMLElement
+  name: string
+  text: Y.Text
+  place: string
+  trail?: string[]
+  readOnly?: boolean
+  extra?: Extension
+}
+
+export function createEditor(o: EditorOptions): EditorView {
+  const trail = [...(o.trail ?? []), o.name.trim().toLowerCase()]
+  const view = new EditorView({
+    parent: o.parent,
+    state: EditorState.create({
+      doc: o.text.toString(),
+      extensions: [
+        o.extra ?? [],
+        keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
+        keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
+        markdown({ base: markdownLanguage }),
+        look,
+        EditorView.lineWrapping,
+        // CodeMirror turns all writing aids off by default.
+        EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
+        o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        yCollab(o.text, null, { undoManager: history(o.place, o.text) }),
+        embeds(o.place, trail)
+      ]
+    })
+  })
+  live.set(view, o.text)
+  return view
+}
+
+export function destroyEditor(view: EditorView) {
+  live.delete(view)
+  view.destroy()
+}

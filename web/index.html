@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Vault</title>
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<header>
+  <strong>Vault</strong>
+  <select id="note" aria-label="Notiz"></select>
+  <select id="mode" aria-label="Embeds bearbeiten">
+    <option value="auto">Embeds: automatisch</option>
+    <option value="inline">Embeds: direkt in der Seite</option>
+    <option value="sheet">Embeds: eigenes Blatt</option>
+  </select>
+  <span id="status" role="status"></span>
+</header>
+<main id="editor"></main>
+<dialog id="sheet">
+  <div class="sheet-bar"><span id="sheet-title"></span><button id="sheet-close">Fertig</button></div>
+  <div id="sheet-editor"></div>
+</dialog>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
