@@ -7,19 +7,18 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws"] }
-futures-util = "0.3"
-rand = "0.10"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-similar = "3.3"
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.7", features = ["fs", "set-header"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+similar = { version = "3.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.7", features = ["fs"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 vault-md = { path = "../vault-md" }
 yrs = { version = "=0.28.2", features = ["small-client", "sync"] }
 
 [dev-dependencies]
+futures-util = "0.3"
 tempfile = "3"
 tokio-tungstenite = "0.29"

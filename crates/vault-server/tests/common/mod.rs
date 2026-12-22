@@ -1,0 +1,174 @@
+//! A server in this process and devices that talk to it.
+#![allow(dead_code)]
+
+use std::fs;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use uuid::Uuid;
+use vault_server::{crdt::Note, http, store::Handle};
+
+pub const PULL: u8 = 1;
+pub const PUSH: u8 = 2;
+pub const DIFF: u8 = 17;
+pub const ACK: u8 = 18;
+pub const UPDATE: u8 = 19;
+pub const RESYNC: u8 = 20;
+
+pub struct Server {
+    pub port: u16,
+    pub store: Handle,
+    dir: TempDir,
+}
+
+pub async fn server(any_ip: bool) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("web/assets")).unwrap();
+    fs::write(dir.path().join("web/index.html"), "<p>Vault").unwrap();
+    fs::write(dir.path().join("web/sw.js"), "//").unwrap();
+    fs::write(dir.path().join("web/assets/app-1a2b.js"), "//").unwrap();
+    let store = Handle::open(&dir.path().join("vault.db")).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (web, handle) = (dir.path().join("web"), store.clone());
+    tokio::spawn(async move { http::serve(listener, handle, &web, any_ip).await });
+    Server { port, store, dir }
+}
+
+impl Server {
+    pub async fn device(&self) -> Device {
+        self.device_and_welcome().await.0
+    }
+
+    pub async fn device_and_welcome(&self) -> (Device, Value) {
+        let mut device = Device::connect(self.port).await.unwrap();
+        device.json(json!({ "t": "hello", "proto": 1 })).await;
+        let welcome = device.next().await.json();
+        (device, welcome)
+    }
+}
+
+#[derive(Debug)]
+pub enum In {
+    Json(Value),
+    Frame { kind: u8, id: Uuid, number: u64, payload: Vec<u8> },
+}
+
+impl In {
+    pub fn json(self) -> Value {
+        let In::Json(value) = self else { panic!("expected JSON, got {self:?}") };
+        value
+    }
+
+    /// Number and payload.
+    pub fn frame(self, wanted: u8) -> (u64, Vec<u8>) {
+        match self {
+            In::Frame { kind, number, payload, .. } if kind == wanted => (number, payload),
+            other => panic!("expected {wanted}, got {other:?}"),
+        }
+    }
+}
+
+pub struct Device(pub WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Device {
+    pub async fn connect(port: u16) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
+        Device::connect_as(port, &format!("127.0.0.1:{port}"), &format!("http://127.0.0.1:{port}")).await
+    }
+
+    pub async fn connect_as(port: u16, host: &str, origin: &str) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
+        let mut request = format!("ws://127.0.0.1:{port}/api/v1/sync").into_client_request()?;
+        request.headers_mut().insert("host", host.parse().unwrap());
+        if !origin.is_empty() {
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        request.headers_mut().insert("sec-websocket-protocol", "vault-sync.v1".parse().unwrap());
+        let config = WebSocketConfig::default().max_frame_size(Some(64 << 20));
+        Ok(Device(connect_async_with_config(request, Some(config), true).await?.0))
+    }
+
+    /// `None` when the connection is over.
+    pub async fn try_next(&mut self) -> Option<In> {
+        loop {
+            match timeout(Duration::from_secs(20), self.0.next()).await.expect("no message") {
+                Some(Ok(Message::Text(text))) => return Some(In::Json(serde_json::from_str(&text).unwrap())),
+                Some(Ok(Message::Binary(b))) => {
+                    return Some(In::Frame {
+                        kind: b[0],
+                        id: Uuid::from_slice(&b[1..17]).unwrap(),
+                        number: u64::from_be_bytes(b[17..25].try_into().unwrap()),
+                        payload: b[25..].to_vec(),
+                    });
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    pub async fn next(&mut self) -> In {
+        self.try_next().await.expect("connection closed")
+    }
+
+    pub async fn json(&mut self, message: Value) {
+        self.0.send(Message::text(message.to_string())).await.unwrap()
+    }
+
+    pub async fn send(&mut self, kind: u8, id: Uuid, number: u64, payload: &[u8]) -> bool {
+        let frame = [&[kind], &id.as_bytes()[..], &number.to_be_bytes(), payload].concat();
+        self.0.send(Message::binary(frame)).await.is_ok()
+    }
+
+    /// Everything the server has sent so far.
+    pub async fn rest(&mut self) -> Vec<In> {
+        let marker = Uuid::now_v7();
+        self.send(PULL, marker, 0, &[]).await;
+        let mut all = Vec::new();
+        loop {
+            match self.next().await {
+                In::Json(v) if v["id"] == marker.to_string() => return all,
+                other => all.push(other),
+            }
+        }
+    }
+
+    pub async fn create(&mut self, path: &str) -> (Uuid, Value) {
+        let id = Uuid::now_v7();
+        self.json(json!({ "t": "create", "id": id, "path": path })).await;
+        (id, self.next().await.json())
+    }
+
+    /// Creates a note with text; returns this device's copy.
+    pub async fn write(&mut self, path: &str, text: &str) -> (Uuid, Note) {
+        let (id, _) = self.create(path).await;
+        let note = Note::new();
+        self.send(PUSH, id, 1, &note.edit(text)).await;
+        self.next().await.frame(ACK);
+        (id, note)
+    }
+
+    pub async fn pull(&mut self, id: Uuid) -> (u64, String) {
+        self.send(PULL, id, 0, &[]).await;
+        let (seq, state) = self.next().await.frame(DIFF);
+        (seq, Note::load(&state).unwrap().text())
+    }
+}
+
+/// Small and repeatable random numbers.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) % n.max(1) as u64) as usize
+    }
+}
