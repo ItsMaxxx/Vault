@@ -1,0 +1,116 @@
+import { sync } from './sync'
+
+// What all parts of the page use: elements, messages and what lies above the page.
+
+export const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+
+/** All text from notes and names gets into the page here, never as HTML. */
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, ...children: (string | Node)[]) {
+  const e = document.createElement(tag)
+  e.className = className
+  e.append(...children)
+  return e
+}
+export function button(text: string, onclick: () => void) {
+  const b = el('button', '', text)
+  b.onclick = onclick
+  return b
+}
+export const date = (ms: number) => new Date(ms).toLocaleString('de', { dateStyle: 'medium', timeStyle: 'short' })
+
+// --- Messages
+
+let toastTimer = 0
+export function toast(text: string, action?: string, run?: () => void) {
+  clearTimeout(toastTimer)
+  $('toast-text').textContent = text
+  $('toast-action').textContent = action ?? ''
+  $('toast-action').hidden = !action
+  $('toast-action').onclick = () => { $('toast').hidden = true; run?.() }
+  $('toast').hidden = false
+  toastTimer = window.setTimeout(() => { $('toast').hidden = true }, 8000)
+}
+const reasons: Record<string, string> = {
+  offline: 'Das geht nur mit Verbindung zum Server.',
+  signedout: 'Dafür musst du dich erst wieder anmelden.',
+  lost: 'Die Verbindung ist dabei abgebrochen. Ob es geklappt hat, siehst du, sobald sie wieder da ist.',
+  path_taken: 'Eine Notiz mit diesem Namen gibt es schon.',
+  path_invalid: 'Dieser Name geht nicht. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]',
+  too_large: 'Das ist zu groß für den Server.'
+}
+export const explain = (reason: string) => toast(reasons[reason === 'offline' && sync.state === 'signedout' ? 'signedout' : reason]
+  ?? 'Der Server konnte das nicht ausführen.')
+export const online = () => sync.state === 'online' || void explain('offline')
+
+// --- What lies above the page: the list on a phone, the sheet, the dialogs. Each has an entry in the history, so the back button closes it.
+
+interface Layer { close: () => void; dialog?: HTMLDialogElement }
+export const layers: Layer[] = []
+/** The browser goes back a little later. Everything that changes the history waits for it. */
+let traffic = Promise.resolve()
+let arrived: (() => void) | undefined
+
+export function cover(layer: Layer) {
+  const depth = layers.push(layer)
+  traffic = traffic.then(() => history.pushState(depth, ''))
+}
+export function uncover(depth: number): Promise<void> {
+  const closing = layers.splice(depth).reverse()
+  for (const layer of closing) layer.close()
+  if (closing.length) traffic = traffic.then(() => new Promise(ok => { arrived = ok; history.go(-closing.length) }))
+  return traffic
+}
+addEventListener('popstate', () => {
+  if (arrived) { arrived(); arrived = undefined; return }
+  while (layers.length > (history.state ?? 0)) layers.pop()!.close()
+})
+// After a reload nothing is open any more.
+if (history.state) history.go(-history.state)
+
+const dialogs = [...document.querySelectorAll('dialog')]
+/** What had the focus before a dialog opened. */
+const focused = new Map<HTMLDialogElement, Element | null>()
+
+/** Only the last open dialog in the page can be used. */
+function block(closing?: HTMLDialogElement) {
+  const top = dialogs.findLast(d => d.open && d !== closing)
+  for (const e of [$('list'), $('content'), ...dialogs]) e.inert = top !== undefined && e !== top
+}
+/** Not with `showModal`: that blocks everything else in the window, also the boxes a password manager puts into the page. */
+export function lift(dialog: HTMLDialogElement) {
+  if (dialog.open) return
+  focused.set(dialog, document.activeElement)
+  dialog.inert = false
+  dialog.show()
+  block()
+}
+/** Frees what lies below at once: the event comes later, and until then nobody could type there. */
+export function drop(dialog: HTMLDialogElement) {
+  block(dialog)
+  dialog.close()
+}
+export function openDialog(dialog: HTMLDialogElement) {
+  cover({ dialog, close: () => drop(dialog) })
+  lift(dialog)
+}
+for (const dialog of dialogs) {
+  dialog.addEventListener('close', () => {
+    block()
+    // A form closes its dialog without `drop`, then the focus is still in there.
+    const [before, now] = [focused.get(dialog), document.activeElement]
+    if ((now === document.body || !dialog.open && dialog.contains(now)) && before instanceof HTMLElement) before.focus({ preventScroll: true })
+    const depth = layers.findIndex(l => l.dialog === dialog)
+    if (depth >= 0) uncover(depth)
+  })
+}
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && layers.at(-1)?.dialog) uncover(layers.length - 1)
+})
+
+export const info = $<HTMLDialogElement>('info')
+export function showInfo(title: string, ...body: (string | Node)[]) {
+  $('info-title').textContent = title
+  $('info-body').replaceChildren(...body)
+  if (!info.open) openDialog(info)
+}
+$('info-close').onclick = () => drop(info)

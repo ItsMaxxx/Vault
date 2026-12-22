@@ -18,13 +18,17 @@
     <button id="list-close" class="phone" aria-label="Liste schließen">✕</button>
   </div>
   <div id="entries"></div>
-  <button id="trash-open" class="plain">Papierkorb</button>
+  <div class="foot">
+    <button id="trash-open" class="plain">Papierkorb</button>
+    <button id="account-open" class="plain" hidden>Konto</button>
+  </div>
 </nav>
 <div id="content">
   <header id="bar">
     <button id="menu" class="phone" aria-label="Liste öffnen">☰</button>
     <h1 id="title"></h1>
     <button id="status" class="plain" aria-live="polite"></button>
+    <button id="signin" class="main" hidden>Anmelden</button>
   </header>
   <div id="tools" hidden>
     <button id="rename">Umbenennen</button>
@@ -53,6 +57,10 @@
 <dialog id="info" aria-labelledby="info-title">
   <div class="bar"><strong id="info-title"></strong><button id="info-close">Schließen</button></div>
   <div id="info-body"></div>
+</dialog>
+<dialog id="login" aria-labelledby="login-title">
+  <div class="bar"><strong id="login-title"></strong><button id="login-close">Abbrechen</button></div>
+  <div id="login-body"></div>
 </dialog>
 <div id="toast" role="alert" hidden><span id="toast-text"></span><button id="toast-action"></button></div>
 <script type="module" src="/src/main.ts"></script>

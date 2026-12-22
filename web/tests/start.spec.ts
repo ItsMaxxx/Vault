@@ -1,8 +1,10 @@
 import { expect, test } from '@playwright/test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 // Copies of the start scripts, beside programs that build nothing. There is no server to start, so they end after copying.
 let dir = ''
@@ -12,7 +14,7 @@ test.beforeEach(({}, info) => {
   test.skip(info.project.name !== 'desktop', 'no browser is involved')
   dir = mkdtempSync(join(tmpdir(), 'vault-start-'))
   for (const name of ['web', 'tools']) mkdirSync(join(dir, name))
-  for (const name of ['Start.cmd', 'start.mjs']) copyFileSync(join('..', name), join(dir, name))
+  for (const name of ['Start.cmd', 'Anmeldung testen.cmd', 'start.mjs']) copyFileSync(join('..', name), join(dir, name))
   for (const name of ['npm', 'cargo']) {
     writeFileSync(join(dir, 'tools', `${name}.cmd`), '@exit /b 0\r\n')
     writeFileSync(join(dir, 'tools', name), '#!/bin/sh\n', { mode: 0o755 })
@@ -61,4 +63,40 @@ test('a folder dropped on Start.cmd may have any name', () => {
   // A double click opens the example notes and copies nothing.
   drop('')
   expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))
+})
+
+test('the login can be tried by a double click', async () => {
+  test.skip(process.platform !== 'win32', 'Start.cmd is for Windows')
+  const used = await new Promise(ok => connect(8422, '127.0.0.1').on('connect', () => ok(true)).on('error', () => ok(false)))
+  test.skip(Boolean(used), 'somebody is trying it at the moment')
+  mkdirSync(join(dir, 'target/release'), { recursive: true })
+  copyFileSync('../target/debug/vault-server.exe', join(dir, 'target/release/vault-server.exe'))
+  // No window: the address is only printed.
+  writeFileSync(join(dir, 'tools', 'quiet.mjs'), `import child from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    globalThis.fetch = () => Promise.reject()
+    const { spawn } = child
+    child.spawn = (program, args, options) => program === 'explorer' ? console.log('OPEN ' + args[0]) : spawn(program, args, { ...options, windowsHide: true })
+    syncBuiltinESMExports()`)
+  const quiet = pathToFileURL(join(dir, 'tools', 'quiet.mjs')).href
+  const start = () => new Promise<string>((ok, no) => {
+    const child = spawn('cmd.exe', ['/c', `""${join(dir, 'Anmeldung testen.cmd')}""`],
+      { env: { ...env, NODE_OPTIONS: `--import=${quiet}` }, windowsVerbatimArguments: true, windowsHide: true })
+    let output = ''
+    const listen = (data: Buffer) => {
+      output += data
+      if (!/OPEN .*\n/.test(output)) return
+      spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true })
+    }
+    child.stdout.on('data', listen)
+    child.stderr.on('data', listen)
+    child.on('exit', () => /OPEN /.test(output) ? ok(output) : no(new Error(output)))
+  })
+  const [first, second] = [await start(), await start()]
+  const [, code] = /Einrichtungscode: (\w{16})/.exec(first)!
+  expect(first).toContain(`OPEN http://localhost:8422/#setup=${code}\n`)
+  expect(first).not.toContain('Handy im WLAN')
+  expect(second).toContain('OPEN http://localhost:8422/#setup=')
+  expect(second).not.toContain(code)
+  expect(readdirSync(join(dir, 'daten/anmeldung/demo'))).toContain('vault.db')
 })

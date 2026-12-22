@@ -2,19 +2,21 @@
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{self, Request, State};
+use axum::extract::{self, Extension, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, get_service};
 use serde::Deserialize;
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -22,10 +24,12 @@ use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+use crate::auth::{self, Auth};
+use crate::store::accounts::Who;
 use crate::store::{HEAD, Handle, MAX_UPDATE, PART, now};
 
 const PROTOCOL: &str = "vault-sync.v1";
-const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const PONG: &str = r#"{"t":"pong"}"#;
 const PING: Duration = Duration::from_secs(25);
 /// A device that takes nothing for this long is gone.
@@ -47,36 +51,72 @@ enum Command {
     Ping,
 }
 
-/// `any_ip`: also answer when addressed by an IP address, for the example notes in the local network.
-pub async fn serve(listener: TcpListener, store: Handle, web: &Path, any_ip: bool) -> Result<()> {
+/// Who may read and write the notes.
+#[derive(Clone)]
+pub enum Access {
+    /// Whoever sits at this computer.
+    Computer,
+    /// Everybody in the local network, who addresses this computer by its IP address. Only for the example notes.
+    Network,
+    /// Whoever has signed in, also at this computer: behind a tunnel everybody seems to sit here.
+    SignedIn(Arc<Auth>),
+}
+
+const HEALTH: &str = "/api/v1/health";
+/// A program that passes on requests from elsewhere adds one of these.
+const FORWARDED: [&str; 7] =
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip", "tailscale-user-login"];
+
+pub async fn serve(listener: TcpListener, store: Handle, web: &Path, access: Access) -> Result<()> {
     let history = store.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(30)).await;
             let _ = history.ask(|s| s.save_revisions(now())).await;
+            let _ = history.ask(|s| s.touch(now())).await;
         }
     });
-    let router = Router::new()
+    let notes = Router::new()
         .route("/api/v1/sync", get(sync))
         .route("/api/v1/docs/{id}/revisions", get(revisions))
         .route("/api/v1/revisions/{rev}", get(revision))
-        .route("/api/v1/trash", get(trash))
-        .route("/api/v1/health", get(health))
+        .route("/api/v1/trash", get(trash));
+    // What is not in `notes` or `auth::router` can be reached by everybody: the website itself has to open without a connection.
+    let api = match &access {
+        Access::SignedIn(auth) => {
+            let required = middleware::from_fn_with_state(auth.clone(), auth::required);
+            notes.route_layer(required).with_state(store.clone()).merge(auth::router(auth.clone()))
+        }
+        _ => notes.with_state(store.clone()).route("/api/v1/session", get(async || Json(json!({ "login": false })))),
+    };
+    let router = Router::new()
+        .route(HEALTH, get(health))
+        .with_state(store)
+        .merge(api)
+        .layer(Extension(access.clone()))
         .fallback_service(get_service(ServeDir::new(web)).layer(CompressionLayer::new()))
-        .layer(middleware::from_fn(move |request, next| guard(any_ip, request, next)))
-        .with_state(store);
+        .layer(middleware::from_fn(move |request, next| guard(access.clone(), request, next)));
     Ok(axum::serve(listener, router).await?)
 }
 
-async fn guard(any_ip: bool, request: Request, next: Next) -> Response {
-    let assets = request.uri().path().starts_with("/assets/");
-    let mut response = if host_allowed(request.headers(), any_ip) {
-        next.run(request).await
-    } else {
+async fn guard(access: Access, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let (assets, api) = (path.starts_with("/assets/"), path.starts_with("/api/"));
+    // Whether the server is alive is no secret, and whoever asks may not know its address.
+    let allowed = path == HEALTH || host_allowed(request.headers(), &access);
+    let mut response = if !allowed {
         (StatusCode::FORBIDDEN, "Unter dieser Adresse ist Vault nicht erreichbar.").into_response()
+    } else if matches!(&access, Access::SignedIn(auth) if auth::foreign(auth, request.method(), request.headers())) {
+        (StatusCode::FORBIDDEN, "Fremde Website.").into_response()
+    } else {
+        next.run(request).await
     };
     // Names in `assets` contain a hash of the content. Everything else must be asked for again, or updates would never arrive.
-    let cache = if assets && response.status().is_success() { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = match response.status().is_success() {
+        true if assets => "public, max-age=31536000, immutable",
+        _ if api => "no-store",
+        _ => "no-cache",
+    };
     for (name, value) in [
         (CACHE_CONTROL, cache),
         (CONTENT_SECURITY_POLICY, POLICY),
@@ -89,44 +129,62 @@ async fn guard(any_ip: bool, request: Request, next: Next) -> Response {
     response
 }
 
-fn header(headers: &HeaderMap, name: HeaderName) -> &str {
+pub(crate) fn header(headers: &HeaderMap, name: HeaderName) -> &str {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
 
 /// Otherwise a foreign website could point its own name at this computer and read everything.
-fn host_allowed(headers: &HeaderMap, any_ip: bool) -> bool {
+fn host_allowed(headers: &HeaderMap, access: &Access) -> bool {
     let host = header(headers, HOST);
+    if let Access::SignedIn(auth) = access {
+        return host.eq_ignore_ascii_case(auth.origin.host());
+    }
+    // Without a login the notes must not get out through a tunnel that somebody has set up.
+    if FORWARDED.iter().any(|name| headers.contains_key(*name)) {
+        return false;
+    }
     let name = match host.rsplit_once(':') {
         Some((name, port)) if port.parse::<u16>().is_ok() => name,
         _ => host,
     };
     let ip = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
-    ["localhost", "127.0.0.1", "[::1]"].contains(&name) || any_ip && ip.parse::<IpAddr>().is_ok()
+    ["localhost", "127.0.0.1", "[::1]"].contains(&name) || matches!(access, Access::Network) && ip.parse::<IpAddr>().is_ok()
 }
 
-async fn sync(State(store): State<Handle>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+async fn sync(
+    State(store): State<Handle>,
+    Extension(access): Extension<Access>,
+    who: Option<Extension<Who>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     // Browsers let every website open a WebSocket to any address and only tell who asks.
     let origin = header(&headers, ORIGIN);
-    if origin.split_once("://").is_none_or(|(_, host)| host != header(&headers, HOST)) {
+    let own = match &access {
+        Access::SignedIn(auth) => origin == auth.origin.text,
+        _ => origin.split_once("://").is_some_and(|(_, host)| host == header(&headers, HOST)),
+    };
+    if !own {
         return (StatusCode::FORBIDDEN, "Fremde Website.").into_response();
     }
+    let who = who.map(|Extension(who)| who);
     let upgrade = upgrade.protocols([PROTOCOL]);
     if upgrade.selected_protocol().is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
     upgrade.on_upgrade(async move |socket| {
         // An error here only means that the connection is over; the device starts a new one.
-        let _ = connection(socket, store).await;
+        let _ = connection(socket, store, who).await;
     })
 }
 
-async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
+async fn connection(mut socket: WebSocket, store: Handle, who: Option<Who>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     let Some(Ok(Message::Text(hello))) = timeout(PING, socket.recv()).await? else { bail!("no hello") };
     let Command::Hello { proto: 1 } = serde_json::from_str(&hello)? else { bail!("no hello") };
     let (queue, mut waiting) = mpsc::channel(QUEUE);
-    store.tell(conn, move |s| s.connect(conn, queue)).await?;
+    store.ask(move |s| s.connect(conn, queue, who)).await?;
 
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -171,14 +229,14 @@ async fn connection(mut socket: WebSocket, store: Handle) -> Result<()> {
                         Command::Ping => send(&mut socket, Message::text(PONG)).await?,
                         Command::Create { id, path } => store.tell(conn, move |s| s.create(conn, id, &path)).await?,
                         Command::Rename { id, re, path } => {
-                            store.tell(conn, move |s| s.answer(conn, re, id, "rename", |s| s.rename(id, &path))).await?
+                            store.tell(conn, move |s| s.answer(conn, re, id, "rename", |s| s.rename(id, &path, who))).await?
                         }
                         Command::Delete { id, re } => store.tell(conn, move |s| s.answer(conn, re, id, "delete", |s| s.delete(id))).await?,
                         Command::Restore { id, re } => {
                             store.tell(conn, move |s| s.answer(conn, re, id, "restore", |s| s.restore(id))).await?
                         }
                         Command::Revert { id, re, rev } => {
-                            store.tell(conn, move |s| s.answer(conn, re, id, "revert", |s| s.revert(id, rev))).await?
+                            store.tell(conn, move |s| s.answer(conn, re, id, "revert", |s| s.revert(id, rev, who))).await?
                         }
                     },
                     _ => {}
@@ -204,17 +262,27 @@ async fn send(socket: &mut WebSocket, message: Message) -> Result<()> {
     Ok(timeout(SEND_TIME, socket.send(message)).await??)
 }
 
-struct Failed;
+pub(crate) enum Failed {
+    /// The store could not do it.
+    Store,
+    SignedOut,
+    /// Needs a fresh login.
+    Confirm,
+}
 
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+        match self {
+            Failed::Store => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Failed::SignedOut => auth::refuse(StatusCode::UNAUTHORIZED, "signed_out"),
+            Failed::Confirm => auth::refuse(StatusCode::FORBIDDEN, "confirm"),
+        }
     }
 }
 
 impl From<anyhow::Error> for Failed {
     fn from(_: anyhow::Error) -> Self {
-        Failed
+        Failed::Store
     }
 }
 

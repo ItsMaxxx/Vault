@@ -83,7 +83,7 @@ impl Vault {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(9);
         let pull = [&[common::PULL], &id.as_bytes()[..], &[0; 8]].concat();
         self.wait(move |s| {
-            s.connect(999, sender)?;
+            s.connect(999, sender, None)?;
             s.receive(999, &pull)
         })
         .unwrap();

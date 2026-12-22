@@ -25,12 +25,18 @@ export interface Note {
 }
 interface Row { id: string; path: string; seq: number | null; isNew: boolean }
 /** `path` is there while pending: the row of the note may already be gone. */
-interface Entry { key: number; doc: string; path: string; data: Uint8Array<ArrayBuffer>; pending: 0 | 1 }
+interface Entry extends Written { key: number; doc: string; path: string; data: Uint8Array<ArrayBuffer>; pending: 0 | 1 }
+/** When something was written and whether without a connection. Missing in what an older website has stored. */
+interface Written { at?: number; offline?: boolean }
 /** An own change. Without a key it is only in memory. */
-interface Edit { id: string; data: Uint8Array<ArrayBuffer>; key?: number }
+interface Edit extends Written { id: string; data: Uint8Array<ArrayBuffer>; key?: number }
 interface Listed { id: string; path: string; seq: number }
 
 const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, UPDATE = 19, RESYNC = 20, PART = 21
+/** A PUSH that begins with when it was written and whether without a connection. */
+const WRITTEN = 3
+/** After this long without a letter the next one is noted with a time of its own. */
+const PAUSE = 5 * 60_000
 /** Longer contents are sent in pieces, so that a slow line shows signs of life in between. */
 const PIECE = 16 * 1024
 /** How many notes are asked for at the same time. */
@@ -41,15 +47,21 @@ export const notes = new Map<string, Note>()
 /** Called after notes appeared, changed their path, got their first content or disappeared. */
 export const onNames = new Set<() => void>()
 export const sync = {
-  state: 'connecting' as 'connecting' | 'online' | 'offline' | 'reset',
+  /** Signed out and setup: the server is there, but wants to know who we are. */
+  state: 'connecting' as 'connecting' | 'online' | 'offline' | 'signedout' | 'setup' | 'reset',
+  /** The server has accounts. */
+  login: false,
   /** The note on the screen. It is fetched before all others. */
   open: '',
   problems: [] as string[],
   /** IndexedDB refused to store something. */
   broken: false,
-  onStatus: () => {}
+  onStatus: () => {},
+  /** Another device has signed in. */
+  onSignin: (_name: string) => {}
 }
 
+/** With accounts: vault and user. What one user has not sent yet must never go out in the name of another. */
 let vault: string | undefined
 let db: IDBDatabase | undefined
 export const ready = () => vault !== undefined
@@ -103,7 +115,11 @@ const done = (tx: IDBTransaction) => answer<void>((ok, no) => { tx.addEventListe
 function openDb(name: string, create: (db: IDBDatabase) => void): Promise<IDBDatabase> {
   const r = indexedDB.open(name, 1)
   r.onupgradeneeded = () => create(r.result)
-  return result(r)
+  return result(r).then(db => {
+    // Another window deletes it.
+    db.onversionchange = () => { db.close(); if (name !== 'vault-meta') leave() }
+    return db
+  })
 }
 const openVault = (id: string) => openDb(`vault-${id}`, db => {
   db.createObjectStore('docs', { keyPath: 'id' })
@@ -139,9 +155,16 @@ function broken(error: unknown) {
   sync.onStatus()
 }
 
-async function remember(id: string) {
+async function remember(id: string, key: 'vault' | 'device' = 'vault') {
   const meta = await openMeta()
-  await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').put(id, 'vault'))
+  await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').put(id, key))
+  meta.close()
+}
+async function recall(key: 'vault' | 'device') {
+  const meta = await openMeta()
+  const value = await result<string | undefined>(meta.transaction('meta').objectStore('meta').get(key))
+  meta.close()
+  return value
 }
 
 async function connectDb() {
@@ -227,7 +250,7 @@ export const unsentCount = () => unsent().length + strangers.length
 async function storeEdits(edits: Edit[]): Promise<boolean> {
   const added: IDBRequest<IDBValidKey>[] = []
   const ok = await save(w => {
-    for (const { id, data } of edits) added.push(w.updates.add({ doc: id, path: notes.get(id)!.path, data, pending: 1 }))
+    for (const { id, data, at, offline } of edits) added.push(w.updates.add({ doc: id, path: notes.get(id)!.path, data, pending: 1, at, offline }))
     // Without waiting for an answer, or a reload in this moment would undo it.
     w.tx.commit()
   }, 'strict')
@@ -243,7 +266,7 @@ function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   else if (now !== note) { apply(now, data); note = now }
   note.storing++
   sync.onStatus()
-  const edit: Edit = { id: note.id, data }
+  const edit: Edit = { id: note.id, data, at: Date.now(), offline: sync.state !== 'online' }
   storeEdits([edit]).then(() => {
     note.storing--
     outbox.push(edit)
@@ -279,12 +302,12 @@ export function create(path: string): Note {
 function adopt(entries: Entry[], rows: Row[] = []) {
   for (const row of rows) if (row.isNew && !notes.has(row.id)) addNote({ ...row, seq: null })
   const own = new Set(unsent().map(e => e.key))
-  for (const { key, doc, path, data } of entries) {
+  for (const { key, doc, path, data, at, offline } of entries) {
     if (own.has(key)) continue
     const note = notes.get(doc) ?? addNote({ id: doc, path, seq: null, isNew: false })
     apply(note, data)
     note.loaded = true
-    outbox.push({ id: doc, data, key })
+    outbox.push({ id: doc, data, key, at, offline })
   }
 }
 
@@ -360,6 +383,19 @@ function push(id: string, data: Uint8Array[], edits: Edit[], again = false) {
   sendBinary(PUSH, id, counter, data.length === 1 ? data[0] : merge(data))
 }
 
+/** Edits that were written in the same way. */
+function pushWritten(id: string, edits: Edit[]) {
+  const [{ at, offline }] = edits
+  if (at === undefined) return push(id, edits.map(e => e.data), edits)
+  inflight.set(++counter, { id, edits, again: false })
+  const data = merge(edits.map(e => e.data))
+  const payload = new Uint8Array(9 + data.length)
+  new DataView(payload.buffer).setBigInt64(0, BigInt(at))
+  payload[8] = Number(offline)
+  payload.set(data, 9)
+  sendBinary(WRITTEN, id, counter, payload)
+}
+
 /** Asks for the next notes, the open one first. */
 function pull(id?: string) {
   if (id) missing.add(id)
@@ -384,8 +420,14 @@ function flush() {
   const items = Map.groupBy(outbox, o => o.id)
   outbox = []
   for (const [id, list] of items) {
-    if (notes.get(id)?.refused) outbox.push(...list)
-    else push(id, list.map(o => o.data), list)
+    if (notes.get(id)?.refused) { outbox.push(...list); continue }
+    // In the order in which they were written, but not together what was written with and without a connection or at another time.
+    let from = 0
+    for (let i = 1; i <= list.length; i++) {
+      if (i < list.length && list[i].offline === list[from].offline && !(list[i].at! - list[i - 1].at! > PAUSE)) continue
+      pushWritten(id, list.slice(from, i))
+      from = i
+    }
   }
 }
 
@@ -418,10 +460,95 @@ function expectAnswer() {
   deadline = window.setTimeout(() => drop(socket), 10_000)
 }
 
+interface Session { login: boolean; state?: 'setup' | 'out' | 'wipe' | 'in' }
+/** The browser does not say why a WebSocket was refused, so this is asked before. Also makes the session last longer. */
+async function askSession(): Promise<Session | undefined> {
+  try {
+    const device = await recall('device').catch(() => undefined)
+    const answer = await fetch(`/api/v1/session${device ? `?device=${device}` : ''}`, { signal: AbortSignal.timeout(10_000) })
+    if (answer.ok) return await answer.json()
+  } catch {}
+}
+
+function tryAgain(state: 'offline' | 'signedout' | 'setup') {
+  sync.state = state
+  sync.onStatus()
+  clearTimeout(retry)
+  retry = window.setTimeout(connect, delay)
+  delay = Math.min(delay * 2, 30_000)
+}
+
+/** This browser is signed in now. */
+export async function signedIn(device: string) {
+  await remember(device, 'device').catch(broken)
+  wake()
+}
+
+/** Set once this window has nothing more to do with its notes. */
+let left = false
+function leave() {
+  if (left) return
+  left = true
+  const socket = ws
+  ws = undefined
+  socket?.close()
+  clearTimeout(retry)
+  location.replace('/')
+}
+
+/** Removes the notes and everything about them from this device and starts again. For a lost device, and after signing out. */
+export async function forgetDevice() {
+  left = true
+  const socket = ws
+  ws = undefined
+  socket?.close()
+  clearTimeout(retry)
+  db?.close()
+  sync.onStatus = () => {}
+  // Nothing stays readable, however long it takes.
+  document.body.textContent = 'Die Notizen auf diesem Gerät werden gelöscht …'
+  const device = await recall('device').catch(() => undefined)
+  try {
+    // First, so that other windows find nothing to open when they start again. If it cannot be read, it may still be possible to delete it.
+    await openMeta().then(async meta => {
+      await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').delete('vault'))
+      meta.close()
+    }).catch(console.error)
+    for (const { name } of await indexedDB.databases()) if (name?.startsWith('vault-') && name !== 'vault-meta') await result(indexedDB.deleteDatabase(name))
+    // The number of the device goes last: until then it must know what to do.
+    await result(indexedDB.deleteDatabase('vault-meta'))
+    try { localStorage.clear(); sessionStorage.clear() } catch {}
+  } catch (error) {
+    // The server is told nothing, so the next start tries again.
+    console.error(error)
+    document.body.textContent = 'Dieses Gerät ist abgemeldet, aber seine Notizen ließen sich nicht löschen. Bitte lösche in den Einstellungen des Browsers die Daten dieser Website.'
+    return
+  }
+  await fetch('/api/v1/wiped', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ device }) }).catch(() => {})
+  location.replace('/')
+}
+
+/** While something is shown that is gone after a reload. A connection may bring another vault, and with it a reload. */
+let held = false
+export function hold(on: boolean) {
+  if (held === on) return
+  held = on
+  if (!on) wake()
+}
+
 async function connect() {
   clearTimeout(retry)
-  if (ws || starting || sync.state === 'reset') return
+  if (ws || starting || left || held || sync.state === 'reset') return
   starting = true
+  const session = await askSession()
+  if (left || held || !session || session.login && session.state !== 'in') {
+    starting = false
+    if (left || held) return
+    if (session?.state === 'wipe') return forgetDevice()
+    if (session) sync.login = true
+    return tryAgain(!session ? 'offline' : session.state === 'setup' ? 'setup' : 'signedout')
+  }
+  sync.login = session.login
   let high = seen
   // Before connecting, because another window may raise it before our welcome is handled.
   // If it cannot be read, what this window has seen must do.
@@ -459,12 +586,7 @@ function drop(socket: WebSocket) {
   parts = []
   for (const resolve of answers.values()) resolve('lost')
   answers.clear()
-  if (sync.state === 'reset') return
-  sync.state = 'offline'
-  sync.onStatus()
-  clearTimeout(retry)
-  retry = window.setTimeout(connect, delay)
-  delay = Math.min(delay * 2, 30_000)
+  if (sync.state !== 'reset') tryAgain('offline')
 }
 
 function wake() {
@@ -473,16 +595,17 @@ function wake() {
   else connect()
 }
 
-async function welcome(m: { vault: string; seq: number; docs: Listed[]; problems: string[] }, high: number, socket: WebSocket) {
-  if (vault && m.vault !== vault) {
-    await remember(m.vault)
+async function welcome(m: { vault: string; user?: string; seq: number; docs: Listed[]; problems: string[] }, high: number, socket: WebSocket) {
+  const own = m.user ? `${m.vault}-${m.user}` : m.vault
+  if (vault && own !== vault) {
+    await remember(own)
     await save(w => result(w.meta.count()))
     drop(socket)
     return location.reload()
   }
   if (!vault) {
-    await remember(m.vault).catch(broken)
-    await load(m.vault).catch(broken)
+    await remember(own).catch(broken)
+    await load(own).catch(broken)
     high = 0
   }
   if (m.seq < high) {
@@ -601,6 +724,7 @@ async function control(m: any) {
       push(note.id, [whole(note)], edits)
     }
   } else if (m.t === 'problems') sync.problems = m.list
+  else if (m.t === 'signin') sync.onSignin(m.name)
   answers.get(m.re)?.(m.t === 'refused' ? m.reason : '')
   answers.delete(m.re)
   sync.onStatus()
@@ -673,23 +797,26 @@ export async function start() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake() })
   setInterval(() => { if (sync.state === 'online') ping() }, 20_000)
   // Other windows change the same IndexedDB. If it cannot be read now, then in two seconds.
-  setInterval(() => { if (vault) (db ? check() : reopen()).catch(() => {}) }, 2000)
+  setInterval(() => { if (vault && !left) (db ? check() : reopen()).catch(() => {}) }, 2000)
   addEventListener('beforeunload', e => {
+    if (left) return
     if (unsent().some(edit => edit.key === undefined) || [...notes.values()].some(n => n.storing)) e.preventDefault()
   })
   try {
-    const meta = await openMeta()
-    const last = await result<string | undefined>(meta.transaction('meta').objectStore('meta').get('vault'))
+    const last = await recall('vault')
     if (last) await load(last)
   } catch (error) { broken(error) }
   await connect()
 }
 
-/** Edits that never reached a server which has been replaced since then. */
-export async function leftovers() {
+/** Edits that never reached a server which has been replaced since then. Those of another user of this server are only counted, never shown. */
+export async function leftovers(everybody = false) {
   const found: { db: string; notes: { path: string; text: string }[] }[] = []
   for (const { name } of await indexedDB.databases()) {
     if (!vault || !name?.startsWith('vault-') || name === 'vault-meta' || name === `vault-${vault}`) continue
+    // The number of a vault has 36 characters.
+    const [other, user] = [name.slice(6, 42), name.slice(43)]
+    if (!everybody && user && other === vault.slice(0, 36) && user !== vault.slice(37)) continue
     const old = await openVault(name.slice(6))
     const tx = old.transaction(['docs', 'updates'])
     const [rows, entries] = await Promise.all([

@@ -3,7 +3,7 @@
 Eine eigene Notiz-Website: Markdown-Notizen im Browser bearbeiten, auch eingebettete Notizen direkt in der Seite.
 Ein kleiner Server speichert sie und gleicht sie zwischen Geräten ab. Alle Notizen liegen zusätzlich als normale `.md`-Dateien in einem Ordner; was dort geändert wird, übernimmt Vault.
 
-**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Es gibt noch **keine Anmeldung**, deshalb kommt an eigene Notizen nur der PC selbst. Bilder und andere Anhänge zeigt Vault noch nicht an.
+**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Eine Anmeldung mit Passwort, 2FA-Code und Passkeys ist gebaut und lässt sich mit Beispielnotizen ausprobieren. An eigene Notizen kommt bisher nur der PC selbst. Bilder und andere Anhänge zeigt Vault noch nicht an.
 
 ## Starten
 
@@ -11,6 +11,7 @@ Einmal installieren: [Node.js](https://nodejs.org) und [Rust](https://rustup.rs)
 
 - **Ausprobieren:** `Start.cmd` doppelklicken. Der Browser öffnet erfundene Beispielnotizen. Fürs Handy im selben WLAN die Adresse eintippen, die im Fenster hinter „Handy im WLAN“ steht. Fragt Windows, ob Vault ins Netzwerk darf: zulassen.
 - **Eigene Notizen:** den Ordner auf `Start.cmd` ziehen. Vault kopiert ihn nach `daten\kopien` und arbeitet nur mit der Kopie, das Original bleibt unberührt. Zum Weiterarbeiten denselben Ordner noch einmal daraufziehen. Eine vorhandene Kopie wird nie überschrieben.
+- **Anmeldung ausprobieren:** `Anmeldung testen.cmd` doppelklicken. Der Browser führt durch die Einrichtung. Das geht nur an diesem PC, nicht am Handy.
 
 Beim ersten Mal baut Vault sich selbst, das dauert etwas. Das Fenster offen lassen; schließen beendet Vault.
 
@@ -28,4 +29,4 @@ Danach `docker compose up -d --build` und <http://127.0.0.1:8421> öffnen.
 - Mit einem echten Notizordner: `VAULT_TESTDATA` auf den Ordner setzen. Die Tests lesen ihn nur und geben nur Zahlen aus.
 - Gegen das Docker-Image: `docker build -t vault .`, dann in `web` mit `VAULT_IMAGE=vault` `npx playwright test together real-vault`.
 
-Wie Speichern und Abgleich funktionieren, steht in [docs/speichern-und-abgleich.md](docs/speichern-und-abgleich.md).
+Wie Speichern und Abgleich funktionieren, steht in [docs/speichern-und-abgleich.md](docs/speichern-und-abgleich.md), wie die Anmeldung funktioniert, in [docs/anmeldung.md](docs/anmeldung.md).

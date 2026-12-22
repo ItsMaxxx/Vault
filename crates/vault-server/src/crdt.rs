@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 use yrs::block::{
-    BLOCK_GC_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB,
-    HAS_RIGHT_ORIGIN,
+    BLOCK_GC_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, ClientID, HAS_ORIGIN,
+    HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
 };
 use yrs::encoding::read::Read;
 use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
@@ -28,17 +28,28 @@ pub enum Applied {
     Missing,
 }
 
+/// Letters that an update brings: `start..until` of a Yjs client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inserted {
+    pub client: i64,
+    pub start: u32,
+    pub until: u32,
+}
+
 /// Whether an update from outside holds only what the text of a note consists of: strings and deletions in `md`. Yjs knows much more,
 /// and yrs reads nested values without a limit until its stack overflows, which would end the whole program.
-pub fn check(update: &[u8]) -> Result<()> {
+/// Returns the text in it.
+pub fn check(update: &[u8]) -> Result<Vec<Inserted>> {
     let mut update = DecoderV1::from(update);
+    let mut inserted: Vec<Inserted> = Vec::new();
     let end = |start: u32, len: u32| start.checked_add(len).context("a position is too large");
     for _client in 0..update.read_var::<u32>()? {
         let blocks: u32 = update.read_var()?;
-        update.read_client()?;
+        let client = update.read_client()?.get() as i64;
         let mut clock: u32 = update.read_var()?;
         for _ in 0..blocks {
             let info = update.read_info()?;
+            let mut text = false;
             let len = if [BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER].contains(&info) {
                 update.read_len()?
             } else {
@@ -54,11 +65,20 @@ pub fn check(update: &[u8]) -> Result<()> {
                 }
                 match info & 0b1111 {
                     BLOCK_ITEM_DELETED_REF_NUMBER => update.read_len()?,
-                    BLOCK_ITEM_STRING_REF_NUMBER => utf16(update.read_string()?),
+                    BLOCK_ITEM_STRING_REF_NUMBER => {
+                        text = true;
+                        utf16(update.read_string()?)
+                    }
                     _ => bail!("not a string"),
                 }
             };
-            clock = end(clock, len)?;
+            let until = end(clock, len)?;
+            match inserted.last_mut() {
+                Some(last) if text && last.client == client && last.until == clock => last.until = until,
+                _ if text => inserted.push(Inserted { client, start: clock, until }),
+                _ => {}
+            }
+            clock = until;
         }
     }
     for _client in 0..update.read_var::<u32>()? {
@@ -67,7 +87,7 @@ pub fn check(update: &[u8]) -> Result<()> {
             end(update.read_ds_clock()?, update.read_ds_len()?)?;
         }
     }
-    Ok(())
+    Ok(inserted)
 }
 
 pub struct Note {
@@ -103,6 +123,13 @@ impl Note {
 
     pub fn state_vector(&self) -> Vec<u8> {
         self.doc.transact().state_vector().encode_v1()
+    }
+
+    /// The part of it that this note does not have yet.
+    pub fn new_in(&self, inserted: Vec<Inserted>) -> Vec<Inserted> {
+        let known = self.doc.transact().state_vector();
+        let new = inserted.into_iter().map(|i| Inserted { start: i.start.max(known.get(&ClientID::new(i.client as u64))), ..i });
+        new.filter(|i| i.start < i.until).collect()
     }
 
     /// What someone with this state vector (may be empty) does not have.

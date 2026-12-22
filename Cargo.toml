@@ -12,3 +12,10 @@ strip = true
 # Without this the tests with long histories take minutes.
 [profile.dev.package.yrs]
 opt-level = 2
+
+# Checking a password is slow on purpose, and unoptimized it takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

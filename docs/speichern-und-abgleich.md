@@ -16,7 +16,9 @@ Festlegung für den Server, den Markdown-Ordner und die Website. Gilt, bis hier 
 crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds. Ohne Ein-/Ausgabe.
 crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenführen
                        store.rs   Datenbank und alle Regeln; läuft in genau einem Thread
-                       http.rs    Website ausliefern, WebSocket, Verlauf
+                       store/accounts.rs  Konten, Geräte, wer was geschrieben hat
+                       http.rs    Website ausliefern, WebSocket, Verlauf, wer überhaupt hineindarf
+                       auth.rs    Anmeldung, siehe anmeldung.md
                        folder.rs  Markdown-Ordner; kennt die Datenbank nur über den Trait FolderStore
 web/                   Website
 ```
@@ -42,6 +44,9 @@ SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zw
   `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang).
 - `revisions(id, doc_id, created_at, kind, path, text)`: Verlauf als Klartext.
 - `kept(name, doc_id, path, hash, state)`: ersetzte Dateien, in die noch jemand schreiben könnte (siehe „Aufheben“).
+- `users`, `recovery_codes`, `passkeys`, `devices`, `authorship`: siehe [anmeldung.md](anmeldung.md).
+
+Ändert sich der Aufbau (`schema`, jetzt 2), stellt der Server eine ältere Datenbank beim Start um. Vorher legt er eine Kopie `vault-schema-<alt>.db` daneben. Ein älterer Server öffnet die neue nicht mehr.
 
 `seq` ist ein Zähler für die ganze Datenbank. Jede wirksame Änderung an einer Notiz (Text, Pfad, Löschen, Wiederherstellen) erhöht ihn, und die Notiz bekommt den neuen Wert.
 
@@ -61,6 +66,7 @@ Binär: `Art (1 Byte) | Notiz-ID (16) | Zahl (8, big endian) | Nutzlast`
 |---|---|---|---|---|
 | 1 PULL | Gerät → Server | gib mir, was mir fehlt | 0 | Yjs-Zustandsvektor (leer erlaubt) |
 | 2 PUSH | Gerät → Server | meine Änderung | frei gewählte Nummer | Yjs-Update |
+| 3 WRITTEN | Gerät → Server | wie PUSH, mit Angabe, wann und wie geschrieben | frei gewählte Nummer | Zeit (8 Byte, ms) \| ohne Verbindung (1 Byte, 0 oder 1) \| Yjs-Update |
 | 17 DIFF | Server → Gerät | Antwort auf PULL | `seq` der Notiz | Yjs-Update |
 | 18 ACK | Server → Gerät | dauerhaft gespeichert | Nummer aus PUSH | `seq` der Notiz (8 Byte) |
 | 19 UPDATE | Server → Gerät | Änderung von woanders | `seq` der Notiz | Yjs-Update |
@@ -82,7 +88,8 @@ JSON vom Gerät:
 
 JSON vom Server:
 
-- `{"t":"welcome","vault","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen.
+- `{"t":"signin","name"}`: Ein neues Gerät hat sich angemeldet.
+- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin.
 - `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
 - `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `unknown`, `too_large` oder `broken`.
@@ -107,12 +114,14 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
 - `GET /api/v1/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
 - `GET /api/v1/revisions/{rev}`: der Text, sonst 404
 - `GET /api/v1/trash`: `[{"id","path","at"}]`
-- `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503
+- `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
+- `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.
+- Antworten unter `/api/` darf der Browser nie behalten (`no-store`).
 - sonst die Website, Unbekanntes ergibt 404. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an. Die Dateien der Website gehen mit gzip hinaus, wenn der Browser das kann.
 
 ## Gerät
 
-IndexedDB `vault-<vault>`: `docs {id, path, seq, isNew}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde.
+IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde und welche Nummer dieses Gerät hat.
 
 Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Einträge, noch keine Yjs-Dokumente). Danach zählt für das Fenster nur, was es selbst im Speicher hat; andere Fenster teilen sich mit ihm die IndexedDB, aber nicht den Speicher.
 
@@ -180,24 +189,32 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 
 **Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults und ist eine gewöhnliche Datei; eine Verknüpfung an dieser Stelle wird beim ersten Start ersetzt, nie beschrieben. Beim Start, bevor der Server Verbindungen annimmt: Ist die Datenbank leer, wird die Datei geschrieben, bevor die erste Notiz eingelesen wird. In jedem Durchlauf: Fehlt sie oder ist sie fremd (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
 
-## Sicherheit ohne Anmeldung
+## Sicherheit
+
+Mit `--origin` gilt zusätzlich [anmeldung.md](anmeldung.md). Ohne:
 
 - Der Server lauscht auf `127.0.0.1`, und `Host` muss `localhost`, `127.0.0.1` oder `[::1]` sein.
 - Mit `--demo` lauscht er im ganzen WLAN, und `Host` darf auch eine andere IP-Adresse sein. Dann benutzt er nur seinen eigenen Ordner mit Beispielnotizen; `--notes` ist dabei verboten, und eine Datenbank mit eigenen Notizen öffnet er nicht.
 - Mit `--container` lauscht er auf allen Adressen des Containers, `Host` bleibt streng. Das steht nur im Dockerfile; die Compose-Datei veröffentlicht den Port nur auf `127.0.0.1`.
+- Anfragen, die ein anderes Programm weitergereicht hat, lehnt er ab.
+
+Immer:
+
 - Beim WebSocket muss `Origin` zu `Host` passen und darf nicht fehlen. Sonst könnte jede fremde Website im selben Browser mitlesen.
 - Jede Antwort trägt `Cross-Origin-Resource-Policy: same-origin` und `X-Content-Type-Options: nosniff`. Sonst könnte eine fremde Website eine Fassung aus dem Verlauf als Skript laden und so lesen, was darin steht.
 - Kein Vite-Proxy zum Server: Er würde die Notizen ins WLAN tragen. Die Website kommt immer vom Rust-Server.
-- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
-- Notizinhalte, Titel und Pfade stehen nie in der Ausgabe des Servers.
+- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
+- Notizinhalte, Titel, Pfade, E-Mail-Adressen und Gerätenamen stehen nie in der Ausgabe des Servers.
 
 ## Starten
 
-`vault-server --state <Ordner> --web <Ordner> [--port <n>] (--notes <Ordner> [--container] | --demo)`
+`vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] (--notes <Ordner> [--container] | --demo)`
 
-Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
+Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe, mit `--origin` danach `Einrichtungscode: <Code>` (nur solange nötig) und als Letztes `Anmeldung: <Adresse>`. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
 
 `Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben. Neben jeder Kopie steht in `quelle.txt`, von welchem Ordner sie ist; ein anderer Ordner mit demselben Namen bekommt den Zusatz ` 2`. Der Ordnername darf jedes Zeichen enthalten: `start.mjs` liest ihn aus der ganzen Befehlszeile von Windows, nicht aus dem Parameter, und `Start.cmd` endet immer mit `exit`, damit Windows nie einen Teil des Namens als Befehl ausführt.
+
+`Anmeldung testen.cmd` startet Beispielnotizen mit Anmeldung (nur dieser PC, `http://localhost:8422`, Daten in `daten/anmeldung`) und öffnet beim ersten Mal gleich die Einrichtung.
 
 `compose.yaml` veröffentlicht nur `127.0.0.1:8421`. Der Notizordner wird eingebunden (`VAULT_NOTES`), die Datenbank liegt in einem Volume.
 

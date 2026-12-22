@@ -345,7 +345,7 @@ test('the enter key accepts a name', async ({ page, server }) => {
   if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
   await page.locator('#new').click()
   await page.locator('#name-input').fill('Verworfen')
-  await page.getByText('Abbrechen').click()
+  await page.locator('#name').getByText('Abbrechen').click()
   await expect(page.locator('#title')).toHaveText('Umbenannt')
   await page.locator('#new').click()
   await page.locator('#name-input').fill('Angelegt')

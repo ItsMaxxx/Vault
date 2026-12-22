@@ -20,7 +20,9 @@ export class Server {
   url = ''
   private process?: ChildProcess
   private container = ''
-  constructor(readonly dir: string, private demo = false) {}
+  /** Lets the first user in. Only printed as long as there is none. */
+  setupCode = ''
+  constructor(readonly dir: string, private demo = false, private login = false) {}
   get notes() { return join(this.dir, this.demo ? 'state/notes' : 'notes') }
   get state() { return join(this.dir, 'state') }
 
@@ -30,12 +32,18 @@ export class Server {
       this.url = `http://127.0.0.1:${await freePort()}`
       this.container = docker('create', '-p', `127.0.0.1:${new URL(this.url).port}:8080`, '-v', `${this.notes}:/notes`, '-v', `${resolve(web)}:/web:ro`, image).toString().trim()
     }
+    if (this.login && !this.url) this.url = `http://localhost:${await freePort()}`
     const options = { stdio: ['ignore', 'pipe', 'inherit'] as ['ignore', 'pipe', 'inherit'], windowsHide: true }
     const child = this.process = image ? spawn('docker', ['start', '--attach', this.container], options)
       : spawn('../target/debug/vault-server', ['--state', this.state, '--web', web,
-        '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes]], options)
+        '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes], ...this.login ? ['--origin', this.url] : []], options)
     const url = await new Promise<string>((ok, no) => {
-      child.stdout.on('data', d => { const m = /Vault: (\S+)/.exec(String(d)); if (m) ok(m[1]) })
+      let output = ''
+      child.stdout.on('data', d => {
+        output += d
+        const m = this.login ? /^(?:Einrichtungscode: (\S+)\r?\n)?Anmeldung: (\S+)/m.exec(output) : /Vault: ()(\S+)/.exec(output)
+        if (m) { this.setupCode = m[1] ?? ''; ok(m[2]) }
+      })
       child.on('exit', code => no(new Error(`server ended with ${code}`)))
     })
     if (!image) this.url = url
@@ -61,10 +69,11 @@ export class Server {
   }
 }
 
-export const test = base.extend<{ demo: boolean; server: Server; policy: void }>({
+export const test = base.extend<{ demo: boolean; login: boolean; server: Server; policy: void }>({
   demo: [false, { option: true }],
-  server: async ({ demo }, use) => {
-    const server = new Server(await mkdtemp(join(tmpdir(), 'vault-test-')), demo)
+  login: [false, { option: true }],
+  server: async ({ demo, login }, use) => {
+    const server = new Server(await mkdtemp(join(tmpdir(), 'vault-test-')), demo, login)
     if (!demo) await cp('demo', server.notes, { recursive: true })
     await use(server)
     await server.remove()

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod crdt;
 pub mod folder;
 pub mod http;

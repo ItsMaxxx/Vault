@@ -17,7 +17,7 @@ button.main { border-color: var(--accent); background: var(--accent); color: #ff
 #entries a[aria-current] { background: light-dark(#e2dffa, #38335c); }
 #entries a span, .row > span > span, #title span { display: block; }
 #entries p { padding: 0 .5rem; }
-#trash-open { text-align: left; border-top: 1px solid var(--line); border-radius: 0; padding: .6rem 1rem; }
+.foot { display: flex; justify-content: space-between; border-top: 1px solid var(--line); padding: .1rem .5rem; }
 
 #content { display: flex; flex-direction: column; min-width: 0; min-height: 100dvh; }
 header { position: sticky; top: 0; z-index: 5; display: flex; gap: .25rem .75rem; align-items: center; padding: .4rem 1rem; background: light-dark(#fff, #1c1e21); border-bottom: 1px solid var(--line); }
@@ -42,7 +42,8 @@ main { flex: 1; width: 100%; max-width: 820px; margin: 0 auto; padding: 1rem 1re
 @media (max-width: 600px) {
   header { flex-wrap: wrap; padding-bottom: 0; }
   /* As high as a button, which is room for two lines. So the text below does not move when the status changes. */
-  #status { flex-basis: 100%; max-width: none; text-align: left; }
+  #title { flex-basis: calc(100% - 4rem); }
+  #status { flex: 1 0 60%; max-width: none; text-align: left; }
 }
 
 .cm-editor.cm-focused { outline: none; }
@@ -55,12 +56,19 @@ main { flex: 1; width: 100%; max-width: 820px; margin: 0 auto; padding: 1rem 1re
 .embed-message { color: var(--muted); font-style: italic; }
 .embed.tap { cursor: pointer; }
 
-dialog { width: 100%; max-width: 820px; max-height: 85dvh; margin: auto auto 0; padding: 0 1rem 1rem; border: 1px solid var(--line); border-radius: 14px 14px 0 0; background: light-dark(#fff, #24272b); color: inherit; }
-dialog::backdrop { background: #0007; }
+/* The shadow darkens the page. A backdrop only comes with `showModal`, see ui.ts. */
+dialog { position: fixed; inset: 0; z-index: 15; overflow: auto; box-shadow: 0 0 0 100vmax #0007; width: 100%; max-width: 820px; max-height: 85dvh; margin: auto auto 0; padding: 0 1rem 1rem; border: 1px solid var(--line); border-radius: 14px 14px 0 0; background: light-dark(#fff, #24272b); color: inherit; }
 dialog h2 { margin: 1rem 0 0; font-size: 1rem; }
-#name { max-width: 480px; }
-#name form > button { width: 100%; }
-@media (min-width: 801px) { #name, #info { margin: auto; border-radius: 14px; } }
+#name, #login { max-width: 480px; }
+#name form > button, #login form > button { width: 100%; }
+#login form { display: flex; flex-direction: column; gap: .75rem; }
+#login form p { margin: 0; }
+#login .error, .row .error { color: light-dark(#c22, #ff7b72); }
+#login .qr { width: 220px; max-width: 100%; align-self: center; border-radius: 8px; }
+#login code, #login .codes { font-family: ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
+#login .codes { max-height: none; margin: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
+@media (min-width: 801px) { #name, #info, #login { margin: auto; border-radius: 14px; } }
 .bar { display: flex; gap: .5rem; justify-content: space-between; align-items: center; }
 .bar button { flex: none; }
 dialog .bar { position: sticky; top: 0; z-index: 2; padding: .6rem 0; background: inherit; }

@@ -1,14 +1,19 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
-use vault_server::{folder::Folder, http, store::Handle};
+use vault_server::auth::{Auth, Origin};
+use vault_server::{folder::Folder, http, http::Access, store::Handle};
 
-const USAGE: &str = "vault-server --state <Ordner> --web <Ordner> [--port <n>] (--notes <Ordner> [--container] | --demo)";
+const USAGE: &str =
+    "vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] (--notes <Ordner> [--container] | --demo)";
+
+/// Whoever can put this file beside the database gets a new setup code. Windows hides the ending.
+const RESET: [&str; 2] = ["anmeldung-zuruecksetzen", "anmeldung-zuruecksetzen.txt"];
 
 macro_rules! demo {
     ($($name:literal),*) => { &[$(($name, include_str!(concat!("../../../web/demo/", $name)))),*] };
@@ -22,10 +27,12 @@ struct Args {
     /// Without a folder: the example notes.
     notes: Option<PathBuf>,
     container: bool,
+    /// With an address of its own, Vault asks everybody to sign in.
+    origin: Option<Origin>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
-    let (mut state, mut web, mut notes, mut port, mut container, mut demo) = (None, None, None, 8080, false, false);
+    let (mut state, mut web, mut notes, mut origin, mut port, mut container, mut demo) = (None, None, None, None, 8080, false, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("Nach {arg} fehlt etwas."));
         match arg.as_str() {
@@ -33,6 +40,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
             "--web" => web = Some(value()?.into()),
             "--notes" => notes = Some(value()?.into()),
             "--port" => port = value()?.parse().context("--port braucht eine Zahl bis 65535.")?,
+            "--origin" => origin = Some(Origin::parse(&value()?)?),
             "--container" => container = true,
             "--demo" => demo = true,
             _ => bail!("Unbekannt: {arg}"),
@@ -41,7 +49,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
     if demo == notes.is_some() || demo && container {
         bail!("Entweder --notes <Ordner> oder --demo. --container geht nur mit --notes.")
     }
-    Ok(Args { state: state.context("--state fehlt.")?, web: web.context("--web fehlt.")?, port, notes, container })
+    Ok(Args { state: state.context("--state fehlt.")?, web: web.context("--web fehlt.")?, port, notes, container, origin })
 }
 
 fn main() {
@@ -71,18 +79,42 @@ fn run(args: Args) -> Result<()> {
     }
     let store = Handle::open(&state.join("vault.db"))?;
     store.wait(move |s| s.open_as(demo))?;
+    if args.origin.is_some() {
+        for file in RESET.map(|name| state.join(name)).iter().filter(|file| file.exists()) {
+            // First the file: it must not take away the login again at every start.
+            fs::remove_file(file).with_context(|| format!("Diese Datei lässt sich nicht löschen: {}", file.display()))?;
+            store.wait(|s| s.reset_login())?;
+            println!("Die Anmeldung wurde zurückgesetzt. Die Notizen sind unverändert.");
+        }
+    } else if demo && !store.wait(|s| s.needs_setup())? {
+        // Without --origin the whole network may read and change them.
+        bail!("Diese Beispielnotizen haben eine Anmeldung. Sie lassen sich nur mit --origin öffnen.")
+    }
     let folder = Folder::open(notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
     let (stop_folder, stopped) = mpsc::channel();
 
     let runtime = tokio::runtime::Runtime::new()?;
-    let address = if demo || args.container { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    let access = match args.origin {
+        Some(origin) => Access::SignedIn(Arc::new(runtime.block_on(Auth::open(store.clone(), origin))?)),
+        None if demo => Access::Network,
+        None => Access::Computer,
+    };
+    // With an address of its own there is a program in front that adds HTTPS, on the same computer.
+    let open = args.container || matches!(access, Access::Network);
+    let address = if open { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
     let listener = runtime.block_on(TcpListener::bind((address, args.port))).context("Der Port ist schon belegt. Läuft Vault schon?")?;
     println!("Vault: http://127.0.0.1:{}", listener.local_addr()?.port());
+    if let Access::SignedIn(auth) = &access {
+        if let Some(code) = &auth.setup_code {
+            println!("Einrichtungscode: {code}");
+        }
+        println!("Anmeldung: {}", auth.origin.text);
+    }
 
     let folder = thread::spawn(move || folder.run(stopped));
     runtime.block_on(async {
         tokio::select! {
-            ended = http::serve(listener, store, &args.web, demo) => ended,
+            ended = http::serve(listener, store, &args.web, access) => ended,
             _ = stop_signal() => Ok(()),
         }
     })?;
@@ -121,7 +153,13 @@ mod tests {
     #[test]
     fn example_notes_never_mix_with_a_real_folder() {
         let parse = |s: &str| parse(s.split(' ').map(String::from));
-        for ok in ["--state s --web w --demo", "--state s --web w --notes n --port 0", "--state s --web w --notes n --container"] {
+        for ok in [
+            "--state s --web w --demo",
+            "--state s --web w --notes n --port 0",
+            "--state s --web w --notes n --container",
+            "--state s --web w --demo --origin http://localhost:1",
+            "--state s --web w --notes n --container --origin https://a.example",
+        ] {
             assert!(parse(ok).is_ok(), "{ok}");
         }
         for wrong in [
@@ -132,6 +170,8 @@ mod tests {
             "--state s --web w --demo --port x",
             "--state s --web w --demo --prot 1",
             "--web w --demo --state",
+            "--state s --web w --demo --origin http://a.example",
+            "--state s --web w --demo --origin",
         ] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }

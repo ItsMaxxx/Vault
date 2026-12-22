@@ -1,5 +1,7 @@
 //! The database and all rules: docs/speichern-und-abgleich.md. One thread owns the database, everything else sends it jobs.
 
+pub mod accounts;
+
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -18,6 +20,7 @@ use vault_md::path::{check_path, free_path, path_key};
 
 use crate::crdt::{Applied, Note, check};
 use crate::folder::{FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, WriteJob};
+use accounts::{Author, Who};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
 const BATCH: usize = 64;
@@ -29,6 +32,9 @@ const MINUTE: i64 = 60_000;
 
 const PULL: u8 = 1;
 const PUSH: u8 = 2;
+/// A PUSH that begins with when it was written (8 bytes) and whether without a connection (1).
+const WRITTEN: u8 = 3;
+const WRITTEN_HEAD: usize = 9;
 const DIFF: u8 = 17;
 const ACK: u8 = 18;
 const UPDATE: u8 = 19;
@@ -37,6 +43,7 @@ pub const PART: u8 = 21;
 /// Kind, note and number in front of every payload.
 pub const HEAD: usize = 25;
 
+/// Schema 1. What came later is in `upgrade`.
 const TABLES: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
 -- The large columns are last, so that lists do not have to read past them.
@@ -91,10 +98,13 @@ impl Handle {
         answer.blocking_recv()?
     }
 
-    /// Does not wait for an answer. If the job fails, the connection is closed.
+    /// Does not wait for an answer. If the job fails, the connection is closed. Nothing happens any more for one that is closed already:
+    /// its device may have been signed out while the message was on its way.
     pub async fn tell(&self, conn: u64, f: impl FnOnce(&mut Store) -> Result<()> + Send + 'static) -> Result<()> {
         let job: Job = Box::new(move |store| {
-            if let Err(e) = store.guarded(f) {
+            if store.conns.contains_key(&conn)
+                && let Err(e) = store.guarded(f)
+            {
                 eprintln!("Verbindung getrennt: {e}");
                 store.conns.remove(&conn);
             }
@@ -113,9 +123,15 @@ fn job<T: Send + 'static>(f: impl FnOnce(&mut Store) -> Result<T> + Send + 'stat
     (job, receiver)
 }
 
+/// A window of the website. Without a login nobody knows whose it is.
+struct Conn {
+    queue: mpsc::Sender<Message>,
+    who: Option<Who>,
+}
+
 pub struct Store {
     db: Connection,
-    conns: HashMap<u64, mpsc::Sender<Message>>,
+    conns: HashMap<u64, Conn>,
     /// Goes out after the commit.
     outbox: Vec<(u64, Message)>,
     problems: Vec<String>,
@@ -140,13 +156,19 @@ impl Store {
         db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         db.pragma_update(None, "journal_mode", "WAL").context("Die Datenbank lässt sich nicht öffnen. Läuft Vault schon?")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        let schema = |db: &Connection| db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get::<_, i64>(0));
+        if db.table_exists(None, "meta")? && schema(&db)? == 1 {
+            back_up(&db, &database.with_file_name("vault-schema-1.db")).context("Die Sicherungskopie der Datenbank ist nicht gelungen")?;
+        }
         let tx = db.transaction()?;
         if !tx.table_exists(None, "meta")? {
             tx.execute_batch(TABLES)?;
             tx.execute("INSERT INTO meta VALUES ('vault', ?)", [Uuid::now_v7()])?;
         }
-        let schema: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0))?;
-        ensure!(schema == 1, "Die Datenbank gehört zu einer anderen Version von Vault.");
+        if schema(&tx)? == 1 {
+            tx.execute_batch(accounts::TABLES)?;
+        }
+        ensure!(schema(&tx)? == 2, "Die Datenbank gehört zu einer anderen Version von Vault.");
         tx.commit()?;
         Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new(), cache: HashMap::new() })
     }
@@ -157,7 +179,7 @@ impl Store {
                 Ok(done) => {
                     for (conn, message) in std::mem::take(&mut self.outbox) {
                         // A full queue: the device is too slow or gone. It starts again with a new connection.
-                        if self.conns.get(&conn).is_some_and(|c| c.try_send(message).is_err()) {
+                        if self.conns.get(&conn).is_some_and(|c| c.queue.try_send(message).is_err()) {
                             self.conns.remove(&conn);
                         }
                     }
@@ -209,6 +231,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn vault_id(&self) -> Result<Uuid> {
+        Ok(self.db.query_row("SELECT value FROM meta WHERE key = 'vault'", [], |r| r.get(0))?)
+    }
+
     // ---- messages
 
     fn send(&mut self, conn: u64, message: Message) {
@@ -255,12 +281,14 @@ impl Store {
 
     fn insert(&mut self, id: Uuid, path: &str, file: &TextFile) -> Result<()> {
         let note = Note::default();
-        note.edit(&file.text);
+        let update = note.edit(&file.text);
         let seq = self.next_seq()?;
         self.db.execute(
             "INSERT INTO docs(id, path, path_key, bom, crlf, seq, created_at, edited_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![id, path, path_key(path), file.bom, file.crlf, seq, now(), note.state()],
         )?;
+        // Only files bring a text with them.
+        self.record(id, &check(&update)?, Author::FOLDER)?;
         self.announce(id, path, seq);
         Ok(())
     }
@@ -311,7 +339,7 @@ impl Store {
     }
 
     /// Changes a note on behalf of the server. The text before it goes into the history.
-    fn merge(&mut self, row: &Row, kind: &str, update: Vec<u8>) -> Result<()> {
+    fn merge(&mut self, row: &Row, kind: &str, author: Author, update: Vec<u8>) -> Result<()> {
         let note = self.take(row)?;
         let before = note.text();
         match note.apply(&update)? {
@@ -327,6 +355,7 @@ impl Store {
             self.add_revision(row.id, kind, &row.path, &before)?;
         }
         let seq = self.save(row.id, note, text_changed)?;
+        self.record(row.id, &check(&update)?, author)?;
         self.broadcast(None, frame(UPDATE, row.id, seq, &update));
         Ok(())
     }
@@ -389,17 +418,23 @@ impl Store {
     // ---- devices
 
     /// List and subscription in one step, so that nothing is lost in between.
-    pub fn connect(&mut self, conn: u64, queue: mpsc::Sender<Message>) -> Result<()> {
-        let meta = |key: &str| format!("SELECT value FROM meta WHERE key = '{key}'");
-        let vault: Uuid = self.db.query_row(&meta("vault"), [], |r| r.get(0))?;
-        let seq: i64 = self.db.query_row(&meta("seq"), [], |r| r.get(0))?;
+    pub fn connect(&mut self, conn: u64, queue: mpsc::Sender<Message>, who: Option<Who>) -> Result<()> {
+        if let Some(who) = who {
+            // It was allowed in before, but that may have changed since then.
+            ensure!(self.active(who)?, "a device was signed out");
+        }
+        let vault = self.vault_id()?;
+        let seq: i64 = self.db.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
         let mut query = self.db.prepare("SELECT id, path, seq FROM docs WHERE deleted_at IS NULL")?;
         let docs = query
             .query_map([], |r| Ok(json!({ "id": r.get::<_, Uuid>(0)?, "path": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)? })))?;
         let docs: Value = docs.collect::<rusqlite::Result<_>>()?;
         drop(query);
-        let welcome = json!({ "t": "welcome", "vault": vault, "seq": seq, "docs": docs, "problems": self.problems });
-        self.conns.insert(conn, queue);
+        let mut welcome = json!({ "t": "welcome", "vault": vault, "seq": seq, "docs": docs, "problems": self.problems });
+        if let Some(who) = who {
+            welcome["user"] = json!(who.user);
+        }
+        self.conns.insert(conn, Conn { queue, who });
         self.send_json(conn, welcome);
         Ok(())
     }
@@ -410,7 +445,11 @@ impl Store {
         let number = i64::from_be_bytes(head[17..].try_into()?);
         match head[0] {
             PULL => self.pull(conn, id, payload),
-            PUSH => self.push(conn, id, number, payload),
+            PUSH => self.push(conn, id, number, payload, None),
+            WRITTEN => {
+                let (head, update) = payload.split_at_checked(WRITTEN_HEAD).context("a message is too short")?;
+                self.push(conn, id, number, update, Some((i64::from_be_bytes(head[..8].try_into()?), head[8] != 0)))
+            }
             _ => bail!("a message has an unknown kind"),
         }
     }
@@ -426,16 +465,19 @@ impl Store {
         Ok(())
     }
 
-    fn push(&mut self, conn: u64, id: Uuid, number: i64, update: &[u8]) -> Result<()> {
+    fn push(&mut self, conn: u64, id: Uuid, number: i64, update: &[u8], written: Option<(i64, bool)>) -> Result<()> {
         if update.len() > MAX_UPDATE {
             return self.refuse(conn, id, "push", "too_large");
         }
         let Some(row) = self.row(id)? else { return self.refuse(conn, id, "push", "unknown") };
+        let Ok(inserted) = check(update) else { return self.refuse(conn, id, "push", "broken") };
         let note = self.take(&row)?;
         let before = note.text();
         let mut seq = row.seq;
         let mut text_changed = false;
-        let Ok(applied) = check(update).and_then(|()| note.apply(update)) else { return self.refuse(conn, id, "push", "broken") };
+        // A device may also send what others wrote. That is already known, unless the database is new.
+        let new = note.new_in(inserted);
+        let Ok(applied) = note.apply(update) else { return self.refuse(conn, id, "push", "broken") };
         match applied {
             Applied::Missing => {
                 let have = Note::load(&row.state)?.state_vector();
@@ -453,6 +495,7 @@ impl Store {
                     self.revive(&row)?;
                 }
                 seq = self.save(id, note, text_changed)?;
+                self.record(id, &new, Author { source: "device", who: self.who(conn), written })?;
                 // Also for a deleted note: a device that keeps it because of its own changes must not miss this one.
                 self.broadcast(Some(conn), frame(UPDATE, id, seq, update));
             }
@@ -462,6 +505,10 @@ impl Store {
             self.send_json(conn, gone_message(id));
         }
         Ok(())
+    }
+
+    fn who(&self, conn: u64) -> Option<Who> {
+        self.conns.get(&conn)?.who
     }
 
     pub fn create(&mut self, conn: u64, id: Uuid, path: &str) -> Result<()> {
@@ -488,7 +535,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn rename(&mut self, id: Uuid, path: &str) -> Result<Refused> {
+    pub fn rename(&mut self, id: Uuid, path: &str, who: Option<Who>) -> Result<Refused> {
         let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return Ok(Some("unknown")) };
         if row.path == path {
             return Ok(None);
@@ -509,7 +556,7 @@ impl Store {
             let other = self.row(*id)?.context("a note is missing")?;
             let note = Note::load(&other.state)?;
             if let Some(text) = rename_links(&note.text(), &names, &row.path, path) {
-                self.merge(&other, "links", note.edit(&text))?;
+                self.merge(&other, "links", Author::server(who), note.edit(&text))?;
             }
         }
         Ok(None)
@@ -531,7 +578,7 @@ impl Store {
         Ok(None)
     }
 
-    pub fn revert(&mut self, id: Uuid, rev: i64) -> Result<Refused> {
+    pub fn revert(&mut self, id: Uuid, rev: i64, who: Option<Who>) -> Result<Refused> {
         let text = "SELECT text FROM revisions WHERE id = ? AND doc_id = ?";
         let text: Option<String> = self.db.query_row(text, params![rev, id], |r| r.get(0)).optional()?;
         let (Some(text), Some(row)) = (text, self.row(id)?) else { return Ok(Some("unknown")) };
@@ -539,7 +586,7 @@ impl Store {
             self.revive(&row)?;
         }
         let update = Note::load(&row.state)?.edit(&text);
-        self.merge(&row, "revert", update)?;
+        self.merge(&row, "revert", Author::server(who), update)?;
         Ok(None)
     }
 }
@@ -670,7 +717,7 @@ impl Store {
             self.revive(&row)?;
             row = self.row(id)?.context("a note is missing")?;
         }
-        self.merge(&row, "outside", update)?;
+        self.merge(&row, "outside", Author::FOLDER, update)?;
         Ok(folder.state())
     }
 
@@ -836,6 +883,17 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// A complete copy beside the database, before its tables change. It replaces one that was left behind by an attempt that did not finish.
+fn back_up(db: &Connection, copy: &Path) -> Result<()> {
+    let half = copy.with_extension("unfertig");
+    if half.exists() {
+        std::fs::remove_file(&half)?;
+    }
+    db.execute("VACUUM INTO ?", [half.to_str().context("the path is not Unicode")?])?;
+    std::fs::File::options().write(true).open(&half)?.sync_all()?;
+    Ok(std::fs::rename(half, copy)?)
+}
+
 fn kept(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
     Ok(Kept { name: row.get(0)?, id: row.get(1)?, path: row.get(2)?, hash: row.get(3)?, size: row.get::<_, i64>(4)? as usize })
 }
@@ -878,7 +936,7 @@ mod tests {
 
     fn device(store: &mut Store, conn: u64, queue: usize) -> mpsc::Receiver<Message> {
         let (sender, receiver) = mpsc::channel(queue);
-        store.guarded(|s| s.connect(conn, sender)).unwrap();
+        store.guarded(|s| s.connect(conn, sender, None)).unwrap();
         store.outbox.clear();
         receiver
     }
@@ -985,5 +1043,126 @@ mod tests {
         write(&mut store, "eins zwei");
         store.save_revisions(now() + 5 * MINUTE).unwrap();
         assert_eq!(count(&store), 2);
+    }
+
+    #[test]
+    fn an_older_database_is_copied_before_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.db");
+        let old = Connection::open(&file).unwrap();
+        old.execute_batch(TABLES).unwrap();
+        old.execute("INSERT INTO meta VALUES ('vault', ?)", [Uuid::now_v7()]).unwrap();
+        let note = "INSERT INTO docs(id, path, path_key, bom, crlf, seq, created_at, edited_at, state) VALUES (?, 'Tee.md', 'tee.md', 0, 0, 1, 1, 1, ?)";
+        old.execute(note, params![Uuid::now_v7(), Note::default().state()]).unwrap();
+        drop(old);
+        // Left behind by an attempt that was cut off.
+        std::fs::write(dir.path().join("vault-schema-1.unfertig"), "halb").unwrap();
+        let copy = dir.path().join("vault-schema-1.db");
+        for _ in 0..2 {
+            let store = Store::open(&file).unwrap();
+            assert!(store.at_path("Tee.md").unwrap().is_some() && store.needs_setup().unwrap());
+        }
+        let copy = Connection::open(copy).unwrap();
+        let old: (i64, String) = copy
+            .query_row("SELECT value, (SELECT path FROM docs) FROM meta WHERE key = 'schema'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(old, (1, "Tee.md".into()));
+        // A new one needs none.
+        let new = tempfile::tempdir().unwrap();
+        drop(Store::open(&new.path().join("vault.db")).unwrap());
+        assert!(!new.path().join("vault-schema-1.db").exists());
+    }
+
+    /// Two devices of one user, connected as 1 and 2.
+    fn with_two_devices() -> (tempfile::TempDir, Store, accounts::Who, accounts::Who) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let browser = |name: &str, n: u8| accounts::Browser { name: name.into(), old: None, new: [n; 32] };
+        let setup = accounts::Setup { password: "x".into(), totp: vec![1], step: 0, recovery: vec![] };
+        let first = store.set_up(&setup, &browser("PC", 1)).unwrap().unwrap();
+        let second = store.sign_in_with(first.user, &accounts::Second::Totp(1), &browser("Handy", 2)).unwrap().unwrap();
+        for (conn, who) in [(1, first), (2, second)] {
+            store.connect(conn, mpsc::channel(99).0, Some(who)).unwrap();
+        }
+        (dir, store, first, second)
+    }
+
+    #[test]
+    fn every_letter_belongs_to_the_device_that_wrote_it() {
+        let (_dir, mut store, first, second) = with_two_devices();
+        let written = |id: Uuid, offline: bool, update: &[u8]| {
+            [&[WRITTEN], &id.as_bytes()[..], &7i64.to_be_bytes(), &5i64.to_be_bytes(), &[offline as u8], update].concat()
+        };
+        let (id, note) = (Uuid::now_v7(), Note::default());
+        store.create(1, id, "Tee.md").unwrap();
+        // Somebody who keeps typing makes one entry, a change without a connection another one.
+        let mut all = Vec::new();
+        for (text, offline) in [("ei", false), ("eins", false), ("eins, zwei", true)] {
+            let update = note.edit(text);
+            store.receive(1, &written(id, offline, &update)).unwrap();
+            all.push(update);
+        }
+        let own = vec![("device".to_owned(), Some(first.device), 4, Some(false)), ("device".into(), Some(first.device), 6, Some(true))];
+        assert_eq!(store.authorship(id), own);
+        // The other one sends everything again and adds something: only that is its own. An old website does not say when it was written.
+        let other = Note::load(&note.state()).unwrap();
+        other.edit("eins, zwei, drei");
+        store.receive(2, &push_message(id, &other.state())).unwrap();
+        let mut now = own;
+        now.push(("device".into(), Some(second.device), 6, None));
+        assert_eq!(store.authorship(id), now);
+
+        store.found("Liste.md", &TextFile { text: "[[Tee]]".into(), bom: false, crlf: false }, [0; 32]).unwrap();
+        let list = store.at_path("Liste.md").unwrap().unwrap();
+        store.rename(id, "Chai.md", Some(second)).unwrap();
+        assert_eq!(store.authorship(list), [("folder".into(), None, 7, None), ("server".into(), Some(second.device), 4, None)]);
+    }
+
+    #[test]
+    fn what_was_written_without_a_connection_keeps_its_time() {
+        let (_dir, mut store, who, _) = with_two_devices();
+        let (id, note) = (Uuid::now_v7(), Note::default());
+        store.create(1, id, "Tee.md").unwrap();
+        // Everything arrives at the same moment. The clock of the device is ahead at the end.
+        let day = now() - 24 * 60 * MINUTE;
+        for (text, at) in [("a", day), ("ab", day + MINUTE), ("abc", day + 60 * MINUTE), ("abcd", now() + 60 * MINUTE)] {
+            let message = [&[WRITTEN], &id.as_bytes()[..], &7i64.to_be_bytes(), &at.to_be_bytes(), &[1], &note.edit(text)].concat();
+            store.receive(1, &message).unwrap();
+        }
+        assert_eq!(store.authorship(id).iter().map(|a| (a.1, a.2)).collect::<Vec<_>>(), [2, 1, 1].map(|n| (Some(who.device), n)));
+        let mut times = store.db.prepare("SELECT written_at FROM authorship ORDER BY id").unwrap();
+        let times: Vec<i64> = times.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(times[..2], [day, day + 60 * MINUTE]);
+        assert!(times[2] <= now());
+    }
+
+    #[test]
+    fn nothing_that_waits_is_done_for_a_device_that_was_signed_out() {
+        let (_dir, store, first, second) = with_two_devices();
+        let (jobs, waiting) = mpsc::channel(9);
+        let (handle, mut store) = (Handle(jobs), store);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // All of it waits already when the store begins.
+        runtime.block_on(async {
+            let end = handle.ask(move |s| s.end_device(first.user, second.device, "ended"));
+            let sign_out = tokio::time::timeout(std::time::Duration::from_millis(50), end);
+            assert!(sign_out.await.is_err(), "nobody works yet");
+            handle.tell(2, |s| s.create(2, Uuid::now_v7(), "Gestohlen.md")).await.unwrap();
+        });
+        drop(handle);
+        store.run(waiting);
+        assert!(store.at_path("Gestohlen.md").unwrap().is_none());
+        // It was let in just before, but says hello only now.
+        assert!(store.connect(3, mpsc::channel(9).0, Some(second)).is_err());
+        assert!(!store.conns.contains_key(&3));
+    }
+
+    #[test]
+    fn a_device_that_stays_connected_is_in_use() {
+        let (_dir, store, first, _) = with_two_devices();
+        store.db.execute("UPDATE devices SET seen_at = 1", []).unwrap();
+        store.touch(now()).unwrap();
+        let seen: i64 = store.db.query_row("SELECT seen_at FROM devices WHERE id = ?", [first.device], |r| r.get(0)).unwrap();
+        assert!(seen > now() - MINUTE);
     }
 }

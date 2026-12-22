@@ -3,7 +3,7 @@ services:
   vault:
     build: .
     ports:
-      # Es gibt noch keine Anmeldung: nur dieser Computer darf hinein.
+      # Ohne --origin gibt es keine Anmeldung: nur dieser Computer darf hinein.
       - 127.0.0.1:8421:8080
     volumes:
       - ${VAULT_NOTES:?Der Ordner mit den Notizen fehlt}:/notes

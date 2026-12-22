@@ -394,11 +394,14 @@ async fn foreign_websites_are_refused() {
         ("[::1]:8080", 200, 200),
         ("192.168.1.5:8080", 403, 200),
         ("evil.example", 403, 403),
+        // Passed on by a tunnel that turns every address into this one.
+        ("localhost\r\nX-Forwarded-For: 203.0.113.9", 403, 403),
+        ("localhost\r\nCF-Connecting-IP: 203.0.113.9", 403, 403),
         ("localhost.evil.example:8080", 403, 403),
         ("127.0.0.1.evil.example", 403, 403),
         ("", 403, 403),
     ] {
-        for path in ["/", "/api/v1/health", "/api/v1/trash"] {
+        for path in ["/", "/api/v1/session", "/api/v1/trash"] {
             assert_eq!(http(port, host, path).await.0, strict_status, "{host}");
             assert_eq!(http(lan.port, host, path).await.0, lan_status, "{host}");
         }
@@ -421,7 +424,7 @@ async fn the_website_is_served_with_its_headers() {
     let server = server(false).await;
     // The last two keep a foreign website from loading notes as a script.
     let always = [
-        "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n",
+        "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
         "cross-origin-resource-policy: same-origin\r\n",
         "x-content-type-options: nosniff\r\n",
     ];
@@ -434,7 +437,7 @@ async fn the_website_is_served_with_its_headers() {
         ("/../vault.db", 404, "no-cache"),
         ("/%2e%2e/vault.db", 404, "no-cache"),
         ("/..%5cvault.db", 404, "no-cache"),
-        ("/api/v1/revisions/1", 404, "no-cache"),
+        ("/api/v1/revisions/1", 404, "no-store"),
     ] {
         let (got, head, _) = http(server.port, "localhost", path).await;
         assert_eq!(got, status, "{path}");

@@ -4,25 +4,13 @@ import { baseName, findNote, getNote, nameKey, stem } from './notes'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
+import { $, button, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, toast, uncover } from './ui'
+import { followLogin, signIn } from './account'
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const modeSelect = $<HTMLSelectElement>('mode')
 const status = $('status')
 const sheet = $<HTMLDialogElement>('sheet')
-const info = $<HTMLDialogElement>('info')
 
-/** All text from notes and names gets into the page here, never as HTML. */
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, ...children: (string | Node)[]) {
-  const e = document.createElement(tag)
-  e.className = className
-  e.append(...children)
-  return e
-}
-function button(text: string, onclick: () => void) {
-  const b = el('button', '', text)
-  b.onclick = onclick
-  return b
-}
 const folderOf = (path: string) => path.split('/').slice(0, -1).join(' / ')
 const byName = new Intl.Collator('de', { numeric: true })
 
@@ -30,30 +18,6 @@ const byName = new Intl.Collator('de', { numeric: true })
 function storage<T>(use: () => T): T | undefined {
   try { return use() } catch {}
 }
-
-// --- Messages
-
-let toastTimer = 0
-function toast(text: string, action?: string, run?: () => void) {
-  clearTimeout(toastTimer)
-  $('toast-text').textContent = text
-  $('toast-action').textContent = action ?? ''
-  $('toast-action').hidden = !action
-  $('toast-action').onclick = () => { $('toast').hidden = true; run?.() }
-  // An open dialog covers everything outside of it.
-  ;(document.querySelector('dialog[open]') ?? document.body).append($('toast'))
-  $('toast').hidden = false
-  toastTimer = window.setTimeout(() => { $('toast').hidden = true }, 8000)
-}
-const reasons: Record<string, string> = {
-  offline: 'Das geht nur mit Verbindung zum Server.',
-  lost: 'Die Verbindung ist dabei abgebrochen. Ob es geklappt hat, siehst du, sobald sie wieder da ist.',
-  path_taken: 'Eine Notiz mit diesem Namen gibt es schon.',
-  path_invalid: 'Dieser Name geht nicht. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]',
-  too_large: 'Das ist zu groß für den Server.'
-}
-const explain = (reason: string) => toast(reasons[reason] ?? 'Der Server konnte das nicht ausführen.')
-const online = () => sync.state === 'online' || void explain('offline')
 
 /** Asks the server to do something, and says so if it takes a while or did not happen. */
 async function ask(...what: Parameters<typeof request>): Promise<boolean> {
@@ -63,43 +27,6 @@ async function ask(...what: Parameters<typeof request>): Promise<boolean> {
   $('toast').hidden = true
   if (reason) explain(reason)
   return !reason
-}
-
-// --- What lies above the page: the list on a phone, the sheet, the dialogs. Each has an entry in the history, so the back button closes it.
-
-interface Layer { close: () => void; dialog?: HTMLDialogElement }
-const layers: Layer[] = []
-/** The browser goes back a little later. Everything that changes the history waits for it. */
-let traffic = Promise.resolve()
-let arrived: (() => void) | undefined
-
-function cover(layer: Layer) {
-  const depth = layers.push(layer)
-  traffic = traffic.then(() => history.pushState(depth, ''))
-}
-function uncover(depth: number): Promise<void> {
-  const closing = layers.splice(depth).reverse()
-  for (const layer of closing) layer.close()
-  if (closing.length) traffic = traffic.then(() => new Promise(ok => { arrived = ok; history.go(-closing.length) }))
-  return traffic
-}
-addEventListener('popstate', () => {
-  if (arrived) { arrived(); arrived = undefined; return }
-  while (layers.length > (history.state ?? 0)) layers.pop()!.close()
-})
-// After a reload nothing is open any more.
-if (history.state) history.go(-history.state)
-
-function openDialog(dialog: HTMLDialogElement) {
-  cover({ dialog, close: () => dialog.close() })
-  dialog.showModal()
-}
-for (const dialog of document.querySelectorAll('dialog')) {
-  dialog.addEventListener('cancel', e => { e.preventDefault(); uncover(layers.length - 1) })
-  dialog.addEventListener('close', () => {
-    const depth = layers.findIndex(l => l.dialog === dialog)
-    if (depth >= 0) uncover(depth)
-  })
 }
 
 // --- The open note
@@ -139,7 +66,7 @@ function showPage(rebuild = false) {
   $('editor').replaceChildren()
   if (!note?.loaded) {
     $('editor').append(el('p', 'muted', !location.hash ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
-      : note || !ready() ? sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
+      : note || !ready() ? sync.state === 'signedout' ? 'Wird geladen, sobald du angemeldet bist …' : sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
   }
   // A narrow touch screen edits embeds in a sheet, everything else in place.
@@ -165,7 +92,7 @@ function showSheet() {
   if (sheetOpen) destroyEditor(sheetOpen.view)
   sheetOpen = undefined
   const target = targets.at(-1)
-  if (target === undefined) return sheet.close()
+  if (target === undefined) return drop(sheet)
   const [name, ...rest] = target.split('#')
   const note = findNote(name)
   // Deleted or renamed while another one lay above it.
@@ -181,7 +108,7 @@ function showSheet() {
 settings.openSheet = target => {
   targets.push(target)
   cover({ dialog: sheet, close: () => { targets.pop(); showSheet() } })
-  if (!sheet.open) sheet.showModal()
+  lift(sheet)
   showSheet()
 }
 settings.tooLarge = () => toast('Nicht übernommen: Eine Notiz darf höchstens 1 Million Zeichen haben.')
@@ -225,7 +152,7 @@ onNames.add(() => {
   const note = sheetOpen && notes.get(sheetOpen.note.id)
   if (!sheetOpen || note === sheetOpen.note) return
   // It may have come back at once, then its text follows in a moment.
-  if (!note) { sheet.close(); toast('Diese Notiz wurde gelöscht.') }
+  if (!note) { drop(sheet); toast('Diese Notiz wurde gelöscht.') }
   else if (note.loaded) showSheet()
 })
 
@@ -245,7 +172,7 @@ function askName(title: string, ok: string, value: string): Promise<string> {
   })
 }
 
-$('name-close').onclick = () => $<HTMLDialogElement>('name').close()
+$('name-close').onclick = () => drop($<HTMLDialogElement>('name'))
 
 $('new').onclick = async () => {
   if (!ready()) return toast('Beim allerersten Mal braucht Vault eine Verbindung zum Server.')
@@ -274,21 +201,13 @@ async function restore(id: string) {
 
 // --- Trash, history, status
 
-function showInfo(title: string, ...body: (string | Node)[]) {
-  $('info-title').textContent = title
-  $('info-body').replaceChildren(...body)
-  if (!info.open) openDialog(info)
-}
-$('info-close').onclick = () => info.close()
-
 async function get(url: string): Promise<Response | undefined> {
   if (!online()) return
   const r = await fetch(`/api/v1/${url}`).catch(() => undefined)
+  if (r?.status === 401) return void explain('signedout')
   if (!r?.ok) return void explain(r ? 'unknown' : 'offline')
   return r
 }
-const date = (ms: number) => new Date(ms).toLocaleString('de', { dateStyle: 'medium', timeStyle: 'short' })
-
 $('trash-open').onclick = async () => {
   const list: { id: string; path: string; at: number }[] | undefined = await (await get('trash'))?.json()
   if (!list) return
@@ -316,7 +235,7 @@ $('history-open').onclick = async () => {
       back.hidden = false
       back.onclick = () => {
         if (!online()) return
-        info.close()
+        drop(info)
         ask('revert', note.id, { rev: rev.id })
       }
     })
@@ -346,6 +265,7 @@ function showStatus() {
     refused.length ? `${count(refused.length, 'Notiz nimmt', 'Notizen nimmt')} der Server nicht an` : '',
     old.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
     sync.state === 'connecting' ? 'Verbinde …' : sync.state === 'offline' ? 'Keine Verbindung' : '',
+    sync.state === 'signedout' || sync.state === 'setup' ? 'Abgemeldet' : '',
     storing ? 'Speichert …' : '',
     local,
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
@@ -359,14 +279,18 @@ function showStatus() {
 let shownState = sync.state
 sync.onStatus = () => {
   showStatus()
-  if (shownState !== sync.state) { shownState = sync.state; showPage() }
+  if (shownState !== sync.state) { shownState = sync.state; showPage(); followLogin() }
 }
 setInterval(showStatus, 1000)
+
+sync.onSignin = name => toast(`Neu angemeldet: ${name}. Warst du das nicht? Dann ändere unter „Konto“ sofort dein Passwort.`)
+$('signin').onclick = signIn
 
 status.onclick = () => {
   const refused = [...notes.values()].filter(n => n.refused)
   showInfo('Stand',
     el('p', '', status.textContent!),
+    ...sync.state === 'signedout' ? [el('p', '', 'Du kannst weiterlesen und weiterschreiben. Gesendet und geholt wird wieder, sobald du dich anmeldest.')] : [],
     ...sync.state === 'reset' ? [el('p', '', 'Auf dem Server liegt ein älterer Stand als auf diesem Gerät. Hier wird nichts verworfen, aber auch nichts mehr gesendet oder geholt.')] : [],
     ...refused.map(n => el('p', '', `Zu groß oder beschädigt, wird nicht gesendet: ${stem(n.path)}`)),
     ...sync.problems.length ? [el('h2', '', 'Hinweise zum Ordner'), ...sync.problems.map(p => el('p', '', p))] : [],
@@ -378,7 +302,7 @@ status.onclick = () => {
         if (!confirm('Diese Texte endgültig von diesem Gerät löschen?')) return
         indexedDB.deleteDatabase(o.db)
         old = old.filter(x => x !== o)
-        info.close()
+        drop(info)
         showStatus()
       })
     ]))

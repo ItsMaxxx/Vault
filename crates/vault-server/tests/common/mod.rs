@@ -2,9 +2,9 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
-use vault_server::{crdt::Note, http, store::Handle};
+use vault_server::{crdt::Note, http, http::Access, store::Handle};
 
 pub const PULL: u8 = 1;
 pub const PUSH: u8 = 2;
@@ -34,6 +34,10 @@ pub struct Server {
 }
 
 pub async fn server(any_ip: bool) -> Server {
+    serve(async |_| if any_ip { Access::Network } else { Access::Computer }).await
+}
+
+pub async fn serve(access: impl AsyncFnOnce(Handle) -> Access) -> Server {
     // The database is still open when the test ends, so Windows leaves the folder behind.
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     fs::create_dir_all(dir.path().join("web/assets")).unwrap();
@@ -44,7 +48,8 @@ pub async fn server(any_ip: bool) -> Server {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (web, handle) = (dir.path().join("web"), store.clone());
-    tokio::spawn(async move { http::serve(listener, handle, &web, any_ip).await });
+    let access = access(store.clone()).await;
+    tokio::spawn(async move { http::serve(listener, handle, &web, access).await });
     Server { port, store, dir }
 }
 
@@ -58,8 +63,8 @@ impl Server {
     }
 }
 
-/// The real program. Ends with the test.
-pub struct Running(Child);
+/// The real program. Ends with the test. Its output stays open, or it would end as soon as it has something to say.
+pub struct Running(Child, #[allow(dead_code)] BufReader<ChildStdout>);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -78,6 +83,12 @@ pub fn command(program: &str) -> Command {
 }
 
 pub fn start(dir: &Path, notes: &[&str]) -> (Running, u16) {
+    let (server, port, _) = start_and_read(dir, notes, 0);
+    (server, port)
+}
+
+/// Also returns as many lines as the program prints after its address.
+pub fn start_and_read(dir: &Path, notes: &[&str], lines: usize) -> (Running, u16, Vec<String>) {
     let mut child = command(env!("CARGO_BIN_EXE_vault-server"))
         .args(["--port", "0", "--state", "state", "--web", "web"])
         .args(notes)
@@ -86,9 +97,16 @@ pub fn start(dir: &Path, notes: &[&str]) -> (Running, u16) {
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut before = Vec::new();
+    while !line.starts_with("Vault: ") {
+        before.push(std::mem::take(&mut line));
+        assert!(output.read_line(&mut line).unwrap() > 0, "not started");
+    }
     let port = line.trim().strip_prefix("Vault: http://127.0.0.1:").expect("not started").parse().unwrap();
-    (Running(child), port)
+    before.remove(0);
+    before.extend(output.by_ref().lines().take(lines).map(Result::unwrap));
+    (Running(child, output), port, before)
 }
 
 #[derive(Debug)]
@@ -134,10 +152,17 @@ impl Device {
     }
 
     pub async fn connect_as(port: u16, host: &str, origin: &str) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
+        Device::connect_with(port, host, origin, "").await
+    }
+
+    pub async fn connect_with(port: u16, host: &str, origin: &str, cookie: &str) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
         let mut request = format!("ws://127.0.0.1:{port}/api/v1/sync").into_client_request()?;
         request.headers_mut().insert("host", host.parse().unwrap());
         if !origin.is_empty() {
             request.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        if !cookie.is_empty() {
+            request.headers_mut().insert("cookie", cookie.parse().unwrap());
         }
         request.headers_mut().insert("sec-websocket-protocol", "vault-sync.v1".parse().unwrap());
         // No message is long, except the list of notes.

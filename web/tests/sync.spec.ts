@@ -4,9 +4,9 @@ import { join } from 'node:path'
 import { expect, test } from './fixture'
 import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake, wire } from './page'
 
-const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, PART = 21
+const PULL = 1, PUSH = 2, WRITTEN = 3, DIFF = 17, ACK = 18, PART = 21
 
-const is = (kind: number) => (m: string | Buffer) => typeof m !== 'string' && m[0] === kind
+const is = (...kinds: number[]) => (m: string | Buffer) => typeof m !== 'string' && kinds.includes(m[0])
 
 /** IndexedDB refuses to store something: the next edit once or for good, that the server has the next one, or everything from now on. */
 const refuse = (page: Page, what: 'next edit' | 'next edit for good' | 'next answer' | 'everything') => page.evaluate(what => {
@@ -132,7 +132,7 @@ test('an answer lost after saving leads to one copy of the text, not two', async
   await saved(page)
   line.fromServer = m => !is(ACK)(m)
   let pushes = 0
-  line.fromPage = m => { pushes += Number(is(PUSH)(m)); return true }
+  line.fromPage = m => { pushes += Number(is(PUSH, WRITTEN)(m)); return true }
   await type(page, ' Einmal.')
   await expect.poll(() => pushes).toBeGreaterThan(0)
   await expect(status(page)).toContainText('nur auf diesem Gerät')
@@ -152,7 +152,7 @@ test('the server gets everything after a push went missing', async ({ page, brow
   await openAt(page, server)
   await saved(page)
   let lost = 0
-  line.fromPage = m => !(is(PUSH)(m) && !lost++)
+  line.fromPage = m => !(is(PUSH, WRITTEN)(m) && !lost++)
   await type(page, 'A')
   await expect.poll(() => lost).toBe(1)
   await type(page, 'B')
@@ -410,7 +410,7 @@ test.describe('a device that cannot store', () => {
     await insert(second, 'Erstens ')
     await insert(second, 'Zweitens ', 8)
     let pushes = 0
-    up.fromPage = m => { pushes += Number(is(PUSH)(m)); return true }
+    up.fromPage = m => { pushes += Number(is(PUSH, WRITTEN)(m)); return true }
     // This window finds only the second edit, and the server cannot use it.
     await expect.poll(() => pushes, { timeout: 10_000 }).toBe(2)
     await expect(status(page)).toContainText('1 Änderung nur auf diesem Gerät')
@@ -466,7 +466,7 @@ test.describe('a device that cannot store', () => {
     await saved(page)
     await refuse(page, 'next edit')
     let lost = 0
-    line.fromPage = m => !(is(PUSH)(m) && ++lost)
+    line.fromPage = m => !(is(PUSH, WRITTEN)(m) && ++lost)
     await insert(page, 'Unterwegs ')
     await expect.poll(() => lost).toBe(1)
     await line.cut()
@@ -704,7 +704,7 @@ test('a note the server does not accept is kept and not sent again', async ({ pa
   await saved(page)
   let pushes = 0
   line.fromPage = m => {
-    if (!is(PUSH)(m)) return true
+    if (!is(PUSH, WRITTEN)(m)) return true
     pushes++
     const id = (m as Buffer).subarray(1, 17).toString('hex').replace(/(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-')
     line.socket!.send(JSON.stringify({ t: 'refused', id, op: 'push', reason: 'broken' }))
