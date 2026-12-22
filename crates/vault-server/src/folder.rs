@@ -362,6 +362,8 @@ impl Folder {
         let mut new = self.strangers(&docs);
         let by_key: HashMap<String, String> = new.iter().map(|p| (path_key(p), p.clone())).collect();
         let mut same_hash: HashMap<Hash, (Vec<&FolderDoc>, Vec<String>)> = HashMap::new();
+        let present = docs.iter().flat_map(|d| &d.disk).filter(|d| self.seen.contains_key(&d.path));
+        let taken: HashSet<String> = present.map(|d| path_key(&d.path)).collect();
 
         for doc in &docs {
             let Some(disk) = &doc.disk else { continue };
@@ -380,7 +382,7 @@ impl Folder {
                 None => same_hash.entry(disk.hash).or_default().0.push(doc),
             }
         }
-        for path in new {
+        for path in new.into_iter().filter(|p| !taken.contains(&path_key(p))) {
             if let Some(hash) = self.seen[&path].hash {
                 same_hash.entry(hash).or_default().1.push(path);
             }

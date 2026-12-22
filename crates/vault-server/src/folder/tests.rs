@@ -686,6 +686,16 @@ fn two_files_that_differ_only_in_case() {
     w.pass(5);
     w.expect(&[("A 2.md", "eins\n"), ("A.md", "zwei\n")]);
     w.expect_no_problem();
+
+    // A note's file moves to a name that differs only in case from another one. It keeps nothing from going on.
+    w.app_new("weg.md", "weg\n");
+    w.pass(1);
+    w.app_add(id, "app");
+    w.mv("A 2.md", "a.md");
+    w.rm("weg.md");
+    w.pass(5);
+    w.expect_problem("a.md");
+    assert_eq!(w.notes(), BTreeMap::from([("A 2.md", "eins\napp\n"), ("A.md", "zwei\n")].map(|(p, t)| (p.into(), t.into()))));
 }
 
 #[test]
@@ -1141,11 +1151,12 @@ impl Chaos {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let text = fs::read_to_string(&file).ok();
-        let same = path_key(&path) == path_key(&other);
+        // Only the spelling changes, unless case matters here and both files exist.
+        let respelled = path_key(&path) == path_key(&other) && fs::read_to_string(&target).ok() == text;
         match (self.rng.random_range(0..10), text) {
             (0, None) => fs::write(&file, self.line()).unwrap(),
             (0..=5, Some(text)) => fs::write(&file, self.edit(&text)).unwrap(),
-            (6..=7, Some(_)) if same || !target.exists() => fs::rename(&file, &target).unwrap(),
+            (6..=7, Some(_)) if respelled || !target.exists() => fs::rename(&file, &target).unwrap(),
             (8, Some(text)) => {
                 self.drop_lines(&text);
                 fs::remove_file(&file).unwrap();
