@@ -64,6 +64,9 @@ Binär: `Art (1 Byte) | Notiz-ID (16) | Zahl (8, big endian) | Nutzlast`
 | 18 ACK | Server → Gerät | dauerhaft gespeichert | Nummer aus PUSH | `seq` der Notiz (8 Byte) |
 | 19 UPDATE | Server → Gerät | Änderung von woanders | `seq` der Notiz | Yjs-Update |
 | 20 RESYNC | Server → Gerät | nicht gespeichert, mir fehlen Vorgänger | Nummer aus PUSH | Zustandsvektor des Servers |
+| 21 PART | beide | Anfang einer langen Nachricht | 0 | Stück der Nutzlast |
+
+Nutzlasten über 16 KB werden zerlegt: beliebig viele PART mit je höchstens 16 KB, danach die eigentliche Nachricht mit dem letzten Stück. Der Empfänger setzt die Stücke davor. Zwischen den Teilen kommt keine andere binäre Nachricht, JSON darf dazwischen stehen. Auf jedes PART antwortet der Server mit `pong`, und jede ankommende Nachricht gilt als Lebenszeichen. So bricht eine langsame Leitung nicht mitten in einer großen Notiz ab.
 
 JSON vom Gerät:
 
@@ -73,6 +76,8 @@ JSON vom Gerät:
 - `{"t":"delete","id"}`, `{"t":"restore","id"}`: nur mit Verbindung.
 - `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung. Eine gelöschte Notiz lebt dabei wieder auf.
 - `{"t":"ping"}`
+
+`rename`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Nur diese Antwort beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag.
 
 JSON vom Server:
 
