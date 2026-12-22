@@ -210,6 +210,33 @@ fn the_same_text_written_outside_and_inside_is_not_doubled_by_a_begun_write() {
     assert!(vault.end_write(id).is_err(), "nothing was begun");
 }
 
+/// Two older versions of the file, both still open in some program. Text goes in once, whatever has happened since.
+#[test]
+fn what_is_written_into_a_replaced_file_is_merged_like_an_old_device() {
+    let vault = Vault::new();
+    let id = vault.import("Tee.md", "eins\nzwei\n");
+    let mut bases = Vec::new();
+    for line in ["App 1", "App 2"] {
+        bases.push(vault.base(id).unwrap());
+        vault.device_adds(id, line);
+        let job = vault.next_write(id).unwrap().unwrap();
+        vault.begin_write(id, "Tee.md", &job).unwrap();
+        vault.end_write(id).unwrap();
+    }
+    let base = vault.late(id, &bases[0], &file("eins\nzwei\ndrei\n").0).unwrap();
+    vault.late(id, &base, &file("eins\nzwei\ndrei\nvier\n").0).unwrap();
+    vault.late(id, &bases[1], &file("null\neins\nzwei\nApp 1\n").0).unwrap();
+    let text = vault.text(id);
+    assert!(text.starts_with("null\neins\nzwei\n"), "{text:?}");
+    for line in ["null\n", "eins\n", "zwei\n", "drei\nvier\n", "App 1\n", "App 2\n"] {
+        assert_eq!(text.matches(line).count(), 1, "{line:?} in {text:?}");
+    }
+    // In the trash it comes back.
+    vault.wait(move |s| s.delete(id)).unwrap();
+    vault.late(id, &base, &file("eins\nzwei\ndrei\nfünf\n").0).unwrap();
+    assert!(!vault.doc(id).deleted && vault.text(id).contains("fünf\n"));
+}
+
 #[test]
 fn a_file_changed_only_in_its_line_endings_is_no_new_text() {
     let vault = Vault::new();

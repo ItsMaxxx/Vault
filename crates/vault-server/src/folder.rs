@@ -1,13 +1,14 @@
 //! The folder of Markdown files. Rules: docs/speichern-und-abgleich.md, "Markdown-Ordner".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirEntry, File};
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, ensure};
+use file_id::{FileId, get_file_id};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_md::file::{NotANote, TextFile};
@@ -62,6 +63,10 @@ pub trait FolderStore: Send {
     fn found(&self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome>;
     /// A note's file has new content. Brings a deleted note back.
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
+    /// The database state that the note's file belongs to; opaque to the folder.
+    fn base(&self, id: Uuid) -> Result<Vec<u8>>;
+    /// Someone wrote into a file after it was replaced. Changes the note like a change from this older state and returns the new state.
+    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>>;
     /// Someone else renamed a note's file. The note gets the new path.
     fn moved(&self, id: Uuid, path: &str) -> Result<Outcome>;
     /// Someone else deleted a note's file. Deletes the note, or only forgets the file if the note has changed since it was written.
@@ -93,6 +98,10 @@ const FULL_CHECK: u64 = 1800;
 const VANISH_WINDOW: u64 = 300;
 const VANISH_LIMIT: usize = 10;
 
+const TEMP: &str = ".vault/tmp";
+/// An hour of typing in a very large note would otherwise fill memory and disk with its older versions.
+const MAX_FORMER: usize = 50_000_000;
+
 const MAX_NOTE: u64 = 1_000_000;
 /// The server allows texts of 8 MB. With `\r\n` no file of ours is larger than this, so there is no need to load it.
 const MAX_READ: u64 = 20_000_000;
@@ -105,8 +114,17 @@ const NOT_UTF8: &str = "ist kein Text in UTF-8 und wird nicht abgeglichen";
 const MIXED_LINES: &str = "hat gemischte Zeilenenden und wird nicht abgeglichen";
 const SAME_NAME: &str = "wird nicht eingelesen, weil es schon eine Notiz mit diesem Namen gibt";
 
+/// What a file keeps when it is moved: its number on the disk and the time of its creation. The number alone is not enough, Linux gives
+/// that of a deleted file to the next new one.
+type Identity = (FileId, SystemTime);
+
+fn identity(path: &Path) -> Option<Identity> {
+    Some((get_file_id(path).ok()?, fs::metadata(path).ok()?.created().ok()?))
+}
+
 /// A `.md` file as the last round saw it.
 struct Seen {
+    identity: Option<Identity>,
     len: u64,
     modified: Option<SystemTime>,
     hash: Option<Hash>,
@@ -114,6 +132,20 @@ struct Seen {
     bad: Option<&'static str>,
     /// Two rounds in a row found the same content.
     settled: bool,
+}
+
+/// A file that we have replaced or deleted. A program that still has it open goes on writing into it.
+struct Former {
+    /// Its second name, in our folder.
+    name: String,
+    id: Uuid,
+    path: String,
+    /// The content we know and the database state it belongs to.
+    hash: Hash,
+    base: Vec<u8>,
+    seen: Option<Seen>,
+    /// The round in which we stop looking at it.
+    until: u64,
 }
 
 enum Place {
@@ -135,6 +167,10 @@ pub struct Folder {
     held: HashSet<String>,
     /// For how many rounds a note's file has been missing.
     missing: HashMap<Uuid, u32>,
+    /// The files of the notes, to find them again when they are moved.
+    identities: HashMap<Uuid, Identity>,
+    /// The oldest first.
+    former: Vec<Former>,
     /// The rounds in which files vanished, one entry per file.
     vanished: Vec<u64>,
     problems: BTreeSet<String>,
@@ -154,6 +190,8 @@ impl Folder {
             blocked: HashMap::new(),
             held: HashSet::new(),
             missing: HashMap::new(),
+            identities: HashMap::new(),
+            former: Vec::new(),
             vanished: Vec::new(),
             problems: BTreeSet::new(),
             told: None,
@@ -177,10 +215,19 @@ impl Folder {
                 let _ = self.store.problems(vec!["Der Notizordner lässt sich gerade nicht abgleichen.".into()]);
             }
             if stop.recv_timeout(ROUND.max(start.elapsed())) != Err(RecvTimeoutError::Timeout) {
-                let _ = self.pass();
+                let _ = self.last_round();
                 return;
             }
         }
+    }
+
+    /// Only writes. So soon after the round before nobody can tell whether a file has settled or is gone for good.
+    fn last_round(&mut self) -> Result<()> {
+        if self.is_ours() {
+            self.settle_writes()?;
+            self.write_notes()?;
+        }
+        Ok(())
     }
 
     pub fn pass(&mut self) -> Result<()> {
@@ -196,6 +243,7 @@ impl Folder {
             self.scan()?;
             self.follow_files()?;
             let all_in = self.read_files(first_import)?;
+            self.read_former_files();
             self.handle_missing(all_in)?;
             self.write_notes()?;
         } else {
@@ -212,6 +260,7 @@ impl Folder {
     fn is_ours(&self) -> bool {
         let dir = self.root.join(".vault");
         fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(dir.join("id")).is_ok_and(|m| m.is_file())
             && fs::read_to_string(dir.join("id")).is_ok_and(|id| id.trim() == self.vault.to_string())
     }
 
@@ -225,7 +274,7 @@ impl Folder {
     }
 
     fn temp(&self, id: Uuid) -> PathBuf {
-        self.root.join(".vault/tmp").join(id.to_string())
+        self.root.join(TEMP).join(id.to_string())
     }
 
     /// The link or unreadable folder that hides this path.
@@ -238,27 +287,27 @@ impl Folder {
     // ---- unfinished writes
 
     fn settle_writes(&mut self) -> Result<()> {
-        let dir = self.root.join(".vault/tmp");
+        let dir = self.root.join(TEMP);
         real_dir(&dir)?;
-        let mut undecided = HashSet::new();
+        let mut needed: HashSet<String> = self.former.iter().map(|f| f.name.clone()).collect();
         for doc in self.store.docs()? {
             let Some(writing) = doc.writing else { continue };
-            // The database comes first: a missing temporary file means that the write succeeded.
-            let settled = match self.temp(doc.id).try_exists() {
-                Ok(true) => self.store.abort_write(doc.id),
-                Ok(false) => self.store.end_write(doc.id),
-                Err(e) => Err(e.into()),
-            };
+            // That the temporary file is missing proves nothing while the old file is still there.
+            let settled = (|| {
+                let written = !self.temp(doc.id).try_exists()? && !self.untouched(&writing.path, doc.disk.as_ref())?;
+                // The database comes first, only then the temporary file goes.
+                if written { self.store.end_write(doc.id) } else { self.store.abort_write(doc.id) }
+            })();
             if settled.is_err() {
                 self.problem(&writing.path, NOT_SAVED);
                 self.held.extend([&writing.path, &doc.path].map(|p| path_key(p)));
                 self.held.extend(doc.disk.map(|d| path_key(&d.path)));
-                undecided.insert(doc.id.to_string());
+                needed.insert(doc.id.to_string());
             }
         }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            if !entry.file_name().to_str().is_some_and(|name| undecided.contains(name)) && fs::remove_file(entry.path()).is_ok() {
+            if !entry.file_name().to_str().is_some_and(|name| needed.contains(name)) && fs::remove_file(entry.path()).is_ok() {
                 step();
             }
         }
@@ -269,7 +318,6 @@ impl Folder {
 
     fn scan(&mut self) -> Result<()> {
         let mut before = std::mem::take(&mut self.seen);
-        let full = self.rounds.is_multiple_of(FULL_CHECK);
         self.blocked.clear();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
@@ -296,7 +344,7 @@ impl Folder {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => dirs.push(path),
                     Ok(kind) if kind.is_file() && name.ends_with(".md") => {
-                        let seen = self.look(&path, &entry, before.remove(&path), full);
+                        let seen = self.look(&path, entry.metadata(), before.remove(&path));
                         self.seen.insert(path, seen);
                     }
                     Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {}
@@ -309,25 +357,30 @@ impl Folder {
         Ok(())
     }
 
-    fn look(&self, path: &str, entry: &DirEntry, before: Option<Seen>, full: bool) -> Seen {
-        let meta = entry.metadata();
+    fn look(&self, path: &str, meta: io::Result<Metadata>, before: Option<Seen>) -> Seen {
+        let full = self.rounds.is_multiple_of(FULL_CHECK);
         let len = meta.as_ref().map_or(0, |m| m.len());
         let modified = meta.and_then(|m| m.modified()).ok();
         let before = before.filter(|b| b.len == len && b.modified == modified);
         let (hash, bad) = match before {
             Some(before) if before.settled && !full => return before,
-            _ if len > MAX_READ => (None, Some(TOO_LARGE)),
             _ => match self.read(path) {
-                Ok((hash, file)) => (Some(hash), file.err()),
+                Ok((hash, file)) => (hash, file.err()),
                 Err(_) => (None, Some(UNREADABLE)),
             },
         };
         let settled = bad != Some(UNREADABLE) && before.is_some_and(|b| b.hash == hash);
-        Seen { len, modified, hash, bad, settled }
+        Seen { identity: identity(&self.root.join(path)), len, modified, hash, bad, settled }
     }
 
-    fn read(&self, path: &str) -> io::Result<(Hash, Result<TextFile, &'static str>)> {
-        let bytes = fs::read(self.root.join(path))?;
+    /// A huge file is not loaded and has no hash.
+    fn read(&self, path: &str) -> io::Result<(Option<Hash>, Result<TextFile, &'static str>)> {
+        let mut file = File::open(self.root.join(path))?;
+        if file.metadata()?.len() > MAX_READ {
+            return Ok((None, Err(TOO_LARGE)));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         let file = if bytes.len() as u64 > MAX_NOTE {
             Err(TOO_LARGE)
         } else {
@@ -336,7 +389,7 @@ impl Folder {
                 NotANote::MixedLineEndings => MIXED_LINES,
             })
         };
-        Ok((Sha256::digest(&bytes).into(), file))
+        Ok((Some(Sha256::digest(&bytes).into()), file))
     }
 
     /// The content of a file that has settled, unless it has changed again just now.
@@ -347,7 +400,7 @@ impl Folder {
             return None;
         }
         let (hash, file) = self.read(path).ok()?;
-        (Some(hash) == seen.hash).then_some((file.ok()?, hash))
+        (hash == seen.hash).then_some((file.ok()?, hash?))
     }
 
     /// Files that belong to no note.
@@ -358,40 +411,57 @@ impl Folder {
 
     /// Finds the files of notes that are no longer where they were.
     fn follow_files(&mut self) -> Result<()> {
-        let docs = self.notes()?;
+        let mut docs = self.notes()?;
+        docs.sort_by(|a, b| a.path.cmp(&b.path));
         let mut new = self.strangers(&docs);
         let by_key: HashMap<String, String> = new.iter().map(|p| (path_key(p), p.clone())).collect();
-        let mut same_hash: HashMap<Hash, (Vec<&FolderDoc>, Vec<String>)> = HashMap::new();
         let present = docs.iter().flat_map(|d| &d.disk).filter(|d| self.seen.contains_key(&d.path));
         let taken: HashSet<String> = present.map(|d| path_key(&d.path)).collect();
+        let free = |path: &&String| !taken.contains(&path_key(path));
+        let by_identity: HashMap<Identity, String> =
+            new.iter().filter(free).filter_map(|p| Some((self.seen[p].identity?, p.clone()))).collect();
+        type SameContent<'a> = (Vec<(&'a FolderDoc, &'a OnDisk)>, Vec<String>);
+        let mut same_hash: HashMap<Hash, SameContent> = HashMap::new();
 
         for doc in &docs {
             let Some(disk) = &doc.disk else { continue };
             if self.seen.contains_key(&disk.path) || self.blocker(&disk.path).is_some() {
                 continue;
             }
+            let same_file = self.identities.get(&doc.id).and_then(|i| by_identity.get(i));
             // Either only its spelling is different, or we were stopped right after renaming it.
             let respelled = by_key.get(&path_key(&disk.path));
             let renamed_by_us = || by_key.get(&path_key(&doc.path)).filter(|_| !doc.deleted);
-            match respelled.or_else(renamed_by_us).filter(|p| new.contains(*p)).cloned() {
+            match same_file.or(respelled).or_else(renamed_by_us).filter(|p| new.contains(*p)).cloned() {
                 Some(path) => {
                     self.follow(doc, disk, &path);
                     new.remove(&path);
                 }
-                None => same_hash.entry(disk.hash).or_default().0.push(doc),
+                None => same_hash.entry(disk.hash).or_default().0.push((doc, disk)),
             }
         }
-        for path in new.into_iter().filter(|p| !taken.contains(&path_key(p))) {
-            if let Some(hash) = self.seen[&path].hash {
-                same_hash.entry(hash).or_default().1.push(path);
+        for path in new.iter().filter(free) {
+            let seen = &self.seen[path];
+            // That two files are empty does not make them the same.
+            if let Some(hash) = seen.hash.filter(|_| seen.len > 0) {
+                same_hash.entry(hash).or_default().1.push(path.clone());
             }
         }
-        for (docs, paths) in same_hash.values() {
-            if let ([doc], [path]) = (&docs[..], &paths[..])
-                && let Some(disk) = &doc.disk
-                && self.seen[path].settled
-            {
-                self.follow(doc, disk, path);
+        for (mut docs, mut paths) in same_hash.into_values() {
+            let name = |path: &str| path_key(path.rsplit('/').next().unwrap_or(path));
+            let mut pairs = Vec::new();
+            docs.retain(|(doc, disk)| {
+                let same_name = paths.iter().position(|p| name(p) == name(&disk.path));
+                pairs.extend(same_name.map(|at| (*doc, *disk, paths.remove(at))));
+                same_name.is_none()
+            });
+            if let ([(doc, disk)], [path]) = (&docs[..], &paths[..]) {
+                pairs.push((doc, disk, path.clone()));
+            }
+            for (doc, disk, path) in pairs {
+                if self.seen[&path].settled {
+                    self.follow(doc, disk, &path);
+                }
             }
         }
         Ok(())
@@ -447,11 +517,41 @@ impl Folder {
         Ok(all_in)
     }
 
+    /// Takes in what was written into files after we had replaced them.
+    fn read_former_files(&mut self) {
+        while self.former.iter().map(|f| f.base.len()).sum::<usize>() > MAX_FORMER {
+            self.former.remove(0);
+        }
+        for mut former in std::mem::take(&mut self.former) {
+            let path = format!("{TEMP}/{}", former.name);
+            let Ok(meta) = fs::symlink_metadata(self.root.join(&path)) else { continue };
+            let seen = self.look(&path, Ok(meta), former.seen.take());
+            if seen.hash != Some(former.hash) {
+                if let Some(why) = seen.bad {
+                    self.problem(&former.path, why);
+                } else if seen.settled
+                    && let Ok((Some(hash), Ok(file))) = self.read(&path)
+                    && seen.hash == Some(hash)
+                {
+                    match self.store.late(former.id, &former.base, &file) {
+                        Ok(base) => (former.base, former.hash, former.until) = (base, hash, self.rounds + FULL_CHECK),
+                        Err(_) => self.problem(&former.path, NOT_SAVED),
+                    }
+                }
+            }
+            former.seen = Some(seen);
+            if self.rounds < former.until {
+                self.former.push(former);
+            }
+        }
+    }
+
     fn handle_missing(&mut self, all_in: bool) -> Result<()> {
         let before = std::mem::take(&mut self.missing);
         let mut gone = Vec::new();
         for doc in self.notes()? {
             let Some(disk) = &doc.disk else { continue };
+            self.identities.extend(self.seen.get(&disk.path).and_then(|s| s.identity).map(|i| (doc.id, i)));
             if let Some(blocker) = self.blocker(&disk.path) {
                 self.problem(&blocker, UNREADABLE);
             } else if !self.seen.contains_key(&disk.path) {
@@ -503,12 +603,26 @@ impl Folder {
         Ok(())
     }
 
-    fn delete_file(&self, doc: &FolderDoc) -> Result<()> {
+    /// Gives a file a second name before we replace or delete it. Where that is not possible, it has to go without.
+    fn set_aside(&self, doc: &FolderDoc, disk: &OnDisk) -> Result<Option<Former>> {
+        let name = format!("{}-{}", doc.id, self.rounds);
+        let base = self.store.base(doc.id)?;
+        if fs::hard_link(self.root.join(&disk.path), self.root.join(TEMP).join(&name)).is_err() {
+            return Ok(None);
+        }
+        step();
+        let (path, hash, until) = (doc.path.clone(), disk.hash, self.rounds + FULL_CHECK);
+        Ok(Some(Former { name, id: doc.id, path, hash, base, seen: None, until }))
+    }
+
+    fn delete_file(&mut self, doc: &FolderDoc) -> Result<()> {
         if let Some(disk) = &doc.disk
             && self.intact(disk)?
         {
             let file = self.root.join(&disk.path);
+            let former = self.set_aside(doc, disk)?;
             fs::remove_file(&file)?;
+            self.former.extend(former);
             step();
             sync_parent(&file)?;
             self.store.forget_file(doc.id)?;
@@ -516,7 +630,7 @@ impl Folder {
         Ok(())
     }
 
-    fn write_note(&self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<()> {
+    fn write_note(&mut self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<()> {
         let target = self.root.join(&doc.path);
         let mut disk = doc.disk.clone();
         if disk.as_ref().is_none_or(|d| d.path != doc.path) {
@@ -540,34 +654,51 @@ impl Folder {
             }
         }
         // Asked twice: here to avoid pointless writes, below because writing takes time.
-        let fits = || match &disk {
-            Some(disk) => self.intact(disk),
-            None => Ok(!exists(&target)?),
-        };
-        if !fits()? {
+        if !self.untouched(&doc.path, disk.as_ref())? {
             return Ok(());
         }
         let Some(job) = self.store.next_write(doc.id)? else { return Ok(()) };
         let temp = self.temp(doc.id);
         write_synced(&temp, &job.bytes)?;
+        #[cfg(windows)]
+        if disk.is_some() {
+            use std::os::windows::fs::FileTimesExt;
+            let created = fs::metadata(&target)?.created()?;
+            File::options().write(true).open(&temp)?.set_times(fs::FileTimes::new().set_created(created))?;
+        }
         self.store.begin_write(doc.id, &doc.path, &job)?;
-        let renamed = fits().and_then(|fits| if fits { fs::rename(&temp, &target).map(|()| true) } else { Ok(false) });
+        let mut former = None;
+        let renamed = (|| {
+            let untouched = self.untouched(&doc.path, disk.as_ref())?;
+            if untouched {
+                former = disk.as_ref().map_or(Ok(None), |disk| self.set_aside(doc, disk))?;
+                fs::rename(&temp, &target)?;
+            }
+            anyhow::Ok(untouched)
+        })();
         if !matches!(renamed, Ok(true)) {
-            // The next round removes the temporary file.
+            // The next round removes the temporary file and the second name.
             self.store.abort_write(doc.id)?;
             renamed?;
             return Ok(());
         }
+        self.former.extend(former);
+        self.identities.extend(identity(&target).map(|i| (doc.id, i)));
         step();
         sync_parent(&temp)?;
         sync_parent(&target)?;
         self.store.end_write(doc.id)
     }
 
+    /// Whether nobody else has been at a note's path since we last looked.
+    fn untouched(&self, path: &str, disk: Option<&OnDisk>) -> io::Result<bool> {
+        disk.map_or_else(|| Ok(!exists(&self.root.join(path))?), |disk| self.intact(disk))
+    }
+
     /// Whether the file still is what we last knew.
     fn intact(&self, disk: &OnDisk) -> io::Result<bool> {
         match self.read(&disk.path) {
-            Ok((hash, _)) => Ok(hash == disk.hash),
+            Ok((hash, _)) => Ok(hash == Some(disk.hash)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -658,8 +789,12 @@ fn real_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Replaces what is there. Never writes through a link.
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
+    if exists(path)? {
+        fs::remove_file(path)?;
+    }
+    let mut file = File::create_new(path)?;
     step();
     file.write_all(bytes)?;
     file.sync_all()?;

@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws"] }
+file-id = "0.2"
 rusqlite = { version = "0.44", features = ["bundled", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

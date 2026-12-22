@@ -605,19 +605,28 @@ impl Store {
     }
 
     fn changed(&mut self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
-        let mut row = self.settled_row(id)?;
-        let disk = "SELECT disk_path, disk_seq, disk_state FROM docs WHERE id = ? AND disk_path IS NOT NULL";
-        let (path, seq, state): (String, Option<i64>, Vec<u8>) =
-            self.db.query_row(disk, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let folder = Note::load(&state)?;
-        let update = folder.edit(&file.text);
+        self.settled_row(id)?;
+        let disk = "SELECT disk_path, disk_seq FROM docs WHERE id = ? AND disk_path IS NOT NULL";
+        let (path, seq): (String, Option<i64>) = self.db.query_row(disk, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         self.db.execute("UPDATE docs SET bom = ?, crlf = ? WHERE id = ?", params![file.bom, file.crlf, id])?;
-        self.set_disk(id, &path, hash, seq, &folder.state())?;
+        let state = self.late(id, &self.base(id)?, file)?;
+        self.set_disk(id, &path, hash, seq, &state)
+    }
+
+    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
+        Ok(self.db.query_row("SELECT disk_state FROM docs WHERE id = ?", [id], |r| r.get(0))?)
+    }
+
+    fn late(&mut self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
+        let mut row = self.row(id)?.context("a note is missing")?;
+        let folder = Note::load(base)?;
+        let update = folder.edit(&file.text);
         if row.deleted {
             self.revive(&row)?;
-            row = self.settled_row(id)?;
+            row = self.row(id)?.context("a note is missing")?;
         }
-        self.merge(&row, "outside", update)
+        self.merge(&row, "outside", update)?;
+        Ok(folder.state())
     }
 
     fn moved(&mut self, id: Uuid, path: &str) -> Result<Outcome> {
@@ -719,6 +728,13 @@ impl FolderStore for Handle {
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
         let file = file.clone();
         self.wait(move |s| s.changed(id, &file, hash))
+    }
+    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
+        self.wait(move |s| s.base(id))
+    }
+    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
+        let (base, file) = (base.to_owned(), file.clone());
+        self.wait(move |s| s.late(id, &base, &file))
     }
     fn moved(&self, id: Uuid, path: &str) -> Result<Outcome> {
         let path = path.to_owned();

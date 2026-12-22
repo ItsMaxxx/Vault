@@ -225,6 +225,18 @@ impl FolderStore for Store {
         })
     }
 
+    fn base(&self, id: Uuid) -> Result<Vec<u8>> {
+        Ok(lock(&self.0).docs[&id].disk.as_ref().unwrap().file.encode())
+    }
+
+    fn late(&self, id: Uuid, base: &[u8], file: &TextFile) -> Result<Vec<u8>> {
+        self.commit(|db| {
+            let text = merge(&TextFile::decode(base).unwrap().text, &db.docs[&id].file.text, &file.text);
+            db.edit(id, text);
+            Ok(file.encode())
+        })
+    }
+
     fn moved(&self, id: Uuid, path: &str) -> Result<Outcome> {
         self.commit(|db| {
             if db.make_room(path, Some(id)) == Outcome::Taken {
@@ -495,13 +507,55 @@ fn a_moved_file_keeps_its_note() {
     assert_eq!(w.id("Unter/c.md"), id);
 }
 
+/// Renamed and edited within two rounds, in both orders, while somebody writes in the app.
 #[test]
-fn a_moved_file_with_a_twin_is_not_guessed() {
-    let mut w = World::new(&[("a.md", "gleich\n"), ("b.md", "gleich\n")]);
-    w.mv("a.md", "c.md");
-    w.mv("b.md", "d.md");
+fn a_file_moved_and_edited_keeps_its_note() {
+    for edit_first in [true, false] {
+        let mut w = World::new(&[("a.md", "eins\n")]);
+        let id = w.id("a.md");
+        w.app_add(id, "app");
+        w.pass(1);
+        if edit_first {
+            w.put("a.md", "eins\napp\naussen\n");
+            w.pass(1);
+        }
+        w.mv("a.md", "b.md");
+        if !edit_first {
+            w.pass(1);
+            w.put("b.md", "eins\napp\naussen\n");
+        }
+        w.app_add(id, "zuletzt");
+        w.pass(5);
+        w.expect(&[("b.md", "eins\napp\nzuletzt\naussen\n")]);
+        assert_eq!(w.id("b.md"), id);
+    }
+}
+
+#[test]
+fn a_renamed_folder_keeps_its_empty_notes() {
+    let names: Vec<String> = (0..12).map(|n| format!("Tage/{n}.md")).collect();
+    let mut w = World::new(&names.iter().map(|n| (n.as_str(), "")).collect::<Vec<_>>());
+    let ids: Vec<Uuid> = names.iter().map(|n| w.id(n)).collect();
+    w.mv("Tage", "Tagebuch");
+    w.pass(3);
+    let moved: Vec<String> = (0..12).map(|n| format!("Tagebuch/{n}.md")).collect();
+    w.expect(&moved.iter().map(|n| (n.as_str(), "")).collect::<Vec<_>>());
+    assert_eq!(moved.iter().map(|n| w.id(n)).collect::<Vec<_>>(), ids);
+}
+
+/// Another program may move files by copying them. Then only their content and name tell which is which.
+#[test]
+fn copied_files_are_recognised_by_content_and_name() {
+    let mut w = World::new(&[("Alt/a.md", "gleich\n"), ("Alt/b.md", "gleich\n"), ("Alt/c.md", "gleich\n"), ("leer.md", "")]);
+    let ids = ["Alt/a.md", "Alt/b.md", "Alt/c.md", "leer.md"].map(|p| w.id(p));
+    for (from, to) in [("Alt/a.md", "Neu/a.md"), ("Alt/b.md", "Neu/b.md"), ("Alt/c.md", "Neu/d.md"), ("leer.md", "auch leer.md")] {
+        w.put(to, fs::read(w.file(from)).unwrap());
+        w.rm(from);
+    }
     w.pass(4);
-    w.expect(&[("c.md", "gleich\n"), ("d.md", "gleich\n")]);
+    w.expect(&[("Neu/a.md", "gleich\n"), ("Neu/b.md", "gleich\n"), ("Neu/d.md", "gleich\n"), ("auch leer.md", "")]);
+    assert_eq!(["Neu/a.md", "Neu/b.md", "Neu/d.md"].map(|p| w.id(p)), ids[..3]);
+    assert_ne!(w.id("auch leer.md"), ids[3], "one empty note is not the other");
 }
 
 #[test]
@@ -604,6 +658,22 @@ fn a_large_note_of_our_own_is_no_problem() {
     w.pass(3);
     w.expect(&[("a.md", &text)]);
     w.expect_no_problem();
+    w.app_add(w.id("a.md"), "app");
+    w.pass(3);
+    w.expect_no_problem();
+}
+
+#[test]
+fn a_huge_file_is_not_loaded() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let id = w.id("a.md");
+    File::create(w.file("a.md")).unwrap().set_len(MAX_READ + 1).unwrap();
+    assert!(matches!(w.folder.as_ref().unwrap().read("a.md"), Ok((None, Err(TOO_LARGE)))));
+    w.db().rename(id, "b.md");
+    w.app_add(id, "app");
+    w.pass(3);
+    w.expect_problem("„b.md“");
+    assert_eq!(fs::metadata(w.file("b.md")).unwrap().len(), MAX_READ + 1);
 }
 
 // ---- writing
@@ -618,6 +688,60 @@ fn the_folder_follows_the_app() {
     w.db().delete(b);
     w.pass(1);
     w.expect(&[("Neu/c.md", "drei\n"), ("Unter/a.md", "eins\napp\n")]);
+}
+
+/// It keeps the file open and pauses, and meanwhile the note is changed in the app.
+#[test]
+fn a_program_that_still_writes_into_a_replaced_file_loses_nothing() {
+    let mut w = World::new(&[("a.md", "alt\n"), ("b.md", "Start\n")]);
+    let (a, b) = (w.id("a.md"), w.id("b.md"));
+    let mut report = File::create(w.file("a.md")).unwrap();
+    let mut log = File::options().append(true).open(w.file("b.md")).unwrap();
+    report.write_all(b"eins\n").unwrap();
+    for n in 0..4 {
+        log.write_all(format!("Zeile {n}\n").as_bytes()).unwrap();
+        w.pass(3);
+        w.app_add(a, &format!("app {n}"));
+        w.app_add(b, &format!("app {n}"));
+        w.pass(1);
+    }
+    report.write_all(b"zwei\n").unwrap();
+    drop((report, log));
+    w.pass(4);
+    let sorted = |text: &str| Vec::from_iter(BTreeSet::from_iter(text.lines().map(str::to_owned)));
+    let notes = w.notes();
+    assert_eq!(notes, w.files());
+    assert_eq!(sorted(&notes["a.md"]), ["app 0", "app 1", "app 2", "app 3", "eins", "zwei"]);
+    assert_eq!(sorted(&notes["b.md"]), ["Start", "Zeile 0", "Zeile 1", "Zeile 2", "Zeile 3", "app 0", "app 1", "app 2", "app 3"]);
+    w.expect_calm();
+    w.pass(FULL_CHECK as usize + 1);
+    assert_eq!(fs::read_dir(w.file(".vault/tmp")).unwrap().count(), 0, "after an hour nobody needs the old files");
+}
+
+#[test]
+fn a_note_deleted_while_a_program_writes_into_its_file_comes_back() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let id = w.id("a.md");
+    let mut log = File::options().append(true).open(w.file("a.md")).unwrap();
+    w.db().delete(id);
+    w.pass(1);
+    log.write_all(b"zwei\n").unwrap();
+    drop(log);
+    w.pass(3);
+    w.expect(&[("a.md", "eins\nzwei\n")]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_keeps_its_creation_date() {
+    use std::os::windows::fs::FileTimesExt;
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    File::options().write(true).open(w.file("a.md")).unwrap().set_times(fs::FileTimes::new().set_created(long_ago)).unwrap();
+    w.app_add(w.id("a.md"), "app");
+    w.pass(2);
+    w.expect(&[("a.md", "eins\napp\n")]);
+    assert_eq!(fs::metadata(w.file("a.md")).unwrap().created().unwrap(), long_ago);
 }
 
 #[test]
@@ -771,6 +895,23 @@ fn a_missing_or_foreign_id_stops_everything() {
     w.expect_no_problem();
 }
 
+/// A folder from someone else may hold links.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_id_is_replaced() {
+    let outside = TempDir::new().unwrap();
+    let foreign = outside.path().join("fremd.txt");
+    fs::write(&foreign, "fremd").unwrap();
+    let mut w =
+        World { dir: TempDir::new().unwrap(), db: Arc::new(Mutex::new(Db { vault: Uuid::now_v7(), ..Db::default() })), folder: None };
+    fs::create_dir(w.file(".vault")).unwrap();
+    link(&foreign, &w.file(".vault/id"));
+    w.start();
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "fremd");
+    w.pass(1);
+    w.expect_no_problem();
+}
+
 #[test]
 fn an_empty_database_needs_an_existing_folder() {
     let db = Arc::new(Mutex::new(Db::default()));
@@ -913,6 +1054,25 @@ fn run_does_a_last_round() {
     assert_eq!(w.files().len(), 1);
 }
 
+/// A program saves by deleting and creating the file, and just then the server is stopped.
+#[test]
+fn stopping_does_not_shorten_the_wait_before_a_deletion() {
+    let mut w = World::new(&[("a.md", "eins\n")]);
+    let id = w.id("a.md");
+    w.rm("a.md");
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let folder = w.folder.take().unwrap();
+    let thread = std::thread::spawn(move || folder.run(stopped));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(stop);
+    thread.join().unwrap();
+    w.put("a.md", "eins\nzwei\n");
+    w.start();
+    w.pass(3);
+    w.expect(&[("a.md", "eins\nzwei\n")]);
+    assert_eq!(w.id("a.md"), id);
+}
+
 // ---- crashes
 
 /// Stops the program after every single step of the work that `change` causes, and once more during the restart.
@@ -965,7 +1125,8 @@ fn crash_everywhere(name: &str, change: impl Fn(&World), path: Option<&str>, lin
                     assert_eq!(found, expected, "{case}");
                     assert_eq!(w.id(path.unwrap()), id, "{case}");
                 }
-                assert_eq!(fs::read_dir(w.file(".vault/tmp")).unwrap().count(), 0, "{case}");
+                let former = w.folder.as_ref().unwrap().former.len();
+                assert_eq!(fs::read_dir(w.file(".vault/tmp")).unwrap().count(), former, "{case}");
                 w.expect_calm();
             }
         }
@@ -1010,6 +1171,27 @@ fn crashes_while_renaming_and_deleting() {
     crash_everywhere("delete", delete, None, &[]);
 }
 
+/// Someone may have emptied our folder, or the disk forgot the rename when the power failed.
+#[test]
+fn a_missing_temporary_file_does_not_prove_the_write() {
+    for new in [false, true] {
+        let mut w = World::new(&[("a.md", "eins\n")]);
+        let id = if new { w.app_new("b.md", "zwei\n") } else { w.id("a.md") };
+        if !new {
+            w.app_add(id, "app");
+        }
+        // After writing the temporary file and noting it.
+        crash_after(3);
+        assert!(!survives(|| w.pass(1)));
+        HOOK.set(None);
+        assert!(w.db().docs[&id].writing.is_some());
+        fs::remove_dir_all(w.file(".vault/tmp")).unwrap();
+        w.start();
+        w.pass(3);
+        w.expect(if new { &[("a.md", "eins\n"), ("b.md", "zwei\n")] } else { &[("a.md", "eins\napp\n")] });
+    }
+}
+
 /// The file changes after we have looked at it and before it would be replaced.
 #[test]
 fn an_edit_during_the_write_is_kept() {
@@ -1043,7 +1225,8 @@ fn an_edit_during_the_write_is_kept() {
 /// The same without a crash: the write must notice it.
 #[test]
 fn an_edit_between_check_and_write_is_kept() {
-    for step in 1..=3 {
+    // In the last step the old file has already been put aside, and the edit goes into it.
+    for step in 1..=4 {
         let mut w = World::new(&[("a.md", "eins\n")]);
         let id = w.id("a.md");
         w.app_add(id, "app");
@@ -1056,8 +1239,8 @@ fn an_edit_between_check_and_write_is_kept() {
         })));
         w.pass(1);
         HOOK.set(None);
-        assert_eq!(fs::read_to_string(w.file("a.md")).unwrap(), "eins\naussen\n");
-        w.pass(3);
+        assert_eq!(fs::read_to_string(w.file("a.md")).unwrap(), if step < 4 { "eins\naussen\n" } else { "eins\napp\n" });
+        w.pass(4);
         w.expect(&[("a.md", "eins\napp\naussen\n")]);
     }
 }
@@ -1218,6 +1401,11 @@ fn after_any_chaos_folder_and_notes_agree() {
             let alive = survives(|| w.pass(1));
             HOOK.set(None);
             if !alive {
+                // The list of replaced files is only in memory, so what was just written into one of them is lost.
+                for former in &w.folder.as_ref().unwrap().former {
+                    let text = fs::read_to_string(w.file(TEMP).join(&former.name)).unwrap_or_default();
+                    chaos.borrow_mut().drop_lines(&text);
+                }
                 w.start();
             }
         }
