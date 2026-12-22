@@ -1,0 +1,57 @@
+import { expect, test } from '@playwright/test'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
+
+// Copies of the start scripts, beside programs that build nothing. There is no server to start, so they end after copying.
+let dir = ''
+const env: Record<string, string> = {}
+
+test.beforeEach(({}, info) => {
+  test.skip(info.project.name !== 'desktop', 'no browser is involved')
+  dir = mkdtempSync(join(tmpdir(), 'vault-start-'))
+  for (const name of ['web', 'tools']) mkdirSync(join(dir, name))
+  for (const name of ['Start.cmd', 'start.mjs']) copyFileSync(join('..', name), join(dir, name))
+  for (const name of ['npm', 'cargo']) {
+    writeFileSync(join(dir, 'tools', `${name}.cmd`), '@exit /b 0\r\n')
+    writeFileSync(join(dir, 'tools', name), '#!/bin/sh\n', { mode: 0o755 })
+  }
+  for (const [name, value] of Object.entries(process.env)) if (name.toUpperCase() !== 'PATH') env[name] = value!
+  env.PATH = [join(dir, 'tools'), dirname(process.execPath), join(process.env.SystemRoot ?? '', 'System32'), '/usr/bin', '/bin'].join(delimiter)
+  // A Vault that is running on this computer has nothing to do with it.
+  env.NODE_OPTIONS = '--import=data:text/javascript,globalThis.fetch=()=>Promise.reject()'
+})
+test.afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }) })
+
+function folder(path: string, note: string) {
+  mkdirSync(join(dir, path), { recursive: true })
+  writeFileSync(join(dir, path, `${note}.md`), 'erfunden\n')
+  return join(dir, path)
+}
+/** The notes in every copy. */
+const copies = () => Object.fromEntries(readdirSync(join(dir, 'daten/kopien')).map(name => [name, readdirSync(join(dir, 'daten/kopien', name, 'notizen'))]))
+
+test('folders with the same name get copies of their own', () => {
+  const start = (path: string) => spawnSync(process.execPath, [join(dir, 'start.mjs'), path], { env })
+  const [work, home] = [folder('Arbeit/Notizen', 'Plan'), folder('Privat/Notizen', 'Tagebuch')]
+  start(work)
+  start(home)
+  writeFileSync(join(dir, 'daten/kopien/Notizen/notizen/Neu.md'), 'in Vault geschrieben\n')
+  start(work)
+  start(home)
+  expect(copies()).toEqual({ Notizen: ['Neu.md', 'Plan.md'], 'Notizen 2': ['Tagebuch.md'] })
+})
+
+test('a folder dropped on Start.cmd may have any name', () => {
+  test.skip(process.platform !== 'win32', 'Start.cmd is for Windows')
+  // As the Explorer does it: quotes only if there is a space.
+  const drop = (path: string) => spawnSync('cmd.exe', ['/c', `""${join(dir, 'Start.cmd')}" ${path.includes(' ') ? `"${path}"` : path}"`],
+    { env, input: '', encoding: 'utf8', windowsVerbatimArguments: true }).stdout
+  const names = ['Notizen', 'Meine Notizen', 'Notizen&ver', 'Öl^b(c)', '100%PATH%', 'Hallo!Du!', 'Tee & (Kaffee) ^ 5% !x!']
+  for (const name of names) expect(drop(folder(name, name))).not.toContain('Microsoft Windows')
+  expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))
+  // A double click opens the example notes and copies nothing.
+  drop('')
+  expect(copies()).toEqual(Object.fromEntries(names.map(name => [name, [`${name}.md`]])))
+})

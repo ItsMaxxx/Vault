@@ -1,6 +1,6 @@
 // Started by Start.cmd: builds Vault, starts it and opens the browser. With a folder: works on a copy of it, only on this PC.
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, lstatSync, renameSync, rmSync, statSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
@@ -18,10 +18,17 @@ function build(command, dir, what) {
   }
 }
 
-/** The copy stays: it holds what was edited in Vault. */
+/** The copy stays: it holds what was edited in Vault. Beside it is written where it comes from, because many folders have the same name. */
 function copyOnce(folder) {
   if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) stop('Bitte einen Ordner auf Start.cmd ziehen, keine Datei.')
-  const dir = join(root, 'daten', 'kopien', basename(folder) || 'Laufwerk')
+  let dir, source
+  for (let n = 1; ; n++) {
+    dir = join(root, 'daten', 'kopien', (basename(folder) || 'Laufwerk') + (n > 1 ? ` ${n}` : ''))
+    source = join(dir, 'quelle.txt')
+    if (!existsSync(dir) || existsSync(source) && readFileSync(source, 'utf8') === folder) break
+  }
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(source, folder)
   const notes = join(dir, 'notizen')
   if (existsSync(notes)) {
     say(`Von diesem Ordner gibt es schon eine Kopie, sie wird weiter benutzt:\n  ${notes}`)
@@ -40,7 +47,9 @@ function copyOnce(folder) {
   return ['--state', join(dir, 'stand'), '--notes', notes]
 }
 
-const folder = process.argv[2] && resolve(process.argv[2])
+// What Windows calls when a folder is dropped: cmd /c ""…\Start.cmd" "D:\Meine Notizen"", without the inner quotes if there is no space.
+const dropped = /\.cmd" "?([^"]+)/i.exec(process.env.VAULT_LINE)?.[1].trim() || process.argv[2]
+const folder = dropped && resolve(dropped)
 // Two addresses, because the browser keeps the notes of each address apart.
 const port = folder ? 8421 : 8420
 const url = `http://127.0.0.1:${port}`
@@ -50,7 +59,7 @@ if (await fetch(`${url}/api/v1/health`).then(r => r.ok, () => false)) {
   say(folder ? 'Es ist schon ein eigener Ordner geöffnet. Für einen anderen zuerst das andere Fenster schließen.' : 'Vault läuft schon.')
   openBrowser()
 } else {
-  const data = folder ? copyOnce(folder) : ['--state', join(root, 'daten', 'demo'), '--demo']
+  const data = folder ? copyOnce(folder) : ['--state', join(root, 'daten'), '--demo']
   build('npm install --no-audit --no-fund', 'web', 'Bausteine der Website werden geprüft')
   build('npm run build', 'web', 'Website wird gebaut')
   build('cargo build --release --quiet', '.', 'Server wird gebaut, beim ersten Mal dauert das einige Minuten')

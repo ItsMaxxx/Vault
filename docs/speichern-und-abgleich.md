@@ -185,7 +185,7 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 
 Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
 
-`Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben.
+`Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben. Neben jeder Kopie steht in `quelle.txt`, von welchem Ordner sie ist; ein anderer Ordner mit demselben Namen bekommt den Zusatz ` 2`. Der Ordnername darf jedes Zeichen enthalten: `start.mjs` liest ihn aus der ganzen Befehlszeile von Windows, nicht aus dem Parameter, und `Start.cmd` endet immer mit `exit`, damit Windows nie einen Teil des Namens als Befehl ausführt.
 
 `compose.yaml` veröffentlicht nur `127.0.0.1:8421`. Der Notizordner wird eingebunden (`VAULT_NOTES`), die Datenbank liegt in einem Volume.
 

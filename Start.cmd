@@ -3,16 +3,21 @@ chcp 65001 >nul
 title Vault
 where node >nul 2>nul || goto node
 where cargo >nul 2>nul || goto rust
-node "%~dp0start.mjs" %1
+rem Steht im Namen des Ordners ein Und-Zeichen, käme als Parameter nur der Anfang an. start.mjs liest deshalb die ganze Zeile.
+rem Am Ende überall exit ohne /b, sonst führt Windows den Rest des Namens als Befehl aus.
+cd /d "%~dp0"
+setlocal EnableDelayedExpansion
+set "VAULT_LINE=!cmdcmdline!"
+node start.mjs
 pause
-exit /b
+exit
 
 :node
 echo.
 echo   Es fehlt Node.js. Bitte von https://nodejs.org installieren und Start.cmd noch einmal öffnen.
 echo.
 pause
-exit /b
+exit
 
 :rust
 echo.
@@ -20,3 +25,4 @@ echo   Es fehlt Rust. Bitte von https://rustup.rs installieren und Start.cmd noc
 echo   Fragt das Programm nach den "Visual Studio C++ Build Tools", diese ebenfalls installieren.
 echo.
 pause
+exit
