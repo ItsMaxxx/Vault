@@ -2,6 +2,7 @@ import { EditorView } from '@codemirror/view'
 import { createEditor, destroyEditor, focusAt, live, settings } from './editor'
 import { baseName, findNote, getNote, nameKey, stem } from './notes'
 import { findSection, guard, unguarded } from './section'
+import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
@@ -24,6 +25,11 @@ function button(text: string, onclick: () => void) {
 }
 const folderOf = (path: string) => path.split('/').slice(0, -1).join(' / ')
 const byName = new Intl.Collator('de', { numeric: true })
+
+/** The browser may forbid websites to store anything. Then only this window knows it. */
+function storage<T>(use: () => T): T | undefined {
+  try { return use() } catch {}
+}
 
 // --- Messages
 
@@ -109,14 +115,14 @@ async function go(id: string) {
 }
 
 /** The line at the top of the screen in each note, and how far it is scrolled out. */
-const places: Record<string, { line: number; offset: number }> = JSON.parse(sessionStorage.getItem('places') ?? '{}')
+const places: Record<string, { line: number; offset: number }> = JSON.parse(storage(() => sessionStorage.getItem('places')) ?? '{}')
 addEventListener('scroll', () => {
   if (!page) return
   const height = $('bar').getBoundingClientRect().bottom - page.view.documentTop
   const line = page.view.lineBlockAtHeight(height)
   if (scrollY) places[page.note.id] = { line: line.from, offset: height - line.top }
   else delete places[page.note.id]
-  sessionStorage.setItem('places', JSON.stringify(places))
+  storage(() => sessionStorage.setItem('places', JSON.stringify(places)))
 }, { passive: true })
 history.scrollRestoration = 'manual'
 
@@ -146,8 +152,8 @@ function showPage(rebuild = false) {
   else scrollTo(0, 0)
   requestAnimationFrame(() => setTimeout(() => { openedIn = Math.round(performance.now() - begin); showStatus() }))
 }
-modeSelect.value = localStorage.getItem('mode') ?? 'auto'
-modeSelect.onchange = () => { localStorage.setItem('mode', modeSelect.value); showPage(true) }
+modeSelect.value = storage(() => localStorage.getItem('mode')) ?? 'auto'
+modeSelect.onchange = () => { storage(() => localStorage.setItem('mode', modeSelect.value)); showPage(true) }
 addEventListener('hashchange', () => { document.body.classList.toggle('list', !location.hash); showPage() })
 // A short note is a small target. Below it there is nothing else to tap.
 $('editor').onclick = e => { if (page && e.target === $('editor')) focusAt(page.view, page.view.state.doc.length) }
@@ -216,7 +222,11 @@ $('list-close').onclick = () => { document.body.classList.remove('list'); uncove
 onNames.add(() => {
   showList()
   showPage()
-  if (sheetOpen && notes.get(sheetOpen.note.id) !== sheetOpen.note) { sheet.close(); toast('Diese Notiz wurde gelöscht.') }
+  const note = sheetOpen && notes.get(sheetOpen.note.id)
+  if (!sheetOpen || note === sheetOpen.note) return
+  // It may have come back at once, then its text follows in a moment.
+  if (!note) { sheet.close(); toast('Diese Notiz wurde gelöscht.') }
+  else if (note.loaded) showSheet()
 })
 
 // --- New, rename, delete
@@ -321,7 +331,7 @@ let old: Awaited<ReturnType<typeof leftovers>> = []
 /** One text that must never claim more than is true. */
 function showStatus() {
   let wrong = 0
-  for (const [view, text] of live) if (view.state.doc.toString() !== text.toString()) wrong++
+  for (const [view, text] of live) if (!agrees(view, text)) wrong++
   const all = [...notes.values()]
   const refused = all.filter(n => n.refused)
   const storing = all.some(n => n.storing)
@@ -378,7 +388,7 @@ document.body.classList.toggle('list', !location.hash)
 showPage()
 start().then(async () => { old = await leftovers(); showStatus() })
   .catch(error => { console.error(error); sync.broken = true; showStatus() })
-// Without HTTPS there is no service worker; then the page only opens with a connection.
-navigator.serviceWorker?.register('/sw.js')
+// Without HTTPS or if the browser forbids it there is no service worker; then the page only opens with a connection.
+navigator.serviceWorker?.register('/sw.js').catch(console.warn)
 
 if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded } })

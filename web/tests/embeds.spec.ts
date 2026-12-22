@@ -1,6 +1,6 @@
-import { Page } from '@playwright/test'
+import { Locator, Page } from '@playwright/test'
 import { expect, test } from './fixture'
-import { device, keyboard, openNote, reveal, type, write, writeLargePage } from './page'
+import { create, device, keyboard, openNote, reveal, type, write, writeLargePage } from './page'
 
 const note = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n).toString() as string, name)
 const embed = (page: Page, target: string) => page.locator(`.embed[data-target="${target}"]`).first().locator('> .cm-editor > .cm-scroller > .cm-content')
@@ -213,18 +213,87 @@ test('a screen reader hears what a tap opens and which dialog is open', async ({
   await expect(page.getByRole('dialog', { name: 'Koffein' })).toBeVisible()
 })
 
-test('what is being read stays in place when an embed above it grows on another device', async ({ page, browser, server }) => {
+for (const mode of ['inline', 'sheet']) for (const cursor of ['nowhere', 'page', 'embed']) if (mode === 'inline' || cursor !== 'embed') {
+  test(`what is being read stays in place when something above it grows on another device: embeds ${mode}, cursor ${cursor}`, async ({ page, browser, server }) => {
+    await page.selectOption('#mode', mode)
+    await openNote(page, 'Großtest (78 Embeds)')
+    await reveal(page, '.embed[data-target="Baustein 10"]')
+    if (cursor === 'page') await page.locator('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line', { hasText: /^# Abschnitt 10$/ }).click()
+    const last = page.locator('.embed[data-target="Baustein 9"] .cm-line', { hasText: 'Punkt zwei' }), next = page.locator('.embed[data-target="Baustein 10"]')
+    if (cursor === 'embed') await last.click()
+    const other = await device(browser, server, 'Baustein 9')
+    const top = (what: Locator) => what.evaluate(e => e.getBoundingClientRect().top)
+    const moved: number[] = []
+    // Far above the screen, behind the bar, and in the embed that is being read.
+    for (const [line, y] of [[next, -150], [next, 60], [last, 120]] as const) {
+      await page.evaluate(y => scrollBy(0, y), await top(line) - y)
+      await page.waitForTimeout(300)
+      const before = await top(line)
+      await other.evaluate(() => (window as any).vault.getNote('Baustein 9').insert(0, 'neu\n'.repeat(8)))
+      await expect.poll(() => inSync(page)).toBe(true)
+      await expect.poll(() => note(page, 'Baustein 9')).toBe(await note(other, 'Baustein 9'))
+      await page.waitForTimeout(300)
+      moved.push(Math.round(Math.abs(await top(line) - before)))
+    }
+    expect(Math.max(...moved), String(moved)).toBeLessThan(10)
+  })
+}
+
+test('what is being read in a sheet stays in place as well', async ({ page, browser, server }) => {
+  await create(page, 'Hülle')
+  await type(page, '![[Großtest (78 Embeds)]]')
+  await page.selectOption('#mode', 'sheet')
+  await page.locator('.embed.tap .cm-line').first().click()
+  const sheet = page.locator('#sheet'), next = sheet.locator('.embed[data-target="Baustein 5"]')
+  for (let i = 0; i < 40 && !await next.count(); i++) { await sheet.evaluate(e => e.scrollBy(0, 300)); await page.waitForTimeout(50) }
+  const top = () => next.evaluate(e => e.getBoundingClientRect().top - e.closest('dialog')!.getBoundingClientRect().top)
+  const other = await device(browser, server, 'Baustein 4')
+  const moved: number[] = []
+  for (const y of [-150, 40]) {
+    await sheet.evaluate((e, y) => e.scrollBy(0, y), await top() - y)
+    await page.waitForTimeout(300)
+    const before = await top()
+    await other.evaluate(() => (window as any).vault.getNote('Baustein 4').insert(0, 'neu\n'.repeat(8)))
+    await expect.poll(() => note(page, 'Baustein 4')).toBe(await note(other, 'Baustein 4'))
+    await page.waitForTimeout(300)
+    moved.push(Math.round(Math.abs(await top() - before)))
+  }
+  expect(Math.max(...moved), String(moved)).toBeLessThan(10)
+})
+
+test('reading upwards after a reload does not jump', async ({ page, isMobile }) => {
+  test.setTimeout(40_000)
   await openNote(page, 'Großtest (78 Embeds)')
-  await reveal(page, '.embed[data-target="Baustein 10"]')
-  const top = () => page.locator('.embed[data-target="Baustein 10"]').evaluate(e => e.getBoundingClientRect().top)
-  await page.evaluate(y => scrollBy(0, y + 120), await top())
+  await reveal(page, '.embed[data-target="Baustein 14"]')
   await page.waitForTimeout(300)
-  const before = await top()
-  const other = await device(browser, server, 'Baustein 9')
-  await type(other, Array.from({ length: 8 }, (_, i) => `neu ${i}`).join('\n'))
-  await expect.poll(() => note(page, 'Baustein 9')).toContain('neu 7')
-  await page.waitForTimeout(300)
-  expect(Math.abs(await top() - before)).toBeLessThan(30)
+  await page.reload()
+  await expect(page.locator('.embed[data-target="Baustein 14"]')).toBeVisible()
+  const cdp = await page.context().newCDPSession(page)
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', y?: number) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: y === undefined ? [] : [{ x: 180, y }] })
+  await page.mouse.move(500, 400)
+  // The largest step of a line between two frames.
+  await page.evaluate(() => {
+    const w = window as any, tops = new Map<Element, number>()
+    w.jump = 0
+    const look = () => {
+      const lines = [...document.querySelectorAll('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line')].map(e => [e, e.getBoundingClientRect().top] as const)
+      for (const [e, top] of lines) if (top > 100 && top < innerHeight && tops.has(e)) w.jump = Math.max(w.jump, Math.abs(top - tops.get(e)!))
+      tops.clear()
+      for (const [e, top] of lines) if (top > 100 && top < innerHeight) tops.set(e, top)
+      requestAnimationFrame(look)
+    }
+    look()
+  })
+  for (let i = 0; i < 20; i++) {
+    if (isMobile) {
+      await touch('touchStart', 250)
+      for (let y = 270; y <= 450; y += 20) { await touch('touchMove', y); await page.waitForTimeout(16) }
+      await touch('touchEnd')
+    } else await page.mouse.wheel(0, -100)
+    // Later than CodeMirror still thinks of the last touch or turn of the wheel.
+    await page.waitForTimeout(150)
+  }
+  expect(await page.evaluate(() => (window as any).jump)).toBeLessThan(150)
 })
 
 test('an edit forced past the section check is counted', async ({ page }) => {

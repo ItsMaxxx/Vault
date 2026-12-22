@@ -218,6 +218,122 @@ test('a word being typed stays whole when the note changes elsewhere', async ({ 
   expect((await text(page, 'Koffein'))!.match(/laf/g)).toHaveLength(1)
 })
 
+for (const shown of ['page', 'embed', 'sheet']) test(`a word being typed in the ${shown} stays whole when its own line changes elsewhere`, async ({ page, server }) => {
+  test.setTimeout(40_000)
+  const line = 'Anfang Mitte Ende', before = '## Teil\nVor\n', after = '\nNach\n## Danach'
+  await write(server, 'Eins.md', before + line + after)
+  await write(server, 'Hülle.md', shown === 'page' ? '' : '![[Eins#Teil]]\n')
+  await server.start()
+  await openAt(page, server, shown === 'page' ? 'Eins' : 'Hülle')
+  await page.selectOption('#mode', shown === 'sheet' ? 'sheet' : 'inline')
+  if (shown === 'sheet') await page.locator('.embed.tap .cm-line').first().click()
+  await page.evaluate(shown => { (window as any).view = [...(window as any).vault.live.keys()].find((v: any) => shown === 'page' || v.dom.closest(shown === 'sheet' ? '#sheet' : '.embed')) }, shown)
+  const { compose, accept } = await keyboard(page)
+  /** Replaces a part of the line as another device does. */
+  const change = (from: number, to: number, what: string) => page.evaluate(([from, to, what]) => {
+    const t = (window as any).vault.getNote('Eins')
+    t.doc.transact(() => { t.delete(from, to - from); t.insert(from, what) })
+  }, [before.length + from, before.length + to, what] as const)
+  const wrong: string[] = []
+  for (const caret of [0, 8, 17]) for (const [gone, what] of [[0, 'QQ'], [2, ''], [2, 'QQ']] as const) for (let at = 0; at <= line.length + 3 - gone; at += 3) {
+    await page.evaluate(n => { const { view } = window as any; view.focus(); view.dispatch({ selection: { anchor: n } }) }, before.length + caret)
+    await compose('x', 'xy', 'xyz')
+    await change(at, at + gone, what)
+    await compose('xyzv')
+    await accept('xyzvw')
+    // The rest of the word follows its third letter, whatever became of that one.
+    const letters = [...line.slice(0, caret), 'x', 'y', 'z', ...line.slice(caret)].map((c, i) => i >= at && i < at + gone ? '' : c)
+    letters[caret + 2] += 'vw'
+    await expect.poll(() => page.evaluate(() => (window as any).view.state.doc.toString() === (window as any).vault.getNote('Eins').toString()), { intervals: [20] }).toBe(true)
+    const now = (await text(page, 'Eins'))!.slice(before.length, -after.length)
+    if (now.replace('QQ', '') !== letters.join('') || now.includes('QQ') !== Boolean(what)) wrong.push(`${caret} ${at} ${gone} ${what}: ${now}`)
+    await change(0, now.length, line)
+    await expect(page.locator('.cm-line', { hasText: 'xyz' })).toHaveCount(0)
+  }
+  expect(wrong).toEqual([])
+})
+
+test('while a word stays open, everything is still sent and stored', async ({ page, browser, server }) => {
+  await write(server, 'Eins.md', 'Anfang Ende')
+  await server.start()
+  await openAt(page, server, 'Eins')
+  const other = await device(browser, server, 'Eins')
+  await editor(page).focus()
+  await page.keyboard.press('Control+End')
+  const { compose, accept } = await keyboard(page)
+  await compose('x', 'xy')
+  await has(other, 'Eins', 'Endexy')
+  await other.evaluate(() => (window as any).vault.getNote('Eins').insert(6, 'QQ'))
+  await has(page, 'Eins', 'AnfangQQ')
+  await compose('xyz')
+  await has(other, 'Eins', 'AnfangQQ Endexyz')
+  // Only the line on the screen waits, and that is no error.
+  await expect(editor(page)).toHaveText('Anfang Endexyz')
+  await page.waitForTimeout(1200)
+  await saved(page)
+  await accept('xyz')
+  await expect(editor(page)).toHaveText('AnfangQQ Endexyz')
+  await page.keyboard.press('Control+z')
+  await expect(editor(page)).toHaveText('AnfangQQ Ende')
+  await page.keyboard.type('!')
+  await compose('a')
+  await other.evaluate(() => (window as any).vault.getNote('Eins').insert(0, 'R'))
+  await has(page, 'Eins', 'RAnfang')
+  // Leaving the text ends the word.
+  await editor(page).blur()
+  await expect(editor(page)).toHaveText('RAnfangQQ Ende!a')
+  await compose('b')
+  await page.reload()
+  await expect(editor(page)).toContainText('RAnfangQQ Ende!a')
+})
+
+test('the last letter and Enter are not lost when a change arrives at that moment', async ({ page, server, isMobile }) => {
+  test.skip(!isMobile)
+  await write(server, 'Eins.md', 'Anfang Ende')
+  await server.start()
+  await openAt(page, server, 'Eins')
+  await editor(page).focus()
+  await page.keyboard.press('Control+End')
+  const { compose, accept } = await keyboard(page)
+  await compose('x', 'xy')
+  await page.evaluate(() => document.addEventListener('compositionend', () => {
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = () => (window as any).vault.getNote('Eins').insert(0, 'Q')
+    port2.postMessage('')
+  }, { once: true }))
+  await accept('xyz')
+  await expect(editor(page)).toHaveText('QAnfang Endexyz')
+  // Directly after a letter CodeMirror waits for the browser to make the line break, which it does not for this event.
+  await page.waitForTimeout(100)
+  await editor(page).evaluate(e => {
+    e.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertParagraph', bubbles: true, cancelable: true }))
+    ;(window as any).vault.getNote('Eins').insert(0, 'R')
+  })
+  await expect.poll(() => text(page, 'Eins')).toBe('RQAnfang Endexyz\n')
+})
+
+test('the enter key replaces a selection by one line break', async ({ page, server }) => {
+  await write(server, 'Eins.md', '')
+  await server.start()
+  await openAt(page, server, 'Eins')
+  const before = 'abcdef\n- ghi jkl\nmnopqr', got: string[] = [], want: string[] = []
+  for (const [from, to] of [[4, 6], [2, 4], [0, 6], [4, 16], [13, 16], [20, 23]]) {
+    await page.evaluate(([before, from, to]) => {
+      const { live, getNote } = (window as any).vault, [[view]] = [...live], t = getNote('Eins')
+      t.delete(0, t.length)
+      t.insert(0, before)
+      view.focus()
+      view.dispatch({ selection: { anchor: from, head: to } })
+    }, [before, from, to] as const)
+    await page.waitForTimeout(100)
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(200)
+    got.push((await text(page, 'Eins'))!)
+    want.push(`${before.slice(0, from)}\n${before.slice(to)}`)
+  }
+  expect(got).toEqual(want)
+})
+
 test('the enter key accepts a name', async ({ page, server }) => {
   await server.start()
   await openAt(page, server)

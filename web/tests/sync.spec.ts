@@ -1,5 +1,5 @@
-import { Page } from '@playwright/test'
-import { cp, rm, writeFile } from 'node:fs/promises'
+import { chromium, Page } from '@playwright/test'
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from './fixture'
 import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake, wire } from './page'
@@ -8,17 +8,20 @@ const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, PART = 21
 
 const is = (kind: number) => (m: string | Buffer) => typeof m !== 'string' && m[0] === kind
 
-/** IndexedDB refuses to store anything, only the next edit or everything from now on. */
-const refuse = (page: Page, what: 'next edit' | 'everything') => page.evaluate(what => {
+/** IndexedDB refuses to store something: the next edit once or for good, that the server has the next one, or everything from now on. */
+const refuse = (page: Page, what: 'next edit' | 'next edit for good' | 'next answer' | 'everything') => page.evaluate(what => {
   const { add, put } = IDBObjectStore.prototype
+  let first: unknown
   const failing = (original: any) => function (this: IDBObjectStore, ...a: any) {
     const r = original.apply(this, a)
-    this.transaction.abort()
+    first ??= a[0].data
+    if (what !== 'next edit for good' || a[0].data === first) this.transaction.abort()
     if (what === 'next edit') IDBObjectStore.prototype.add = add
+    if (what === 'next answer') IDBObjectStore.prototype.put = put
     return r
   }
-  IDBObjectStore.prototype.add = failing(add)
-  if (what === 'everything') IDBObjectStore.prototype.put = failing(put)
+  if (what !== 'next answer') IDBObjectStore.prototype.add = failing(add)
+  if (what === 'everything' || what === 'next answer') IDBObjectStore.prototype.put = failing(put)
 }, what)
 /** In one step, unlike typing. */
 const insert = (page: Page, what: string, at = 0) => page.evaluate(([what, at]) => (window as any).vault.getNote('Schlafdruck').insert(at, what), [what, at] as const)
@@ -364,6 +367,78 @@ test.describe('a device that cannot store', () => {
     await saved(page)
   })
 
+  for (const what of ['next edit', 'next answer'] as const) test(`one failed write is forgotten once everything is stored: ${what}`, async ({ page, context, browser, server }) => {
+    test.setTimeout(40_000)
+    await server.start()
+    await openAt(page, server)
+    await saved(page)
+    const second = await context.newPage()
+    const line = await wire(second)
+    await openAt(second, server)
+    await saved(second)
+    await line.cut()
+    await refuse(page, what)
+    await insert(page, 'Einmal ')
+    await expect(status(page)).toContainText('kann nichts speichern')
+    await expect(status(page)).toHaveText(/^Alles auf dem Server/, { timeout: 15_000 })
+    // It also takes care of closed windows again.
+    await insert(second, 'Hinterlassen ')
+    await stored(second)
+    await second.close()
+    const other = await device(browser, server)
+    await expect.poll(() => text(other, 'Schlafdruck'), { timeout: 10_000 }).toContain('Hinterlassen')
+    await has(other, 'Schlafdruck', 'Einmal')
+    await expect(status(page)).toHaveText(/^Alles auf dem Server/, { timeout: 10_000 })
+    await page.evaluate(() => navigator.serviceWorker.ready)
+    await server.kill()
+    await page.reload()
+    await has(page, 'Schlafdruck', 'Einmal')
+  })
+
+  test('an edit that misses an earlier one is sent again when that one is there', async ({ page, context, server }) => {
+    test.setTimeout(40_000)
+    await server.start()
+    const up = await wire(page)
+    await openAt(page, server)
+    await saved(page)
+    const second = await context.newPage()
+    const line = await wire(second)
+    await openAt(second, server)
+    await saved(second)
+    await line.cut()
+    await refuse(second, 'next edit for good')
+    await insert(second, 'Erstens ')
+    await insert(second, 'Zweitens ', 8)
+    let pushes = 0
+    up.fromPage = m => { pushes += Number(is(PUSH)(m)); return true }
+    // This window finds only the second edit, and the server cannot use it.
+    await expect.poll(() => pushes, { timeout: 10_000 }).toBe(2)
+    await expect(status(page)).toContainText('1 Änderung nur auf diesem Gerät')
+    await line.join()
+    await has(page, 'Schlafdruck', 'Erstens Zweitens')
+    await saved(page)
+  })
+
+  test('a browser that forbids websites to store anything still shows and sends notes', async ({ browser, server, isMobile }) => {
+    test.skip(isMobile)
+    await server.start()
+    const profile = join(server.dir, 'profile')
+    await mkdir(join(profile, 'Default'), { recursive: true })
+    await writeFile(join(profile, 'Default/Preferences'), JSON.stringify({ profile: { default_content_setting_values: { cookies: 2 } } }))
+    const context = await chromium.launchPersistentContext(profile, { headless: true, channel: 'chromium' })
+    try {
+      const page = await context.newPage()
+      const errors: string[] = []
+      page.on('pageerror', e => errors.push(e.message))
+      await openAt(page, server)
+      await type(page, ' Ohne Speicher.')
+      await page.evaluate(() => scrollBy(0, 10))
+      await expect(status(page)).toHaveText(/^Dieses Gerät kann nichts speichern( · geöffnet in \d+ ms)?$/)
+      await has(await device(browser, server), 'Schlafdruck', 'Ohne Speicher.')
+      expect(errors).toEqual([])
+    } finally { await context.close() }
+  })
+
   test('a full storage does not stop the connection', async ({ page, browser, server }) => {
     await server.start()
     const line = await wire(page)
@@ -419,16 +494,27 @@ test.describe('a device that cannot store', () => {
   })
 
   test('everything is stored again after the browser has closed the database', async ({ page, browser, server }) => {
+    test.setTimeout(40_000)
     await server.start()
     await openAt(page, server)
     await saved(page)
     const other = await device(browser, server)
     await page.evaluate(() => navigator.serviceWorker.ready)
     const cdp = await page.context().newCDPSession(page)
-    await cdp.send('Storage.clearDataForOrigin', { origin: server.url, storageTypes: 'indexeddb' })
+    const clear = () => cdp.send('Storage.clearDataForOrigin', { origin: server.url, storageTypes: 'indexeddb' })
+    // The first times while an edit is being written.
+    for (const word of ['Eins ', 'Zwei ']) {
+      await Promise.all([insert(page, word), clear()])
+      await has(other, 'Schlafdruck', word)
+      await saved(page)
+      await page.waitForTimeout(2500)
+    }
+    await clear()
     await insert(page, 'Trotzdem ')
     await has(other, 'Schlafdruck', 'Trotzdem')
     await saved(page)
+    // The window looks every two seconds.
+    await page.waitForTimeout(2500)
     await server.kill()
     await page.reload()
     await has(page, 'Schlafdruck', 'Trotzdem')
@@ -526,6 +612,30 @@ test('a letter typed while a deleted note comes back is not missing', async ({ p
   await has(other, 'Schlafdruck', 'Q')
   await has(page, 'Schlafdruck', 'Q')
   await saved(page)
+})
+
+test('a sheet stays open when its note is deleted and comes back at once', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server, 'Koffein und Schlaf')
+  await saved(page)
+  await page.selectOption('#mode', 'sheet')
+  await page.locator('.embed[data-target="Koffein"]').click()
+  const other = await device(browser, server, 'Koffein')
+  let held: string | Buffer | undefined, back = false
+  line.fromServer = m => {
+    if (typeof m !== 'string') return true
+    if (m.includes('"gone"')) { held = m; return false }
+    if (held && m.includes('"doc"')) { line.socket!.send(held); held = undefined; back = true }
+    return true
+  }
+  await other.locator('#delete').click()
+  await other.locator('#toast-action').click()
+  await expect.poll(() => back).toBe(true)
+  await has(other, 'Koffein', '## Kurz')
+  await other.evaluate(() => (window as any).vault.getNote('Koffein').insert(0, 'Wieder da '))
+  await expect(page.locator('#sheet-editor')).toContainText('Wieder da')
+  await expect(page.locator('#toast')).toBeHidden()
 })
 
 test('a refused rename is reported although somebody else types in the note', async ({ page, browser, server }) => {
