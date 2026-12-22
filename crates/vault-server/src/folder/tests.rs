@@ -132,8 +132,8 @@ impl Db {
     }
 
     fn kept(&self, name: Uuid) -> Kept {
-        let disk = &self.kept[&name].1;
-        Kept { name, path: disk.path.clone(), hash: disk.hash, size: disk.file.text.len() }
+        let (id, disk) = &self.kept[&name];
+        Kept { name, id: *id, path: disk.path.clone(), hash: disk.hash, size: disk.file.text.len() }
     }
 
     /// A note without a file at this path gets another one.
@@ -255,6 +255,14 @@ impl FolderStore for Store {
             let text = merge(&base.file.text, &db.docs[&id].file.text, &file.text);
             db.edit(id, text);
             db.kept.insert(name, (id, Synced { file: file.clone(), hash, ..base }));
+            Ok(())
+        })
+    }
+
+    fn still_there(&self, name: Uuid, path: &str) -> Result<()> {
+        self.commit(|db| {
+            let (id, disk) = db.kept.remove(&name).unwrap();
+            db.docs.get_mut(&id).unwrap().disk = Some(Synced { path: path.into(), seq: 0, ..disk });
             Ok(())
         })
     }
@@ -877,6 +885,41 @@ fn a_file_moved_just_before_it_is_replaced_is_not_doubled() {
     w.pass(4);
     assert_eq!(w.id("b.md"), id);
     w.expect(&[("b.md", "eins\napp\n")]);
+}
+
+/// The same a moment later: the old file already has its second name. Then also with a crash after each of the next steps.
+#[test]
+fn a_file_moved_in_the_moment_it_is_replaced_is_not_doubled() {
+    for crash in 0..12 {
+        let mut w = World::new(&[("a.md", "eins\n")]);
+        w.pass(2);
+        let id = w.id("a.md");
+        w.app_add(id, "app");
+        let (from, to, temp) = (w.file("a.md"), w.file("b.md"), w.file(TEMP));
+        let mut after = 0;
+        HOOK.set(Some(Box::new(move || {
+            // Our new file and the second name of the old one.
+            if after == 0 && fs::read_dir(&temp).unwrap().count() == 2 {
+                fs::rename(&from, &to).unwrap();
+            } else if after == 0 {
+                return;
+            }
+            after += 1;
+            if after == crash {
+                resume_unwind(Box::new(Crash));
+            }
+        })));
+        let alive = survives(|| w.pass(4));
+        HOOK.set(None);
+        if !alive {
+            w.start();
+        }
+        w.pass(5);
+        // After a crash the note may also have kept its old name.
+        let path = if crash > 0 && w.db().at("a.md").is_some() { "a.md" } else { "b.md" };
+        assert_eq!(w.id(path), id, "crash {crash}");
+        w.expect(&[(path, "eins\napp\n")]);
+    }
 }
 
 #[test]

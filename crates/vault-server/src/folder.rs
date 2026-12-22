@@ -57,6 +57,7 @@ pub enum Outcome {
 pub struct Kept {
     /// Its second name, in our folder. Later ones are greater.
     pub name: Uuid,
+    pub id: Uuid,
     pub path: String,
     /// The content that the database knows.
     pub hash: Hash,
@@ -83,6 +84,8 @@ pub trait FolderStore: Send {
     fn kept(&self) -> Result<Vec<Kept>>;
     /// Someone wrote into a file after it was replaced. Changes the note like a change from the state that belongs to this file.
     fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
+    /// This file was moved to `path` just before it would have been replaced. It is the note's file again, with the state it had.
+    fn still_there(&self, name: Uuid, path: &str) -> Result<()>;
     /// This file is not looked at any more.
     fn release(&self, name: Uuid) -> Result<()>;
     /// Someone else renamed a note's file. The note gets the new path.
@@ -257,6 +260,7 @@ impl Folder {
         if self.is_ours() {
             self.settle_writes()?;
             self.scan()?;
+            self.undo_replacements()?;
             self.follow_files()?;
             let all_in = self.read_files(first_import)?;
             self.read_former_files();
@@ -424,6 +428,27 @@ impl Folder {
     fn strangers(&self, docs: &[FolderDoc]) -> BTreeSet<String> {
         let known: HashSet<&str> = docs.iter().flat_map(|d| &d.disk).map(|d| d.path.as_str()).collect();
         self.seen.keys().filter(|p| !known.contains(p.as_str()) && !self.held.contains(&path_key(p))).cloned().collect()
+    }
+
+    /// If somebody moves a file in the moment we replace it, there are two: the moved one and ours. Ours goes.
+    fn undo_replacements(&mut self) -> Result<()> {
+        let docs = self.notes()?;
+        let strangers = self.strangers(&docs);
+        for at in (0..self.former.len()).rev().filter(|at| self.former[*at].seen.is_none()).collect::<Vec<_>>() {
+            let Kept { name, id, .. } = self.former[at].kept;
+            let Some(file) = identity(&self.temp(name)) else { continue };
+            let Some(path) = strangers.iter().find(|p| self.seen[*p].identity == Some(file)) else { continue };
+            let Some((doc, disk)) = docs.iter().find(|d| d.id == id).and_then(|d| Some((d, d.disk.as_ref()?))) else { continue };
+            // In this order a stop in between leaves everything as if ours had never been there.
+            let ours_gone = !exists(&self.root.join(&disk.path))? || self.remove_file(doc, disk)?;
+            if ours_gone && self.store.still_there(name, path).is_ok() {
+                self.former.remove(at);
+                self.seen.remove(&disk.path);
+                self.identities.insert(id, file);
+                self.follow(doc, disk, path);
+            }
+        }
+        Ok(())
     }
 
     /// Finds the files of notes that are no longer where they were.
@@ -692,18 +717,26 @@ impl Folder {
         true
     }
 
+    /// Returns whether it was still as we know it and is gone now.
+    fn remove_file(&mut self, doc: &FolderDoc, disk: &OnDisk) -> Result<bool> {
+        if !self.untouched(&disk.path, Some(disk))? {
+            return Ok(false);
+        }
+        let file = self.root.join(&disk.path);
+        let name = self.keep(doc.id)?;
+        if !self.untouched(&disk.path, Some(disk))? || !self.set_aside(name, disk) {
+            return Ok(false);
+        }
+        fs::remove_file(&file)?;
+        step();
+        sync_parent(&file)?;
+        Ok(true)
+    }
+
     fn delete_file(&mut self, doc: &FolderDoc) -> Result<()> {
         if let Some(disk) = &doc.disk
-            && self.untouched(&disk.path, Some(disk))?
+            && self.remove_file(doc, disk)?
         {
-            let file = self.root.join(&disk.path);
-            let name = self.keep(doc.id)?;
-            if !self.untouched(&disk.path, Some(disk))? || !self.set_aside(name, disk) {
-                return Ok(());
-            }
-            fs::remove_file(&file)?;
-            step();
-            sync_parent(&file)?;
             self.store.forget_file(doc.id)?;
         }
         Ok(())

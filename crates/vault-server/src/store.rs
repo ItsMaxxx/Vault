@@ -632,12 +632,12 @@ impl Store {
 
     fn keep_file(&self, id: Uuid) -> Result<Kept> {
         let copy = "INSERT INTO kept SELECT ?, id, disk_path, disk_hash, disk_state FROM docs WHERE id = ? AND disk_path IS NOT NULL
-                    RETURNING name, path, hash, length(state)";
+                    RETURNING name, doc_id, path, hash, length(state)";
         Ok(self.db.query_row(copy, [Uuid::now_v7(), id], kept)?)
     }
 
     fn kept(&self) -> Result<Vec<Kept>> {
-        let mut query = self.db.prepare("SELECT name, path, hash, length(state) FROM kept ORDER BY name")?;
+        let mut query = self.db.prepare("SELECT name, doc_id, path, hash, length(state) FROM kept ORDER BY name")?;
         Ok(query.query_map([], kept)?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -647,6 +647,13 @@ impl Store {
         let state = self.merge_file(id, &base, file)?;
         self.db.execute("UPDATE kept SET hash = ?, state = ? WHERE name = ?", params![hash, state, name])?;
         Ok(())
+    }
+
+    fn still_there(&self, name: Uuid, path: &str) -> Result<()> {
+        let back = "UPDATE docs SET disk_path = ?, disk_hash = kept.hash, disk_seq = NULL, disk_state = kept.state
+                    FROM kept WHERE docs.id = kept.doc_id AND kept.name = ?";
+        ensure!(self.db.execute(back, params![path, name])? == 1, "this file is not kept");
+        self.release(name)
     }
 
     fn release(&self, name: Uuid) -> Result<()> {
@@ -780,6 +787,10 @@ impl FolderStore for Handle {
         let file = file.clone();
         self.wait(move |s| s.late(name, &file, hash))
     }
+    fn still_there(&self, name: Uuid, path: &str) -> Result<()> {
+        let path = path.to_owned();
+        self.wait(move |s| s.still_there(name, &path))
+    }
     fn release(&self, name: Uuid) -> Result<()> {
         self.wait(move |s| s.release(name))
     }
@@ -826,7 +837,7 @@ pub fn now() -> i64 {
 }
 
 fn kept(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
-    Ok(Kept { name: row.get(0)?, path: row.get(1)?, hash: row.get(2)?, size: row.get::<_, i64>(3)? as usize })
+    Ok(Kept { name: row.get(0)?, id: row.get(1)?, path: row.get(2)?, hash: row.get(3)?, size: row.get::<_, i64>(4)? as usize })
 }
 
 fn free(wanted: &str, taken: &HashSet<String>) -> String {
