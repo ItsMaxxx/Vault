@@ -1,8 +1,17 @@
 //! The folder of Markdown files. Rules: docs/speichern-und-abgleich.md, "Markdown-Ordner".
 
-use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, DirEntry, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vault_md::file::TextFile;
+use vault_md::file::{NotANote, TextFile};
+use vault_md::path::path_key;
 
 /// SHA-256 of a file's bytes.
 pub type Hash = [u8; 32];
@@ -62,7 +71,7 @@ pub trait FolderStore: Send {
     fn file_at(&self, id: Uuid, path: &str) -> Result<()>;
     /// The note has no file any more, but stays as it is.
     fn forget_file(&self, id: Uuid) -> Result<()>;
-    /// Something that is not a note is at the note's path. The note gets a free one.
+    /// Something that is not this note's file is at the note's path. The note gets a free one.
     fn occupied(&self, id: Uuid) -> Result<()>;
 
     /// What the file should contain. `None` if it already does; the store then notes that the folder is up to date.
@@ -77,3 +86,600 @@ pub trait FolderStore: Send {
     /// Messages for the user. Replaces the previous ones.
     fn problems(&self, list: Vec<String>) -> Result<()>;
 }
+
+const ROUND: Duration = Duration::from_secs(2);
+/// Measured in rounds: an hour and ten minutes.
+const FULL_CHECK: u64 = 1800;
+const VANISH_WINDOW: u64 = 300;
+const VANISH_LIMIT: usize = 10;
+
+const MAX_NOTE: u64 = 1_000_000;
+/// The server allows texts of 8 MB. With `\r\n` no file of ours is larger than this, so there is no need to load it.
+const MAX_READ: u64 = 20_000_000;
+
+const UNREADABLE: &str = "lässt sich gerade nicht lesen";
+const UNWRITABLE: &str = "lässt sich gerade nicht schreiben";
+const NOT_SAVED: &str = "konnte nicht übernommen werden";
+const TOO_LARGE: &str = "ist größer als 1 MB und wird nicht abgeglichen";
+const NOT_UTF8: &str = "ist kein Text in UTF-8 und wird nicht abgeglichen";
+const MIXED_LINES: &str = "hat gemischte Zeilenenden und wird nicht abgeglichen";
+const SAME_NAME: &str = "wird nicht eingelesen, weil es schon eine Notiz mit diesem Namen gibt";
+
+/// A `.md` file as the last round saw it.
+struct Seen {
+    len: u64,
+    modified: Option<SystemTime>,
+    hash: Option<Hash>,
+    /// Why the content cannot be a note.
+    bad: Option<&'static str>,
+    /// Two rounds in a row found the same content.
+    settled: bool,
+}
+
+enum Place {
+    Free,
+    /// The next rounds will sort it out.
+    Wait,
+    Occupied,
+}
+
+pub struct Folder {
+    root: PathBuf,
+    store: Box<dyn FolderStore>,
+    vault: Uuid,
+    rounds: u64,
+    seen: BTreeMap<String, Seen>,
+    /// Links and unreadable folders, by path key. Whatever a note has there counts as present.
+    blocked: HashMap<String, String>,
+    /// Keys of paths that belong to a note whose last step failed. This round leaves them alone.
+    held: HashSet<String>,
+    /// For how many rounds a note's file has been missing.
+    missing: HashMap<Uuid, u32>,
+    /// The rounds in which files vanished, one entry per file.
+    vanished: Vec<u64>,
+    problems: BTreeSet<String>,
+    told: Option<BTreeSet<String>>,
+}
+
+impl Folder {
+    /// If the database is empty, marks the folder as belonging to it and reads all notes.
+    pub fn open(root: impl Into<PathBuf>, store: Box<dyn FolderStore>) -> Result<Folder> {
+        let (vault, has_notes) = store.vault()?;
+        let mut folder = Folder {
+            root: root.into(),
+            store,
+            vault,
+            rounds: 0,
+            seen: BTreeMap::new(),
+            blocked: HashMap::new(),
+            held: HashSet::new(),
+            missing: HashMap::new(),
+            vanished: Vec::new(),
+            problems: BTreeSet::new(),
+            told: None,
+        };
+        if !has_notes {
+            let dir = folder.root.join(".vault");
+            real_dir(&dir)?;
+            write_synced(&dir.join("id"), vault.to_string().as_bytes())?;
+            sync_dir(&dir)?;
+            folder.round(true)?;
+        }
+        Ok(folder)
+    }
+
+    /// Works until `stop` receives something or is dropped, then does one last round.
+    pub fn run(mut self, stop: Receiver<()>) {
+        loop {
+            let start = Instant::now();
+            if self.pass().is_err() {
+                self.told = None;
+                let _ = self.store.problems(vec!["Der Notizordner lässt sich gerade nicht abgleichen.".into()]);
+            }
+            if stop.recv_timeout(ROUND.max(start.elapsed())) != Err(RecvTimeoutError::Timeout) {
+                let _ = self.pass();
+                return;
+            }
+        }
+    }
+
+    pub fn pass(&mut self) -> Result<()> {
+        self.round(false)
+    }
+
+    fn round(&mut self, first_import: bool) -> Result<()> {
+        self.rounds += 1;
+        self.problems.clear();
+        self.held.clear();
+        if self.is_ours() {
+            self.settle_writes()?;
+            self.scan()?;
+            self.follow_files()?;
+            let all_in = self.read_files(first_import)?;
+            self.handle_missing(all_in)?;
+            self.write_notes()?;
+        } else {
+            self.missing.clear();
+            self.problems.insert("Der Notizordner fehlt oder gehört zu einem anderen Vault. Der Abgleich mit ihm ruht.".into());
+        }
+        if self.told.as_ref() != Some(&self.problems) {
+            self.store.problems(self.problems.iter().cloned().collect())?;
+            self.told = Some(self.problems.clone());
+        }
+        Ok(())
+    }
+
+    fn is_ours(&self) -> bool {
+        let dir = self.root.join(".vault");
+        fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && fs::read_to_string(dir.join("id")).is_ok_and(|id| id.trim() == self.vault.to_string())
+    }
+
+    fn problem(&mut self, path: &str, what: &str) {
+        self.problems.insert(format!("„{path}“ {what}."));
+    }
+
+    /// Notes with an unfinished write are left out until it is settled.
+    fn notes(&self) -> Result<Vec<FolderDoc>> {
+        Ok(self.store.docs()?.into_iter().filter(|d| d.writing.is_none()).collect())
+    }
+
+    fn temp(&self, id: Uuid) -> PathBuf {
+        self.root.join(".vault/tmp").join(id.to_string())
+    }
+
+    /// The link or unreadable folder that hides this path.
+    fn blocker(&self, path: &str) -> Option<String> {
+        let key = path_key(path);
+        let ends = key.match_indices('/').map(|(i, _)| i).chain([key.len()]);
+        ends.into_iter().find_map(|end| self.blocked.get(&key[..end]).cloned())
+    }
+
+    // ---- unfinished writes
+
+    fn settle_writes(&mut self) -> Result<()> {
+        let dir = self.root.join(".vault/tmp");
+        real_dir(&dir)?;
+        let mut undecided = HashSet::new();
+        for doc in self.store.docs()? {
+            let Some(writing) = doc.writing else { continue };
+            // The database comes first: a missing temporary file means that the write succeeded.
+            let settled = match self.temp(doc.id).try_exists() {
+                Ok(true) => self.store.abort_write(doc.id),
+                Ok(false) => self.store.end_write(doc.id),
+                Err(e) => Err(e.into()),
+            };
+            if settled.is_err() {
+                self.problem(&writing.path, NOT_SAVED);
+                self.held.extend([&writing.path, &doc.path].map(|p| path_key(p)));
+                self.held.extend(doc.disk.map(|d| path_key(&d.path)));
+                undecided.insert(doc.id.to_string());
+            }
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_name().to_str().is_some_and(|name| undecided.contains(name)) && fs::remove_file(entry.path()).is_ok() {
+                step();
+            }
+        }
+        Ok(())
+    }
+
+    // ---- reading
+
+    fn scan(&mut self) -> Result<()> {
+        let mut before = std::mem::take(&mut self.seen);
+        let full = self.rounds.is_multiple_of(FULL_CHECK);
+        self.blocked.clear();
+        let mut dirs = vec![String::new()];
+        while let Some(dir) = dirs.pop() {
+            let entries = match fs::read_dir(self.root.join(&dir)).and_then(|e| e.collect::<io::Result<Vec<_>>>()) {
+                Ok(entries) => entries,
+                Err(e) if dir.is_empty() => return Err(e.into()),
+                Err(_) => {
+                    self.problem(&dir, UNREADABLE);
+                    self.blocked.insert(path_key(&dir), dir);
+                    continue;
+                }
+            };
+            for entry in entries {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    self.problem(&name.to_string_lossy(), UNREADABLE);
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
+                // For links and junctions neither `is_dir` nor `is_file` is true.
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => dirs.push(path),
+                    Ok(kind) if kind.is_file() && name.ends_with(".md") => {
+                        let seen = self.look(&path, &entry, before.remove(&path), full);
+                        self.seen.insert(path, seen);
+                    }
+                    Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {}
+                    _ => {
+                        self.blocked.insert(path_key(&path), path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn look(&self, path: &str, entry: &DirEntry, before: Option<Seen>, full: bool) -> Seen {
+        let meta = entry.metadata();
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        let modified = meta.and_then(|m| m.modified()).ok();
+        let before = before.filter(|b| b.len == len && b.modified == modified);
+        let (hash, bad) = match before {
+            Some(before) if before.settled && !full => return before,
+            _ if len > MAX_READ => (None, Some(TOO_LARGE)),
+            _ => match self.read(path) {
+                Ok((hash, file)) => (Some(hash), file.err()),
+                Err(_) => (None, Some(UNREADABLE)),
+            },
+        };
+        let settled = bad != Some(UNREADABLE) && before.is_some_and(|b| b.hash == hash);
+        Seen { len, modified, hash, bad, settled }
+    }
+
+    fn read(&self, path: &str) -> io::Result<(Hash, Result<TextFile, &'static str>)> {
+        let bytes = fs::read(self.root.join(path))?;
+        let file = if bytes.len() as u64 > MAX_NOTE {
+            Err(TOO_LARGE)
+        } else {
+            TextFile::decode(&bytes).map_err(|e| match e {
+                NotANote::NotUtf8 => NOT_UTF8,
+                NotANote::MixedLineEndings => MIXED_LINES,
+            })
+        };
+        Ok((Sha256::digest(&bytes).into(), file))
+    }
+
+    /// The content of a file that has settled, unless it has changed again just now.
+    fn load(&mut self, path: &str) -> Option<(TextFile, Hash)> {
+        let seen = &self.seen[path];
+        if let Some(why) = seen.bad {
+            self.problem(path, why);
+            return None;
+        }
+        let (hash, file) = self.read(path).ok()?;
+        (Some(hash) == seen.hash).then_some((file.ok()?, hash))
+    }
+
+    /// Files that belong to no note.
+    fn strangers(&self, docs: &[FolderDoc]) -> BTreeSet<String> {
+        let known: HashSet<&str> = docs.iter().flat_map(|d| &d.disk).map(|d| d.path.as_str()).collect();
+        self.seen.keys().filter(|p| !known.contains(p.as_str()) && !self.held.contains(&path_key(p))).cloned().collect()
+    }
+
+    /// Finds the files of notes that are no longer where they were.
+    fn follow_files(&mut self) -> Result<()> {
+        let docs = self.notes()?;
+        let mut new = self.strangers(&docs);
+        let by_key: HashMap<String, String> = new.iter().map(|p| (path_key(p), p.clone())).collect();
+        let mut same_hash: HashMap<Hash, (Vec<&FolderDoc>, Vec<String>)> = HashMap::new();
+
+        for doc in &docs {
+            let Some(disk) = &doc.disk else { continue };
+            if self.seen.contains_key(&disk.path) || self.blocker(&disk.path).is_some() {
+                continue;
+            }
+            // Either we were stopped right after renaming the file, or only its spelling is different.
+            let renamed_by_us = new.get(&doc.path).filter(|p| !doc.deleted || self.seen[*p].hash == Some(disk.hash));
+            let respelled = || by_key.get(&path_key(&disk.path));
+            let both = || by_key.get(&path_key(&doc.path)).filter(|_| !doc.deleted);
+            match renamed_by_us.or_else(respelled).or_else(both).filter(|p| new.contains(*p)).cloned() {
+                Some(path) => {
+                    self.follow(doc, disk, &path);
+                    new.remove(&path);
+                }
+                None => same_hash.entry(disk.hash).or_default().0.push(doc),
+            }
+        }
+        for path in new {
+            if let Some(hash) = self.seen[&path].hash {
+                same_hash.entry(hash).or_default().1.push(path);
+            }
+        }
+        for (docs, paths) in same_hash.values() {
+            if let ([doc], [path]) = (&docs[..], &paths[..])
+                && let Some(disk) = &doc.disk
+                && self.seen[path].settled
+            {
+                self.follow(doc, disk, path);
+            }
+        }
+        Ok(())
+    }
+
+    fn follow(&mut self, doc: &FolderDoc, disk: &OnDisk, path: &str) {
+        // A new name or a deletion in the app wins over a new name outside.
+        let app_decides = doc.deleted || doc.path == path || path_key(&doc.path) != path_key(path) && doc.path != disk.path;
+        let done = if app_decides { self.store.file_at(doc.id, path).map(|()| Outcome::Done) } else { self.store.moved(doc.id, path) };
+        if !matches!(done, Ok(Outcome::Done)) {
+            self.problem(path, if done.is_ok() { SAME_NAME } else { NOT_SAVED });
+            self.held.insert(path_key(path));
+        }
+    }
+
+    /// Returns whether every new file has been taken in. Until then a missing note may still turn up in one of them.
+    fn read_files(&mut self, first_import: bool) -> Result<bool> {
+        let docs = self.notes()?;
+        for doc in &docs {
+            let Some(disk) = &doc.disk else { continue };
+            let Some(seen) = self.seen.get(&disk.path).filter(|s| s.hash != Some(disk.hash)) else { continue };
+            if (seen.settled || seen.bad == Some(UNREADABLE))
+                && let Some((file, hash)) = self.load(&disk.path)
+                && self.store.changed(doc.id, &file, hash).is_err()
+            {
+                self.problem(&disk.path, NOT_SAVED);
+            }
+        }
+
+        let taken: HashSet<String> = docs.iter().flat_map(|d| &d.disk).map(|d| path_key(&d.path)).collect();
+        let mut all_in = self.held.is_empty();
+        for path in self.strangers(&docs) {
+            let seen = &self.seen[&path];
+            if taken.contains(&path_key(&path)) {
+                self.problem(&path, SAME_NAME);
+            } else if seen.settled || first_import || seen.bad == Some(UNREADABLE) {
+                let settled = seen.settled;
+                let Some((file, hash)) = self.load(&path) else {
+                    // A file that is no note will not become one by waiting.
+                    all_in &= settled && self.seen[&path].bad.is_some();
+                    continue;
+                };
+                match self.store.found(&path, &file, hash) {
+                    Ok(Outcome::Done) => continue,
+                    Ok(Outcome::Taken) => self.problem(&path, SAME_NAME),
+                    Err(_) => self.problem(&path, NOT_SAVED),
+                }
+                all_in = false;
+            } else {
+                all_in = false;
+            }
+        }
+        Ok(all_in)
+    }
+
+    fn handle_missing(&mut self, all_in: bool) -> Result<()> {
+        let before = std::mem::take(&mut self.missing);
+        let mut gone = Vec::new();
+        for doc in self.notes()? {
+            let Some(disk) = &doc.disk else { continue };
+            if let Some(blocker) = self.blocker(&disk.path) {
+                self.problem(&blocker, UNREADABLE);
+            } else if !self.seen.contains_key(&disk.path) {
+                let rounds = before.get(&doc.id).unwrap_or(&0) + 1;
+                self.missing.insert(doc.id, rounds);
+                if rounds >= 2 && all_in {
+                    gone.push(doc);
+                }
+            }
+        }
+        self.vanished.retain(|round| self.rounds - round < VANISH_WINDOW);
+        self.vanished.extend(gone.iter().filter(|d| !d.deleted).map(|_| self.rounds));
+        let too_many = self.vanished.len() > VANISH_LIMIT;
+        if too_many {
+            self.problems.insert(
+                "Mehr als 10 Dateien sind kurz nacheinander aus dem Notizordner verschwunden. Vault legt sie wieder an, statt die Notizen zu löschen."
+                    .into(),
+            );
+        }
+        for doc in gone {
+            let done = if doc.deleted || too_many { self.store.forget_file(doc.id) } else { self.store.removed(doc.id) };
+            if done.is_err() {
+                self.problem(&doc.path, NOT_SAVED);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- writing
+
+    fn write_notes(&mut self) -> Result<()> {
+        let docs = self.notes()?;
+        // Deleted notes first, they may be in the way of others.
+        for deleted in [true, false] {
+            for doc in docs.iter().filter(|d| d.deleted == deleted) {
+                // `stale` alone is not enough: a note renamed or deleted during its write counts as written.
+                if !doc.stale && !deleted && doc.disk.as_ref().is_some_and(|d| d.path == doc.path) {
+                    continue;
+                }
+                if doc.disk.as_ref().is_some_and(|d| self.blocker(&d.path).is_some()) {
+                    continue;
+                }
+                let done = if deleted { self.delete_file(doc) } else { self.write_note(doc, &docs) };
+                if done.is_err() {
+                    self.problem(&doc.path, UNWRITABLE);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_file(&self, doc: &FolderDoc) -> Result<()> {
+        if let Some(disk) = &doc.disk
+            && self.intact(disk)?
+        {
+            let file = self.root.join(&disk.path);
+            fs::remove_file(&file)?;
+            step();
+            sync_parent(&file)?;
+            self.store.forget_file(doc.id)?;
+        }
+        Ok(())
+    }
+
+    fn write_note(&self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<()> {
+        let target = self.root.join(&doc.path);
+        let mut disk = doc.disk.clone();
+        if disk.as_ref().is_none_or(|d| d.path != doc.path) {
+            self.make_parents(&doc.path)?;
+            match self.place(doc, docs)? {
+                Place::Free => {}
+                Place::Wait => return Ok(()),
+                Place::Occupied => return self.store.occupied(doc.id),
+            }
+            if let Some(disk) = &mut disk {
+                let old = self.root.join(&disk.path);
+                if !old.try_exists()? {
+                    return Ok(());
+                }
+                fs::rename(&old, &target)?;
+                step();
+                sync_parent(&old)?;
+                sync_parent(&target)?;
+                self.store.file_at(doc.id, &doc.path)?;
+                disk.path = doc.path.clone();
+            }
+        }
+        // Asked twice: here to avoid pointless writes, below because writing takes time.
+        let fits = || match &disk {
+            Some(disk) => self.intact(disk),
+            None => Ok(!exists(&target)?),
+        };
+        if !fits()? {
+            return Ok(());
+        }
+        let Some(job) = self.store.next_write(doc.id)? else { return Ok(()) };
+        let temp = self.temp(doc.id);
+        write_synced(&temp, &job.bytes)?;
+        self.store.begin_write(doc.id, &doc.path, &job)?;
+        let renamed = fits().and_then(|fits| if fits { fs::rename(&temp, &target).map(|()| true) } else { Ok(false) });
+        if !matches!(renamed, Ok(true)) {
+            // The next round removes the temporary file.
+            self.store.abort_write(doc.id)?;
+            renamed?;
+            return Ok(());
+        }
+        step();
+        sync_parent(&temp)?;
+        sync_parent(&target)?;
+        self.store.end_write(doc.id)
+    }
+
+    /// Whether the file still is what we last knew.
+    fn intact(&self, disk: &OnDisk) -> io::Result<bool> {
+        match self.read(&disk.path) {
+            Ok((hash, _)) => Ok(hash == disk.hash),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Creates the folders above a note. Refuses to leave the notes folder, also through links.
+    fn make_parents(&self, path: &str) -> Result<()> {
+        ensure!(Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) && !path.split('/').any(|p| p.starts_with('.')));
+        let mut dir = self.root.clone();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next()
+            && parts.peek().is_some()
+        {
+            dir.push(part);
+            real_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a note's file can be put at the note's path.
+    fn place(&self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<Place> {
+        let target = self.root.join(&doc.path);
+        if !exists(&target)? {
+            return Ok(Place::Free);
+        }
+        let key = path_key(&doc.path);
+        // It exists but is not listed with this spelling: the file system ignores case, and this is the note's own file.
+        if doc.disk.as_ref().is_some_and(|d| path_key(&d.path) == key) && !self.is_listed(&doc.path)? {
+            return Ok(Place::Free);
+        }
+        if !fs::symlink_metadata(&target)?.is_file() || self.blocked.contains_key(&key) {
+            return Ok(Place::Occupied);
+        }
+        let owner = |path: &str| {
+            let key = path_key(path);
+            docs.iter().find(|d| d.disk.as_ref().is_some_and(|d| path_key(&d.path) == key))
+        };
+        if let Some(mut other) = owner(&doc.path) {
+            // The other note is about to leave. If all wait for each other in a circle, one of them gives way.
+            let mut first = doc.id;
+            for _ in docs {
+                if other.id == doc.id {
+                    return Ok(if first == doc.id { Place::Occupied } else { Place::Wait });
+                }
+                first = first.min(other.id);
+                match owner(&other.path) {
+                    Some(next) if !other.deleted => other = next,
+                    _ => break,
+                }
+            }
+            return Ok(Place::Wait);
+        }
+        // A new file is taken in first, which makes room. That does not happen if it is no note or if this note has a file.
+        let no_note = self.seen.iter().any(|(p, s)| s.settled && s.bad.is_some() && path_key(p) == key);
+        Ok(if no_note || doc.disk.is_some() { Place::Occupied } else { Place::Wait })
+    }
+
+    fn is_listed(&self, path: &str) -> io::Result<bool> {
+        let mut dir = self.root.clone();
+        for part in path.split('/') {
+            let names = fs::read_dir(&dir)?.map(|e| Ok(e?.file_name())).collect::<io::Result<Vec<_>>>()?;
+            if !names.iter().any(|name| name == part) {
+                return Ok(false);
+            }
+            dir.push(part);
+        }
+        Ok(true)
+    }
+}
+
+/// Like `Path::try_exists`, but a link counts as itself.
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Makes sure that this is a folder and not a link. Its parent must exist.
+fn real_dir(path: &Path) -> Result<()> {
+    if !exists(path)? {
+        fs::create_dir(path)?;
+        step();
+        sync_parent(path)?;
+    }
+    ensure!(fs::symlink_metadata(path)?.is_dir());
+    Ok(())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    step();
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    step();
+    Ok(())
+}
+
+/// Makes a rename or deletion durable. Windows has no such call and does not need it.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+/// Called after every change to the folder. Tests interrupt the program here.
+#[cfg(not(test))]
+fn step() {}
+#[cfg(test)]
+use tests::step;
+
+#[cfg(test)]
+mod tests;
