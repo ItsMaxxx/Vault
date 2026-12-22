@@ -3,7 +3,7 @@
 use std::{fs, path::Path};
 use vault_md::{
     file::TextFile,
-    links::{Names, links, rename_links},
+    links::{Form, Names, links, rename_links, replace},
 };
 
 fn read(root: &Path, folder: &str, out: &mut Vec<(String, Vec<u8>)>) {
@@ -73,12 +73,14 @@ fn a_real_vault_survives() {
     for (i, (_, text)) in notes.iter().enumerate() {
         let found = links(text);
         for link in &found {
-            let target = text.get(link.target.clone()).unwrap_or_else(|| panic!("file {i}: broken range"));
+            assert!(text.get(link.target.clone()).is_some(), "file {i}: broken range");
+            let target = &link.name(text);
             embeds += usize::from(link.embed);
             anchors += usize::from(target.is_empty());
             linked.extend(names.resolve(target));
         }
         let rough = rough_count(text);
+        let found = found.iter().filter(|link| link.form == Form::Wiki).collect::<Vec<_>>();
         count += found.len();
         all += rough.0;
         block += rough.1;
@@ -97,9 +99,11 @@ fn a_real_vault_survives() {
         let after = Names::new(notes.iter().map(|(path, _)| if path == old { &new } else { *path }));
         let mut changed = 0;
         for (n, (_, text)) in notes.iter().enumerate() {
-            let Some(there) = rename_links(text, &names, old, &new) else { continue };
-            assert!(there != *text);
-            let back = rename_links(&there, &after, &new, old).unwrap();
+            let there = replace(text, &rename_links(text, &names, old, &new));
+            if there == *text {
+                continue;
+            }
+            let back = replace(&there, &rename_links(&there, &after, &new, old));
             // The way back writes the name as the file has it.
             assert!(back.to_lowercase() == text.to_lowercase(), "note {n}, rename {i}");
             texts_differ += usize::from(back != *text);

@@ -46,6 +46,8 @@ const SERVER = 'server'
 export const notes = new Map<string, Note>()
 /** Called after notes appeared, changed their path, got their first content or disappeared. */
 export const onNames = new Set<() => void>()
+/** Called after the text of a note has changed, here or elsewhere. */
+export const onText = new Set<(note: Note) => void>()
 export const sync = {
   /** Signed out and setup: the server is there, but wants to know who we are. */
   state: 'connecting' as 'connecting' | 'online' | 'offline' | 'signedout' | 'setup' | 'reset',
@@ -82,6 +84,18 @@ function addNote(row: Row, loaded = row.isNew || row.seq !== null): Note {
 function apply(note: Note, data: Uint8Array<ArrayBuffer>) {
   if (note.text) Y.applyUpdate(note.text.doc!, data, SERVER)
   else note.waiting.push(data)
+  textChanged(note)
+}
+function textChanged(note: Note) {
+  for (const f of onText) f(note)
+}
+
+/** The text as it is now. Unlike `textOf` it keeps nothing of it in memory. */
+export function textNow(note: Note): string {
+  if (note.text) return note.text.toString()
+  const doc = new Y.Doc()
+  for (const data of note.waiting) Y.applyUpdate(doc, data)
+  return doc.getText('md').toString()
 }
 
 export function textOf(note: Note): Y.Text {
@@ -265,6 +279,7 @@ function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   // It has come back since then, and the editor will follow in a moment.
   else if (now !== note) { apply(now, data); note = now }
   note.storing++
+  textChanged(note)
   sync.onStatus()
   const edit: Edit = { id: note.id, data, at: Date.now(), offline: sync.state !== 'online' }
   storeEdits([edit]).then(() => {
@@ -354,8 +369,10 @@ let seen = 0
 let counter = 0
 /** Pushes without an answer. */
 const inflight = new Map<number, { id: string; edits: Edit[]; again: boolean }>()
+/** What came of a request. Renaming also says how many links in how many notes it has changed. */
+export interface Answer { refused: string; links?: number; notes?: number }
 /** Requests without an answer, by their number. */
-const answers = new Map<number, (reason: string) => void>()
+const answers = new Map<number, (answer: Answer) => void>()
 /** Notes to fetch, and those the server was asked for. */
 const missing = new Set<string>()
 const asked = new Set<string>()
@@ -436,11 +453,11 @@ function sendAll() {
   flush()
 }
 
-/** Rename, delete, restore, revert. Resolves to '' or to the reason why it did not happen. */
-export async function request(t: string, id: string, more: object = {}): Promise<string> {
+/** Rename, delete, restore, revert. `refused` is '' or the reason why it did not happen. */
+export async function request(t: string, id: string, more: object = {}): Promise<Answer> {
   // What was typed before must arrive before. After a delete it would bring the note back.
   await save(w => result(w.meta.count()))
-  if (sync.state !== 'online') return 'offline'
+  if (sync.state !== 'online') return { refused: 'offline' }
   flush()
   return new Promise(resolve => {
     const re = ++counter
@@ -584,7 +601,7 @@ function drop(socket: WebSocket) {
   missing.clear()
   asked.clear()
   parts = []
-  for (const resolve of answers.values()) resolve('lost')
+  for (const resolve of answers.values()) resolve({ refused: 'lost' })
   answers.clear()
   if (sync.state !== 'reset') tryAgain('offline')
 }
@@ -725,7 +742,7 @@ async function control(m: any) {
     }
   } else if (m.t === 'problems') sync.problems = m.list
   else if (m.t === 'signin') sync.onSignin(m.name)
-  answers.get(m.re)?.(m.t === 'refused' ? m.reason : '')
+  answers.get(m.re)?.({ refused: m.t === 'refused' ? m.reason : '', links: m.links, notes: m.notes })
   answers.delete(m.re)
   sync.onStatus()
 }

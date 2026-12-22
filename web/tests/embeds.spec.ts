@@ -119,7 +119,7 @@ test('missing notes and loops show a message', async ({ page }) => {
 })
 
 test('arrow keys walk into an embed and out again', async ({ page }) => {
-  await page.locator('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line', { hasText: '![[Koffein]]' }).click()
+  await page.locator('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line.embed-line', { hasText: 'Koffein' }).first().click({ position: { x: 300, y: 8 } })
   await page.keyboard.press('ArrowDown')
   await page.keyboard.type('Q')
   expect((await note(page, 'Koffein')).startsWith('Q')).toBe(true)
@@ -218,7 +218,7 @@ for (const mode of ['inline', 'sheet']) for (const cursor of ['nowhere', 'page',
     await page.selectOption('#mode', mode)
     await openNote(page, 'Großtest (78 Embeds)')
     await reveal(page, '.embed[data-target="Baustein 10"]')
-    if (cursor === 'page') await page.locator('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line', { hasText: /^# Abschnitt 10$/ }).click()
+    if (cursor === 'page') await page.locator('#editor > .cm-editor > .cm-scroller > .cm-content > .cm-line', { hasText: /^Abschnitt 10$/ }).click()
     const last = page.locator('.embed[data-target="Baustein 9"] .cm-line', { hasText: 'Punkt zwei' }), next = page.locator('.embed[data-target="Baustein 10"]')
     if (cursor === 'embed') await last.click()
     const other = await device(browser, server, 'Baustein 9')

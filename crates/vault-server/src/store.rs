@@ -2,7 +2,7 @@
 
 pub mod accounts;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use vault_md::file::TextFile;
-use vault_md::links::{Names, rename_links};
+use vault_md::links::{self, Names, links, rename_links};
 use vault_md::path::{check_path, free_path, path_key};
 
 use crate::crdt::{Applied, Note, check};
@@ -68,6 +68,24 @@ INSERT INTO meta VALUES ('schema', 1), ('seq', 0);
 
 /// Why a request was refused, if it was.
 type Refused = Option<&'static str>;
+
+/// What renaming a note did to the links of all notes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Relinked {
+    pub links: usize,
+    pub notes: usize,
+}
+
+/// What undoing a renaming needs. Kept only while the server runs.
+struct Renaming {
+    id: Uuid,
+    from: String,
+    to: String,
+    /// The targets of all links in the notes it concerned, before and after.
+    notes: HashMap<Uuid, (Vec<String>, Vec<String>)>,
+}
+/// Undoing is offered for a few seconds, so a few are enough.
+const RENAMINGS: usize = 20;
 
 /// Runs in the store thread; what it returns runs after the commit.
 type Job = Box<dyn FnOnce(&mut Store) -> Box<dyn FnOnce()> + Send>;
@@ -137,6 +155,7 @@ pub struct Store {
     problems: Vec<String>,
     /// Always as in the database, so everything goes when a transaction is taken back.
     cache: HashMap<Uuid, Note>,
+    renamings: VecDeque<Renaming>,
 }
 
 struct Row {
@@ -170,7 +189,7 @@ impl Store {
         }
         ensure!(schema(&tx)? == 2, "Die Datenbank gehört zu einer anderen Version von Vault.");
         tx.commit()?;
-        Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new(), cache: HashMap::new() })
+        Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new(), cache: HashMap::new(), renamings: VecDeque::new() })
     }
 
     fn run(&mut self, mut jobs: mpsc::Receiver<Job>) {
@@ -228,6 +247,20 @@ impl Store {
         self.db.execute("INSERT OR IGNORE INTO meta VALUES ('demo', ?)", [demo])?;
         let was: bool = self.db.query_row("SELECT value FROM meta WHERE key = 'demo'", [], |r| r.get(0))?;
         ensure!(was == demo, "In diesem Ordner für --state liegen Daten der jeweils anderen Art (eigene Notizen oder Beispielnotizen).");
+        Ok(())
+    }
+
+    /// Which example notes came with a newer Vault than the one that was here before.
+    pub fn new_examples(&self, all: &[&'static str]) -> Result<Vec<&'static str>> {
+        let had: Option<String> = self.db.query_row("SELECT value FROM meta WHERE key = 'examples'", [], |r| r.get(0)).optional()?;
+        // Before this was written down there were these.
+        let had = had.unwrap_or_else(|| "Adenosin.md/Koffein und Schlaf.md/Koffein.md/Schlafdruck.md".into());
+        Ok(all.iter().copied().filter(|name| !had.split('/').any(|h| h == *name)).collect())
+    }
+
+    /// They are all in the folder now. One that is deleted or renamed later does not come back.
+    pub fn delivered_examples(&mut self, all: &[&'static str]) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('examples', ?)", [all.join("/")])?;
         Ok(())
     }
 
@@ -525,41 +558,104 @@ impl Store {
 
     /// Does what a device asks for. Besides the messages for everybody, the device gets one answer with the number of its request.
     pub fn answer(&mut self, conn: u64, re: u64, id: Uuid, op: &str, f: impl FnOnce(&mut Store) -> Result<Refused>) -> Result<()> {
-        let mut answer = match (f(self)?, self.row(id)?) {
+        let refused = f(self)?;
+        self.answer_with(conn, re, id, op, refused, json!({}))
+    }
+
+    /// `answer` for renaming, which also says how many links it changed. Without a path it takes back the last one.
+    pub fn answer_rename(&mut self, conn: u64, re: u64, id: Uuid, path: Option<&str>, who: Option<Who>) -> Result<()> {
+        let done = match path {
+            Some(path) => self.rename(id, path, who)?,
+            None => self.undo_rename(id, who)?,
+        };
+        let (refused, more) = match done {
+            Ok(Relinked { links, notes }) => (None, json!({ "links": links, "notes": notes })),
+            Err(reason) => (Some(reason), json!({})),
+        };
+        self.answer_with(conn, re, id, if path.is_some() { "rename" } else { "undo" }, refused, more)
+    }
+
+    fn answer_with(&mut self, conn: u64, re: u64, id: Uuid, op: &str, refused: Refused, mut more: Value) -> Result<()> {
+        let mut answer = match (refused, self.row(id)?) {
             (Some(reason), _) => refused_message(id, op, reason),
             (None, Some(row)) if !row.deleted => doc_message(id, &row.path, row.seq),
             _ => gone_message(id),
         };
-        answer["re"] = re.into();
+        more["re"] = re.into();
+        answer.as_object_mut().context("a message is an object")?.append(more.as_object_mut().context("a message is an object")?);
         self.send_json(conn, answer);
         Ok(())
     }
 
-    pub fn rename(&mut self, id: Uuid, path: &str, who: Option<Who>) -> Result<Refused> {
-        let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return Ok(Some("unknown")) };
+    pub fn rename(&mut self, id: Uuid, path: &str, who: Option<Who>) -> Result<std::result::Result<Relinked, &'static str>> {
+        self.rename_back(id, path, None, who)
+    }
+
+    /// Links that already meant the new name before are not its own, so renaming it back would not be the same.
+    fn undo_rename(&mut self, id: Uuid, who: Option<Who>) -> Result<std::result::Result<Relinked, &'static str>> {
+        let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return Ok(Err("unknown")) };
+        let Some(last) = self.renamings.iter().rposition(|r| r.id == id && r.to == row.path) else { return Ok(Err("renamed_since")) };
+        let last = self.renamings.remove(last).context("it was just found")?;
+        self.rename_back(id, &last.from, Some(&last), who)
+    }
+
+    fn rename_back(
+        &mut self,
+        id: Uuid,
+        path: &str,
+        undo: Option<&Renaming>,
+        who: Option<Who>,
+    ) -> Result<std::result::Result<Relinked, &'static str>> {
+        let Some(row) = self.row(id)?.filter(|r| !r.deleted) else { return Ok(Err("unknown")) };
+        let mut relinked = Relinked::default();
         if row.path == path {
-            return Ok(None);
+            return Ok(Ok(relinked));
         }
         if !check_path(path) {
-            return Ok(Some("path_invalid"));
+            return Ok(Err("path_invalid"));
         }
         if self.at_path(path)?.is_some_and(|other| other != id) {
-            return Ok(Some("path_taken"));
+            return Ok(Err("path_taken"));
         }
         let mut query = self.db.prepare("SELECT id, path FROM docs WHERE deleted_at IS NULL")?;
         let all = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(Uuid, String)>>>()?;
         drop(query);
         let names = Names::new(all.iter().map(|(_, path)| path.as_str()));
+        let after = Names::new(all.iter().map(|(other, was)| if *other == id { path } else { was.as_str() }));
+        let mut renaming = Renaming { id, from: row.path.clone(), to: path.to_owned(), notes: HashMap::new() };
         self.put_at(id, path)?;
         // Also the note itself, it may link to its own headings.
         for (id, _) in &all {
             let other = self.row(*id)?.context("a note is missing")?;
             let note = Note::load(&other.state)?;
-            if let Some(text) = rename_links(&note.text(), &names, &row.path, path) {
-                self.merge(&other, "links", Author::server(who), note.edit(&text))?;
+            let text = note.text();
+            let found = links(&text);
+            let targets = |text: &str| links(text).into_iter().map(|link| text[link.target].to_owned()).collect::<Vec<_>>();
+            let was = undo.and_then(|undo| undo.notes.get(&other.id));
+            let changes = match was {
+                // Its links are still as the renaming left them.
+                Some((before, now)) if before.len() == now.len() && *now == targets(&text) => {
+                    let new = found.iter().zip(before).filter(|(link, before)| text[link.target.clone()] != **before);
+                    new.map(|(link, before)| (link.target.clone(), before.clone())).collect()
+                }
+                _ => rename_links(&text, &names, &row.path, path),
+            };
+            if !changes.is_empty() || found.iter().any(|link| after.resolve(&link.name(&text)) == Some(path)) {
+                renaming.notes.insert(other.id, (targets(&text), targets(&links::replace(&text, &changes))));
+            }
+            if !changes.is_empty() {
+                self.merge(&other, "links", Author::server(who), note.replace(&changes))?;
+                relinked.links += changes.len();
+                relinked.notes += 1;
             }
         }
-        Ok(None)
+        if undo.is_none() {
+            self.renamings.push_back(renaming);
+            if self.renamings.len() > RENAMINGS {
+                self.renamings.pop_front();
+            }
+        }
+        Ok(Ok(relinked))
     }
 
     pub fn delete(&mut self, id: Uuid) -> Result<Refused> {
@@ -1002,6 +1098,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_example_note_is_delivered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let all = ["Koffein.md", "Neu.md"];
+        // As long as nobody says that it is there.
+        assert_eq!(store.new_examples(&all).unwrap(), ["Neu.md"]);
+        assert_eq!(store.new_examples(&all).unwrap(), ["Neu.md"]);
+        store.delivered_examples(&all).unwrap();
+        assert_eq!(store.new_examples(&all).unwrap(), Vec::<&str>::new());
+        assert_eq!(store.new_examples(&["Neu.md", "Neuer.md"]).unwrap(), ["Neuer.md"]);
+    }
+
+    #[test]
     fn a_database_with_own_notes_is_never_opened_as_example() {
         let dir = tempfile::tempdir().unwrap();
         for (file, demo) in [("a.db", false), ("b.db", true)] {
@@ -1114,7 +1223,7 @@ mod tests {
 
         store.found("Liste.md", &TextFile { text: "[[Tee]]".into(), bom: false, crlf: false }, [0; 32]).unwrap();
         let list = store.at_path("Liste.md").unwrap().unwrap();
-        store.rename(id, "Chai.md", Some(second)).unwrap();
+        store.rename(id, "Chai.md", Some(second)).unwrap().unwrap();
         assert_eq!(store.authorship(list), [("folder".into(), None, 7, None), ("server".into(), Some(second.device), 4, None)]);
     }
 

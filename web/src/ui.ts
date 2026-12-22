@@ -36,6 +36,7 @@ const reasons: Record<string, string> = {
   lost: 'Die Verbindung ist dabei abgebrochen. Ob es geklappt hat, siehst du, sobald sie wieder da ist.',
   path_taken: 'Eine Notiz mit diesem Namen gibt es schon.',
   path_invalid: 'Dieser Name geht nicht. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]',
+  renamed_since: 'Das geht nicht mehr. Die Notiz wurde inzwischen noch einmal umbenannt.',
   too_large: 'Das ist zu groß für den Server.'
 }
 export const explain = (reason: string) => toast(reasons[reason === 'offline' && sync.state === 'signedout' ? 'signedout' : reason]

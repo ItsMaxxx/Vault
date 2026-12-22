@@ -20,5 +20,5 @@ async fn the_demo_shows_only_the_example_notes() {
     let (_, welcome) = Device::hello(port).await;
     let mut names: Vec<&str> = welcome["docs"].as_array().unwrap().iter().map(|d| d["path"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["Adenosin.md", "Koffein und Schlaf.md", "Koffein.md", "Schlafdruck.md"]);
+    assert_eq!(names, ["Adenosin.md", "Koffein und Schlaf.md", "Koffein.md", "Links und Lesen.md", "Schlafdruck.md"]);
 }

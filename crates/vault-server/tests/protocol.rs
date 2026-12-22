@@ -168,11 +168,70 @@ async fn renaming_adapts_links_everywhere() {
         device.rest().await;
         assert_eq!(device.pull(list).await.1, "Heute [[Grüner Tee]] 🍵");
     }
+    // Only the sender hears how many links changed. This one would mean the renamed note now, so it gets its folder.
+    a.write("Alt/Tee.md", "").await;
+    a.write("Zwei.md", "[[Tee]] [[Grüner Tee]] [x](Grüner%20Tee.md)").await;
+    let answer = a.ask(json!({ "t": "rename", "id": tea, "path": "Tee.md" })).await;
+    assert_eq!((&answer["links"], &answer["notes"]), (&json!(4), &json!(2)));
     let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{list}/revisions")).await).unwrap();
-    assert_eq!((&history[0]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));
-    assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[0]["id"])).await, "Heute [[Tee]] 🍵");
+    assert_eq!((&history[1]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));
+    assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[1]["id"])).await, "Heute [[Tee]] 🍵");
 
     assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
+}
+
+/// A paragraph is one line and may be long. Whoever is writing in it must stay where they are.
+#[tokio::test]
+async fn renaming_leaves_the_rest_of_a_long_paragraph_alone() {
+    let server = server(false).await;
+    let mut a = server.device().await;
+    let (tea, _) = a.write("Tee.md", "").await;
+    let long = "viel Text ".repeat(300);
+    let (list, note) = a.write("Liste.md", &format!("{long}[[Tee]] {long}MITTE {long}[[Tee|x]]")).await;
+    let changes = a.ask(json!({ "t": "rename", "id": tea, "path": "Grüner Tee.md" })).await;
+    assert_eq!(changes["links"], 2);
+    // Written before the device knew of it.
+    let middle = note.text().find("MITTE").unwrap();
+    a.send(PUSH, list, 2, &note.replace(&[(middle..middle, "in der ".into())])).await;
+    a.rest().await;
+    let text = a.pull(list).await.1.replace(&long, "… ");
+    assert_eq!(text, "… [[Grüner Tee]] … in der MITTE … [[Grüner Tee|x]]");
+}
+
+#[tokio::test]
+async fn undoing_a_rename_changes_back_only_what_it_changed() {
+    let server = server(false).await;
+    let mut a = server.device().await;
+    let (tea, _) = a.write("Tee.md", "").await;
+    let texts = [("Plan.md", "[[Kaffee]] fehlt noch, [[tee]] gibt es"), ("Offen.md", "nur [[Kaffee]]"), ("Dann.md", "erst [[Tee]]")];
+    let mut ids = Vec::new();
+    let mut last = Note::default();
+    for (path, text) in texts {
+        let (id, note) = a.write(path, text).await;
+        ids.push(id);
+        last = note;
+    }
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Kaffee.md" })).await;
+    a.send(PUSH, ids[2], 2, &last.edit("erst [[Tee]], dann [[Tee|mehr]]")).await;
+    a.rest().await;
+    assert_eq!(a.pull(ids[2]).await.1, "erst [[Kaffee]], dann [[Tee|mehr]]");
+    let answer = a.ask(json!({ "t": "undo", "id": tea })).await;
+    assert_eq!((&answer["path"], &answer["links"], &answer["notes"]), (&json!("Tee.md"), &json!(2), &json!(2)));
+    assert_eq!(a.pull(ids[0]).await.1, texts[0].1);
+    assert_eq!(a.pull(ids[1]).await.1, texts[1].1);
+    // This one was edited since, so all of its links to the note are adapted.
+    assert_eq!(a.pull(ids[2]).await.1, "erst [[Tee]], dann [[Tee|mehr]]");
+
+    // Somebody else has given it another name since then.
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Chai.md" })).await;
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Mate.md" })).await;
+    let answer = a.ask(json!({ "t": "undo", "id": tea })).await;
+    assert_eq!(answer["path"], "Chai.md");
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Saft.md" })).await;
+    a.ask(json!({ "t": "undo", "id": tea })).await;
+    a.ask(json!({ "t": "undo", "id": tea })).await;
+    let answer = a.ask(json!({ "t": "undo", "id": tea })).await;
+    assert_eq!((&answer["t"], &answer["reason"]), (&json!("refused"), &json!("renamed_since")));
 }
 
 /// Every changed note is a message of its own.

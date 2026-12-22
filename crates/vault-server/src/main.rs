@@ -18,7 +18,7 @@ const RESET: [&str; 2] = ["anmeldung-zuruecksetzen", "anmeldung-zuruecksetzen.tx
 macro_rules! demo {
     ($($name:literal),*) => { &[$(($name, include_str!(concat!("../../../web/demo/", $name)))),*] };
 }
-const DEMO: &[(&str, &str)] = demo!["Adenosin.md", "Koffein und Schlaf.md", "Koffein.md", "Schlafdruck.md"];
+const DEMO: &[(&str, &str)] = demo!["Adenosin.md", "Koffein und Schlaf.md", "Koffein.md", "Links und Lesen.md", "Schlafdruck.md"];
 
 struct Args {
     state: PathBuf,
@@ -79,6 +79,18 @@ fn run(args: Args) -> Result<()> {
     }
     let store = Handle::open(&state.join("vault.db"))?;
     store.wait(move |s| s.open_as(demo))?;
+    if demo {
+        let names: Vec<_> = DEMO.iter().map(|d| d.0).collect();
+        let all = names.clone();
+        let new = store.wait(move |s| s.new_examples(&all))?;
+        for (name, text) in DEMO.iter().filter(|(name, _)| new.contains(name)) {
+            let file = notes.join(name);
+            if !file.exists() {
+                fs::write(file, text)?;
+            }
+        }
+        store.wait(move |s| s.delivered_examples(&names))?;
+    }
     if args.origin.is_some() {
         for file in RESET.map(|name| state.join(name)).iter().filter(|file| file.exists()) {
             // First the file: it must not take away the login again at every start.

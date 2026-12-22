@@ -551,7 +551,8 @@ test('an open window sends what a closed one without connection left behind', as
   await create(second, 'Neue Idee')
   await stored(second)
   await second.close()
-  await expect(status(page)).toContainText('2 Änderungen nur auf diesem Gerät')
+  // It looks every few seconds, perhaps just between the two.
+  await expect(status(page)).toContainText(/[12] Änderung(en)? nur auf diesem Gerät/)
   const other = await device(browser, server)
   await expect.poll(() => text(other, 'Neue Idee'), { timeout: 10_000 }).toBe('')
   await has(other, 'Schlafdruck', 'Hinterlassen')

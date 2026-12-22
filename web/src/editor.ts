@@ -1,5 +1,4 @@
 import { defaultKeymap, indentWithTab, insertNewlineAndIndent } from '@codemirror/commands'
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
 import { Decoration, DecorationSet, EditorView, keymap, ViewPlugin, WidgetType } from '@codemirror/view'
@@ -8,18 +7,21 @@ import { yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
 import { findNote, getNote } from './notes'
+import { focusAt, preview, refreshLinks } from './preview'
 import { findSection, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
-import { onNames } from './sync'
-
-export type Mode = 'inline' | 'sheet'
-export const settings: { mode: Mode; openSheet: (target: string) => void; tooLarge: () => void } = { mode: 'inline', openSheet: () => {}, tooLarge: () => {} }
+import { notes, onNames } from './sync'
+import { live, measure, settings } from './views'
 
 // With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
 ;(EditorView as unknown as { EDIT_CONTEXT: boolean }).EDIT_CONTEXT = false
 
-/** All open editors with the text they show, so the page can check that they agree. */
-export const live = new Map<EditorView, Y.Text>()
+let names = ''
+onNames.add(() => {
+  const now = [...notes.values()].map(n => n.path).join('\n')
+  if (now !== names) refreshLinks()
+  names = now
+})
 
 const MAX_DEPTH = 3
 const EMBED = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/
@@ -31,6 +33,7 @@ const look = syntaxHighlighting(HighlightStyle.define([
   { tag: t.heading3, fontSize: '1.1em', fontWeight: '700' },
   { tag: t.strong, fontWeight: '700' },
   { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
   { tag: t.monospace, fontFamily: 'ui-monospace, monospace' },
   { tag: t.processingInstruction, color: 'var(--muted)' }
 ]))
@@ -150,14 +153,6 @@ const embeds = (page: string, trail: Y.Text[]) => StateField.define<DecorationSe
   provide: f => EditorView.decorations.from(f)
 })
 
-/** Moves the cursor into another editor. Chrome on Android puts it at the start unless it is there before the focus. */
-export function focusAt(view: EditorView, pos: number) {
-  view.dispatch({ selection: { anchor: pos }, scrollIntoView: true })
-  const at = view.domAtPos(pos)
-  getSelection()?.collapse(at.node, at.offset)
-  view.focus()
-}
-
 /** Arrow keys walk from an embed back into the page around it. */
 function leaveEmbed(host: EditorView, dom: HTMLElement): Extension {
   const leave = (dir: -1 | 1) => (view: EditorView) => {
@@ -212,14 +207,6 @@ function keepPlace(view: EditorView) {
     return height > view.contentHeight ? view.lineBlockAt(0) : anchorAt.call(viewState, height)
   }
 }
-/**
- * The editors around this one look first how high it is now. Otherwise they would move the page once more.
- * Being asked to measure something also makes CodeMirror correct the place after it has drawn more lines, which it forgets otherwise.
- */
-const measure = (view: EditorView) => view.requestMeasure({
-  key: measure,
-  read() { for (const [outer] of live) if (outer !== view && outer.dom.contains(view.dom)) (outer as unknown as { measure: () => void }).measure() }
-})
 const measureChanges = ViewPlugin.define(view => ({ update(u) { if (u.docChanged || u.viewportChanged) measure(view) } }))
 
 export interface EditorOptions {
@@ -246,8 +233,8 @@ export function createEditor(o: EditorOptions): EditorView {
         o.section ? sectionOnly(o.section, o.section.anchor) : [],
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
+        preview,
         keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
-        markdown({ base: markdownLanguage }),
         look,
         EditorView.lineWrapping,
         EditorView.scrollMargins.of(view => ({ top: barHeight(view) })),

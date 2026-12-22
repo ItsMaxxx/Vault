@@ -78,7 +78,15 @@ async function account(page: Page) {
   await expect(page.locator('#info-title')).toHaveText('Konto')
 }
 const row = (page: Page, text: string) => page.locator('#info .row').filter({ hasText: text })
-const databases = (page: Page) => page.evaluate(async () => (await indexedDB.databases()).map(d => d.name))
+/** The page may just be loading again, which it does after it has deleted its notes or found another vault. */
+async function databases(page: Page): Promise<(string | undefined)[]> {
+  for (let tries = 0; ; tries++) {
+    try { return await page.evaluate(async () => (await indexedDB.databases()).map(d => d.name)) } catch (error) {
+      if (tries === 3 || !String(error).includes('Execution context was destroyed')) throw error
+      await page.waitForLoadState()
+    }
+  }
+}
 
 /** The server does what it is asked for, but the answer never arrives. */
 const loseAnswer = (page: Page, path: string) => page.route(`**/api/v1/${path}`, async route => { await route.fetch(); await route.abort() })

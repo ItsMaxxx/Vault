@@ -8,7 +8,9 @@ export const saved = (page: Page) => expect(status(page)).toContainText('Alles a
 export const stored = (page: Page) => expect(status(page)).not.toContainText('Speichert')
 export const text = (page: Page, name: string) => page.evaluate(n => (window as any).vault.getNote(n)?.toString() as string | undefined, name)
 export const has = (page: Page, name: string, part: string) => expect.poll(() => text(page, name)).toContain(part)
-export const wake = (page: Page) => page.evaluate(() => dispatchEvent(new Event('online')))
+/** The page may have noticed by itself and be loading again already. */
+export const wake = (page: Page) => page.evaluate(() => { dispatchEvent(new Event('online')) })
+  .catch(error => { if (!String(error).includes('Execution context was destroyed')) throw error })
 export const editor = (page: Page) => page.locator('#editor > .cm-editor > .cm-scroller > .cm-content')
 
 /** Types at the end of the open note and waits until the device has stored it. */

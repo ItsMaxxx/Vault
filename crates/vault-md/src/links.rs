@@ -1,7 +1,9 @@
-//! Finds `[[links]]` and `![[embeds]]`, decides which note they mean and adjusts them when a note is renamed.
+//! Finds `[[links]]`, `![[embeds]]` and `[links](to.md)`, decides which note they mean and adjusts them when a note is renamed.
+//! The website does the same in `web/src/links.ts`; both read the examples in `tests/links.json`.
 
 use crate::path::{path_key, split_md};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     ops::Range,
 };
@@ -14,6 +16,113 @@ pub struct Link {
     pub embed: bool,
     /// Bytes of the note name or path, without `#anchor` and `|alias`. Empty for `[[#anchor]]`.
     pub target: Range<usize>,
+    pub form: Form,
+    /// In a text in single quotes in the YAML block, where an apostrophe is written twice.
+    pub quoted: bool,
+}
+
+/// How the target is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// `[[Grüner Tee]]`
+    Wiki,
+    /// `[x](Grüner%20Tee.md)`
+    Plain,
+    /// `[x](<Grüner Tee.md>)`
+    Angle,
+}
+
+impl Link {
+    /// The name or path of the note this link means, as `Names` wants it.
+    pub fn name<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let target = without_dots(&text[self.target.clone()]);
+        let name = if self.form == Form::Wiki { Cow::Borrowed(target) } else { decode(target) };
+        if self.quoted && name.contains("''") { Cow::Owned(name.replace("''", "'")) } else { name }
+    }
+
+    /// How a path is written in place of this one. `None` if there is no way to.
+    fn write(&self, path: &str) -> Option<String> {
+        // Folders that come from the disk may have such names.
+        if self.form == Form::Wiki && path.contains(['#', '|', '[', ']']) {
+            return None;
+        }
+        let written = encode(path, self.form);
+        Some(if self.quoted { written.replace('\'', "''") } else { written })
+    }
+}
+
+/// Takes `/`, `./` and `../` off the start of a target.
+fn without_dots(target: &str) -> &str {
+    let mut path = target;
+    while let Some(rest) = ["/", "./", "../"].iter().find_map(|dots| path.strip_prefix(dots)) {
+        path = rest;
+    }
+    path
+}
+
+/// Whether a text in single quotes is still open at the end of `before`, the start of a line in the YAML block.
+fn in_single_quotes(before: &str) -> bool {
+    let mut open = None;
+    // The last letter that is no space, and the quote that ended right before this letter.
+    let (mut last, mut ended) = (None, None);
+    for c in before.chars() {
+        let quote = Some(c).filter(|c| ['\'', '"'].contains(c));
+        if open.is_some() {
+            if quote == open {
+                (open, ended) = (None, quote);
+            }
+        } else {
+            // Two of them inside of the text stand for one.
+            if quote.is_some() && (quote == ended || last.is_none_or(|last| [':', '-', '[', ',', '{'].contains(&last))) {
+                open = quote;
+            }
+            ended = None;
+        }
+        if !c.is_whitespace() {
+            last = Some(c);
+        }
+    }
+    open == Some('\'')
+}
+
+fn decode(target: &str) -> Cow<'_, str> {
+    if !target.contains('%') {
+        return Cow::Borrowed(target);
+    }
+    let bytes = target.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_or(Cow::Borrowed(target), Cow::Owned)
+}
+
+fn encode(path: &str, form: Form) -> String {
+    match form {
+        Form::Wiki => path.to_owned(),
+        Form::Angle => path.replace('%', "%25").replace('#', "%23"),
+        Form::Plain => path
+            .chars()
+            .map(|c| {
+                if c.is_whitespace() || matches!(c, '%' | '#' | '(' | ')') {
+                    c.to_string().bytes().map(|b| format!("%{b:02X}")).collect()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect(),
+    }
 }
 
 /// All links in reading order. Indented code counts as text: in lists it cannot be told apart without a full Markdown parser.
@@ -21,6 +130,10 @@ pub fn links(text: &str) -> Vec<Link> {
     let mut out = Vec::new();
     let mut at = front_matter(text);
     scan(text, 0..at, false, &mut out);
+    for link in &mut out {
+        let line = text[..link.target.start].rfind('\n').map_or(0, |newline| newline + 1);
+        link.quoted = in_single_quotes(&text[line..link.target.start]);
+    }
     let mut fences: Vec<Fence> = Vec::new();
     // Inline code may span lines, but not blocks.
     let mut block = at..at;
@@ -163,6 +276,8 @@ fn scan(text: &str, block: Range<usize>, inline_code: bool, out: &mut Vec<Link>)
         last.insert(len, at);
         at += len;
     }
+    // Open `[`, and whether there is a `!` in front.
+    let mut brackets: Vec<bool> = Vec::new();
     let mut i = block.start;
     while i < bytes.len() {
         let embed = bytes[i..].starts_with(b"![[");
@@ -188,7 +303,7 @@ fn scan(text: &str, block: Range<usize>, inline_code: bool, out: &mut Vec<Link>)
             match stop.map(|len| from + len).filter(|to| bytes[*to] == b']') {
                 Some(to) => {
                     if to > from {
-                        out.push(Link { embed, target: target(text, from..to) });
+                        out.push(Link { embed, target: target(text, from..to), form: Form::Wiki, quoted: false });
                     }
                     i = to + 2;
                 }
@@ -196,8 +311,69 @@ fn scan(text: &str, block: Range<usize>, inline_code: bool, out: &mut Vec<Link>)
             }
         } else {
             i += 1;
+            if bytes[i - 1] == b'[' {
+                brackets.push(i > block.start + 1 && bytes[i - 2] == b'!');
+            } else if bytes[i - 1] == b']'
+                && let Some(embed) = brackets.pop()
+                && let Some((target, form, end)) = destination(bytes, i)
+            {
+                // An address in the web is no note. Names have no colon.
+                if !bytes[target.clone()].contains(&b':') && !bytes[target.clone()].starts_with(b"//") {
+                    out.push(Link { embed, target, form, quoted: false });
+                }
+                i = end;
+            }
         }
     }
+}
+
+/// Reads `(target#anchor "title")` at `at`. Returns the target without the anchor, and where the parenthesis ends.
+fn destination(bytes: &[u8], at: usize) -> Option<(Range<usize>, Form, usize)> {
+    let space = |at: usize| at + bytes[at..].iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    if bytes.get(at) != Some(&b'(') {
+        return None;
+    }
+    let mut from = space(at + 1);
+    let form = if bytes.get(from) == Some(&b'<') { Form::Angle } else { Form::Plain };
+    let mut to;
+    let mut end;
+    if form == Form::Angle {
+        from += 1;
+        to = from + bytes[from..].iter().position(|b| matches!(b, b'<' | b'>' | b'\n'))?;
+        if bytes[to] != b'>' {
+            return None;
+        }
+        end = to + 1;
+    } else {
+        let mut open = 0;
+        to = from;
+        while let Some(byte) = bytes.get(to) {
+            match byte {
+                // Like CommonMark. Without a limit, thousands of these would each be read up to the end.
+                b'(' if open == 32 => return None,
+                b'(' => open += 1,
+                b')' if open == 0 => break,
+                b')' => open -= 1,
+                byte if byte.is_ascii_whitespace() => break,
+                _ => {}
+            }
+            to += 1;
+        }
+        end = to;
+    }
+    let after = space(end);
+    if after > end
+        && let Some(quote @ (b'"' | b'\'')) = bytes.get(after)
+    {
+        let title = after + 1;
+        end = title + bytes[title..].iter().position(|b| b == quote || *b == b'\n').filter(|len| bytes[title + len] == *quote)? + 1;
+    }
+    end = space(end);
+    if bytes.get(end) != Some(&b')') || to == from {
+        return None;
+    }
+    to = bytes[from..to].iter().position(|b| *b == b'#').map_or(to, |len| from + len);
+    Some((from..to, form, end + 1))
 }
 
 fn target(text: &str, inner: Range<usize>) -> Range<usize> {
@@ -221,12 +397,19 @@ pub struct Names {
     by_file_name: HashMap<String, BTreeMap<Rank, String>>,
 }
 
-/// Length and key of a path. The smallest wins.
-type Rank = (usize, String);
+/// The smallest wins.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    len: usize,
+    /// JavaScript compares texts by these, and emoji have another place among them than among all characters.
+    utf16: Vec<u16>,
+    key: String,
+}
 
 fn rank(path: &str) -> Rank {
     let key = path_key(path);
-    (key.encode_utf16().count(), key)
+    let utf16: Vec<_> = key.encode_utf16().collect();
+    Rank { len: utf16.len(), utf16, key }
 }
 
 fn target_key(target: &str) -> String {
@@ -246,7 +429,7 @@ impl Names {
         let mut by_file_name: HashMap<String, BTreeMap<Rank, String>> = HashMap::new();
         for path in paths {
             let rank = rank(path);
-            by_file_name.entry(file_name(&rank.1).to_owned()).or_default().insert(rank, path.to_owned());
+            by_file_name.entry(file_name(&rank.key).to_owned()).or_default().insert(rank, path.to_owned());
         }
         Self { by_file_name }
     }
@@ -257,38 +440,57 @@ impl Names {
 
     fn best(&self, target: &str, except: Option<&str>) -> Option<(&Rank, &str)> {
         let same_name = self.by_file_name.get(file_name(target))?.iter().map(|(rank, path)| (rank, path.as_str()));
-        same_name.into_iter().find(|(rank, path)| Some(*path) != except && matches(&rank.1, target))
+        same_name.into_iter().find(|(rank, path)| Some(*path) != except && matches(&rank.key, target))
     }
 }
 
-/// The text after `old` was renamed to `new`, or `None` if no link in it changes. `new` must be free and pass `check_path`.
-pub fn rename_links(text: &str, before: &Names, old: &str, new: &str) -> Option<String> {
-    let new_rank = rank(new);
-    let leads_to_new = |target: &str| {
-        let key = target_key(target);
-        matches(&new_rank.1, &key) && before.best(&key, Some(old)).is_none_or(|(other, _)| new_rank < *other)
-    };
-    let folders = |path: &str| path.matches('/').count();
+/// What to replace in the old text, and by what.
+pub type Change = (Range<usize>, String);
+
+pub fn replace(text: &str, changes: &[Change]) -> String {
     let mut out = String::new();
     let mut copied = 0;
+    for (range, new) in changes {
+        out += &text[copied..range.start];
+        out += new;
+        copied = range.end;
+    }
+    out + &text[copied..]
+}
+
+/// The changed links after `old` was renamed to `new`, in reading order.
+/// `new` must be free and pass `check_path`. Links to other notes change only if they would mean `new` now.
+pub fn rename_links(text: &str, before: &Names, old: &str, new: &str) -> Vec<Change> {
+    let new_rank = rank(new);
+    let means = |key: &str, path: &str| {
+        let other = before.best(key, Some(old));
+        let renamed = matches(&new_rank.key, key) && other.is_none_or(|(other, _)| new_rank < *other);
+        if renamed { path == new } else { other.is_some_and(|(_, other)| path == other) }
+    };
+    let folders = |path: &str| path.matches('/').count();
+    let mut changes = Vec::new();
     for link in links(text) {
-        let target = &text[link.target.clone()];
-        if before.resolve(target) != Some(old) || file_name(old) == file_name(new) && leads_to_new(target) {
+        let name = link.name(text);
+        let key = target_key(&name);
+        let Some((_, meant)) = before.best(&key, None) else { continue };
+        let path = if meant == old { new } else { meant };
+        if file_name(meant) == file_name(path) && means(&key, path) {
             continue;
         }
         // Keep as many folders as the link had (all, if it had all), and add more only if it would mean another note.
-        let had = folders(target);
-        let keep = if had > 0 && had == folders(old) { folders(new) } else { had.min(folders(new)) };
-        let whole = format!("{}{}", split_md(new).0, split_md(target).1);
-        let shorter = (keep..=folders(new)).map(|n| whole.splitn(folders(new) - n + 1, '/').last().unwrap_or(&whole));
-        let renamed = shorter.into_iter().find(|target| leads_to_new(target)).unwrap_or(new);
-        if renamed != target {
-            out += &text[copied..link.target.start];
-            out += renamed;
-            copied = link.target.end;
+        let had = folders(&name);
+        // With dots a program counts from the folder of the note; only the whole path means the same everywhere.
+        let whole_path = had > 0 && had == folders(meant)
+            || text[link.target.clone()].starts_with(['/', '.']) && without_dots(&text[link.target.clone()]).len() < link.target.len();
+        let keep = if whole_path { folders(path) } else { had.min(folders(path)) };
+        let whole = format!("{}{}", split_md(path).0, split_md(&name).1);
+        let mut shorter = (keep..=folders(path)).map(|n| whole.splitn(folders(path) - n + 1, '/').last().unwrap_or(&whole));
+        let Some(renamed) = link.write(shorter.find(|target| means(&target_key(target), path)).unwrap_or(path)) else { continue };
+        if renamed != text[link.target.clone()] {
+            changes.push((link.target, renamed));
         }
     }
-    (copied > 0).then(|| out + &text[copied..])
+    changes
 }
 
 #[cfg(test)]
@@ -299,77 +501,15 @@ mod tests {
         links(text).into_iter().map(|link| &text[link.target]).collect()
     }
 
-    #[test]
-    fn the_target_is_only_the_name() {
-        for (text, target) in [
-            ("[[Tee]]", "Tee"),
-            ("a ![[Ordner/Grüner Tee.md#Wirkung|200]] b", "Ordner/Grüner Tee.md"),
-            ("[[Tee#^abc]]", "Tee"),
-            ("| [[Tee\\|heiß]] | x |", "Tee"),
-            ("| [[Tee#Sorten\\|heiß]] |", "Tee"),
-            ("[[ Tee |x]]", "Tee"),
-            ("[[#Oben]]", ""),
-            ("[[[Tee]]]", "Tee"),
-            ("[[offen [[Tee]]", "Tee"),
-            ("\\\\[[Tee]]", "Tee"),
-        ] {
-            assert_eq!(found(text), [target], "{text}");
-        }
-        let embeds = |text| links(text).iter().map(|link| link.embed).collect::<Vec<_>>();
-        assert_eq!(embeds("![[a]] [[b]] \\![[c]]"), [true, false, false]);
-        for text in ["[[]]", "[[a\nb]]", "[[a", "\\[[a]]", "[[a]", "[a]]"] {
-            assert!(found(text).is_empty(), "{text}");
-        }
-    }
-
-    #[test]
-    fn links_are_found_wherever_obsidian_finds_them() {
-        let text = "---\nup: \"[[a]]\"\ncode: ` ```\nlist:\n  - '[[b]]'\n---\n# T [[c]]\n> [!info] [[d]]\n> - [[e]]\n\n|x|\n|-|\n|[[f\\|g]]|\n\n1. x\n\t- [[h]]\n";
-        assert_eq!(found(text), ["a", "b", "c", "d", "e", "f", "h"]);
-        assert_eq!(found("---\nkein Ende\n```\n[[a]]"), Vec::<&str>::new());
-    }
-
-    #[test]
-    fn code_holds_no_links() {
-        for text in [
-            "```\n[[no]]\n```\n[[yes]]",
-            "~~~java\n[[no]]\n```\n[[no]]\n~~~\n[[yes]]",
-            "````\n```\n[[no]]\n```\n````\n[[yes]]",
-            "```\n    ```\n[[no]]\n```\n[[yes]]",
-            "```\n- ```\n[[no]]\n```\n[[yes]]",
-            "- ```\n  [[no]]\n  ```\n- [[yes]]",
-            "1. x\n\t- ```java\n\t  [[no]]\n\t  ```\n[[yes]]",
-            "> ```\n> [[no]]\n> ```\n> [[yes]]",
-            "> ```\n> [[no]]\n[[yes]]",
-            "```x``` [[yes]] `[[no]]` ``a ` [[no]]``",
-            "`a\n[[no]]` [[yes]]",
-            "allein ` [[yes]]\n\n`[[no]]`",
-            "# allein `\n[[yes]] `",
-            "> allein `\n[[yes]] `",
-            "| ` |\n| [[yes]] ` |",
-            "`\\` [[yes]] `",
-            "\\` [[yes]] `",
-        ] {
-            assert_eq!(found(text), ["yes"], "{text}");
-        }
-    }
-
     /// Backticks in runs of 1, 2, 3 …: none is ever closed, and each used to be compared with all others.
     #[test]
-    fn many_open_backticks_take_little_time() {
-        let text: String = (1..700).map(|n| "`".repeat(n) + "a").collect();
-        let start = std::time::Instant::now();
-        assert_eq!(found(&(text + "[[Tee]]")), ["Tee"]);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
-    }
-
-    #[test]
-    fn columns_hold_markdown() {
-        let text = "````col\n```col-md\nflexGrow=1\n===\n![[a]]\n```\n```java\n[[no]]\n```\n```col-md\n`[[no]]` [[b]]\n```\n````\n[[c]]\n```\n[[no]]\n```\n";
-        assert_eq!(found(text), ["a", "b", "c"]);
-        // Closing the outer block also closes what was left open inside.
-        assert_eq!(found("````col\n```java\n[[no]]\n````\n[[a]]"), ["a"]);
-        assert_eq!(found("> ```col-md\n> [[a]]\n> ~~~\n> [[no]]\n> ~~~\n> ```\n[[b]]"), ["a", "b"]);
+    fn many_open_marks_take_little_time() {
+        let backticks: String = (1..700).map(|n| "`".repeat(n) + "a").collect();
+        for text in [backticks, "[x](".repeat(50_000), "[x](<".repeat(50_000), "[x](a \"".repeat(50_000), "[".repeat(200_000)] {
+            let start = std::time::Instant::now();
+            assert_eq!(found(&(text + "\n\n[[Tee]]")), ["Tee"]);
+            assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+        }
     }
 
     #[test]
@@ -415,10 +555,39 @@ mod tests {
             ("Tee.md", "TEE.md", "[[Tee]]", "[[TEE]]"),
             // `[[Tee.md]]` would mean Tee.md.
             ("a/Kaffee.md", "a/Tee.md.md", "[[Kaffee]]", "[[a/Tee.md.md]]"),
+            // Markdown links.
+            ("Tee.md", "Grüner (100%) Tee.md", "[x](Tee.md#A \"y\")", "[x](Grüner%20%28100%25%29%20Tee.md#A \"y\")"),
+            ("Tee.md", "Grüner Tee.md", "![x](<Tee.md>) [y](Tee)", "![x](<Grüner Tee.md>) [y](Grüner%20Tee)"),
+            ("a/b/Saft.md", "a/b/Most.md", "[x](../b/Saft.md) [y](b/Saft.md)", "[x](a/b/Most.md) [y](b/Most.md)"),
+            // `[[Kaffee]]` would mean the renamed note now.
+            ("Tee.md", "Kaffee.md", "[[Tee]] [[Kaffee|x]] [k](Kaffee.md)", "[[Kaffee]] [[a/Kaffee|x]] [k](a/Kaffee.md)"),
         ] {
-            assert_eq!(rename_links(text, &names, old, new).as_deref(), Some(expected), "{old} -> {new}");
+            assert_eq!(replace(text, &rename_links(text, &names, old, new)), expected, "{old} -> {new}");
         }
-        assert_eq!(rename_links("[[Saft]] Tee [[Unbekannt]]", &names, "Tee.md", "Chai.md"), None);
-        assert_eq!(rename_links("[[Kaffee]]", &names, "a/Kaffee.md", "x/Kaffee.md"), None);
+        assert_eq!(rename_links("[[Saft]] Tee [[Unbekannt]]", &names, "Tee.md", "Chai.md"), []);
+        assert_eq!(rename_links("[[Kaffee]]", &names, "a/Kaffee.md", "x/Kaffee.md"), []);
+        assert_eq!(rename_links("[[Tee]] [[Tee]] [[Milch]]", &names, "Tee.md", "Chai.md").len(), 2);
+    }
+
+    #[test]
+    fn signs_with_a_meaning_are_written_so_that_the_link_still_leads_there() {
+        let names = Names::new(["Eins.md", "C#/Kakao.md", "Omas Tee.md"].into_iter());
+        // There is no way to write this folder in double brackets.
+        let text = "[[Kakao]] [k](Kakao.md) [k](<Kakao.md>)";
+        let renamed = replace(text, &rename_links(text, &names, "Eins.md", "Kakao.md"));
+        assert_eq!(renamed, "[[Kakao]] [k](C%23/Kakao.md) [k](<C%23/Kakao.md>)");
+        assert!(links(&renamed)[1..].iter().all(|link| link.name(&renamed) == "C#/Kakao.md"));
+
+        let text = "---\na: '[[Omas Tee]]'\nb: \"[[Omas Tee]]\"\nc: [[Omas Tee]]\n---\n'[[Omas Tee]]'";
+        let there = replace(text, &rename_links(text, &names, "Omas Tee.md", "Oma's Tee.md"));
+        assert_eq!(there, "---\na: '[[Oma''s Tee]]'\nb: \"[[Oma's Tee]]\"\nc: [[Oma's Tee]]\n---\n'[[Oma's Tee]]'");
+        let after = Names::new(["Oma's Tee.md"].into_iter());
+        assert_eq!(replace(&there, &rename_links(&there, &after, "Oma's Tee.md", "Omas Tee.md")), text);
+    }
+
+    #[test]
+    fn of_equally_long_paths_the_same_one_wins_as_in_javascript() {
+        let names = Names::new(["\u{ff21}\u{ff22}/K.md", "\u{1f600}/K.md"].into_iter());
+        assert_eq!(names.resolve("K"), Some("\u{1f600}/K.md"));
     }
 }

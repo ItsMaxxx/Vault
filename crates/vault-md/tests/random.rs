@@ -3,11 +3,11 @@
 use std::cell::RefCell;
 use vault_md::{
     file::TextFile,
-    links::{Names, links, rename_links},
+    links::{Names, links, rename_links, replace},
     path::{check_path, free_path},
 };
 
-const PIECES: [&str; 41] = [
+const PIECES: [&str; 47] = [
     "[[",
     "[[",
     "]]",
@@ -49,6 +49,12 @@ const PIECES: [&str; 41] = [
     "\u{2028}",
     "/",
     ".",
+    "](",
+    ")",
+    "(",
+    "[x](Tee.md)",
+    "[x](<a/Tee.md>)",
+    "[x](../Milch)",
 ];
 
 struct Random(u64);
@@ -77,8 +83,8 @@ fn renaming_keeps_everything_but_the_name() {
         let old = paths[random.below(paths.len())];
         let new = ["Chai.md", "a/Chai.md", "x/y/Milch.md", "x/y/Tee.md", "c/b/Tee.md"][random.below(5)];
         let after = Names::new(paths.into_iter().map(|path| if path == old { new } else { path }));
-        let result = rename_links(&text, &before, old, new);
-        let changed = result.as_deref().unwrap_or(&text);
+        let changes = rename_links(&text, &before, old, new);
+        let changed = &replace(&text, &changes);
         let (was, is) = (links(&text), links(changed));
         assert_eq!(was.len(), is.len(), "{text:?}");
         let (mut was_end, mut is_end) = (0, 0);
@@ -86,16 +92,19 @@ fn renaming_keeps_everything_but_the_name() {
             assert_eq!(was.embed, is.embed);
             assert_eq!(text[was_end..was.target.start], changed[is_end..is.target.start], "{text:?}");
             (was_end, is_end) = (was.target.end, is.target.end);
-            let (target, now) = (&text[was.target.clone()], &changed[is.target.clone()]);
-            if before.resolve(target) == Some(old) {
-                assert_eq!(after.resolve(now), Some(new), "{target} -> {now}");
-                renamed += 1;
-            } else {
-                assert_eq!(target, now);
+            let (target, now) = (was.name(&text), is.name(changed));
+            match before.resolve(&target) {
+                Some(path) if path == old => {
+                    assert_eq!(after.resolve(&now), Some(new), "{target} -> {now}");
+                    renamed += 1;
+                }
+                // Links to other notes still mean them.
+                Some(path) => assert_eq!(after.resolve(&now), Some(path), "{target} -> {now}"),
+                None => assert_eq!(target, now),
             }
         }
         assert_eq!(text[was_end..], changed[is_end..], "{text:?}");
-        assert_eq!(result.is_some(), text != changed);
+        assert_eq!(changes.is_empty(), text == *changed);
     }
     assert!(renamed > 1000, "only {renamed} links were renamed");
 }

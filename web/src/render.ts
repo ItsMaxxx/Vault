@@ -1,0 +1,146 @@
+import { Text } from '@codemirror/state'
+import { SyntaxNode } from '@lezer/common'
+import { noteTarget, wikiParts } from './links'
+import { formula } from './math'
+import { findNote } from './notes'
+import { Target } from './views'
+
+// Draws Markdown as elements. Everything goes through `createElement` and text, never as HTML, so a note cannot bring its own.
+
+/** Other files than notes. Showing them comes later. */
+const FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|pdf|mp[34]|m4a|wav|ogg|webm|mov|canvas|base|docx?|xlsx?|pptx?|zip)$/i
+export const isFile = (name: string) => FILE.test(name) && !findNote(name)
+
+/** Only addresses that open a page or a program for writing, never `javascript:`. */
+export function webAddress(url: string): string | null {
+  if (/^(https?|mailto|tel|obsidian):/i.test(url)) return url
+  return /^www\./i.test(url) ? `https://${url}` : /^[^\s@/:]+@[^\s@/:]+$/.test(url) ? `mailto:${url}` : null
+}
+
+/** What a link element needs so that a click on it finds its way, see `linkAt`. Null if it leads nowhere. */
+export function linkAttributes({ name, anchor, url }: Target): Record<string, string> {
+  if (url) return { class: 'link web', role: 'link', 'data-url': url, title: url }
+  const missing = name && !findNote(name) && !isFile(name)
+  return { class: missing ? 'link missing' : 'link', role: 'link', 'data-name': name, 'data-anchor': anchor }
+}
+export function targetOf(element: HTMLElement): Target {
+  const { name = '', anchor = '', url } = element.dataset
+  return { name, anchor, url }
+}
+
+/** Where `[text](target)` leads. */
+export function markdownTarget(target: string): Target | null {
+  const inner = target.replace(/^<|>$/g, '')
+  const url = webAddress(inner)
+  return url ? { name: '', anchor: '', url } : noteTarget(inner)
+}
+
+/** The address of `[text](address)`. The text may be an address, too, but it leads nowhere by itself then. */
+export function linkUrl(link: SyntaxNode): SyntaxNode | undefined {
+  const end = link.getChildren('LinkMark')[1]
+  return end && link.getChildren('URL').find(url => url.from >= end.to)
+}
+export function insideLink(node: SyntaxNode): boolean {
+  for (let up = node.parent; up; up = up.parent) if ((up.name === 'Link' || up.name === 'Image') && linkUrl(up)) return true
+  return false
+}
+
+/** What a link without a text of its own shows: `Tee > Sorten`. */
+export const linkText = (name: string, anchor: string) => [name, ...anchor.split('#')].filter(Boolean).join(' › ')
+
+export const WRAPPERS: Record<string, string> = { Emphasis: 'em', StrongEmphasis: 'strong', Strikethrough: 's', Highlight: 'mark', InlineCode: 'code' }
+/** Tags that only change how a text looks. */
+export const PLAIN_TAGS = /^<(\/?)(u|ins|b|strong|i|em|s|del|sub|sup|mark|small|kbd)\s*>$/i
+export const BREAK = /^<br\s*\/?>$/i
+
+export function element(tag: string, attributes: Record<string, string> = {}, text = '') {
+  const e = document.createElement(tag)
+  e.textContent = text
+  for (const [name, value] of Object.entries(attributes)) e.setAttribute(name, value)
+  return e
+}
+
+/** Draws what is inside of `node` between two places. */
+export function renderInline(parent: HTMLElement, doc: Text, node: SyntaxNode, from: number, to: number, changed: () => void, macros: string) {
+  let out = parent
+  let pos = from
+  const text = (end: number) => { if (end > pos) out.append(doc.sliceString(pos, end)); pos = Math.max(pos, end) }
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.to <= from || child.from >= to) continue
+    text(child.from)
+    const source = doc.sliceString(child.from, child.to)
+    const { name } = child.type
+    pos = child.to
+    if (WRAPPERS[name]) {
+      const e = element(WRAPPERS[name])
+      renderInline(e, doc, child, child.from, child.to, changed, macros)
+      out.append(e)
+    } else if (name.endsWith('Mark') && name !== 'QuoteMark') continue
+    else if (name === 'WikiLink') {
+      const inner = source.replace(/^!?\[\[|\]\]$/g, '')
+      const { name, anchor, label } = wikiParts(inner)
+      const e = element('span', linkAttributes({ name, anchor }))
+      e.textContent = label >= 0 && source[0] !== '!' ? inner.slice(label) : linkText(name, anchor)
+      out.append(e)
+    } else if (name === 'Link' && linkUrl(child)) {
+      const target = markdownTarget(doc.sliceString(linkUrl(child)!.from, linkUrl(child)!.to))
+      const e = element('span', target ? linkAttributes(target) : {})
+      const marks = child.getChildren('LinkMark')
+      renderInline(e, doc, child, marks[0].to, marks[1].from, changed, macros)
+      out.append(e)
+    } else if (name === 'URL' || name === 'Autolink') {
+      const address = source.replace(/^<|>$/g, '')
+      const url = insideLink(child) ? null : webAddress(address)
+      const e = element('span', url ? linkAttributes({ name: '', anchor: '', url }) : {})
+      e.textContent = address
+      out.append(e)
+    } else if (name === 'Math') {
+      const size = source.startsWith('$$') ? 2 : 1
+      out.append(formula(source.slice(size, -size), size === 2, changed, macros))
+    } else if (name === 'Escape') out.append(source.slice(1))
+    else if (BREAK.test(source)) out.append(element('br'))
+    else if (PLAIN_TAGS.test(source)) {
+      const [, closing, tag] = PLAIN_TAGS.exec(source)!
+      if (!closing) { const e = element(tag.toLowerCase()); out.append(e); out = e }
+      else if (out !== parent && out.localName === tag.toLowerCase()) out = out.parentElement!
+      else out.append(source)
+    } else out.append(source)
+  }
+  text(to)
+}
+
+/** Draws a table. Every cell knows in `data-at` where its text begins, counted from the start of the table. */
+export function renderTable(doc: Text, table: SyntaxNode, changed: () => void, macros: string): HTMLElement {
+  const align = doc.sliceString(table.getChild('TableDelimiter')!.from, table.getChild('TableDelimiter')!.to)
+    .replace(/^[\s>]*\|?|\|\s*$/g, '').split('|').map(cell => /^\s*:.*:\s*$/.test(cell) ? 'center' : /:\s*$/.test(cell) ? 'right' : '')
+  const dom = element('table')
+  for (let row = table.firstChild; row; row = row.nextSibling) {
+    if (row.name !== 'TableHeader' && row.name !== 'TableRow') continue
+    const tr = element('tr')
+    // An empty cell is only the space between two marks.
+    const cells: { node?: SyntaxNode; at: number }[] = []
+    let at = row.from
+    let node: SyntaxNode | undefined
+    let first = true
+    for (let child = row.firstChild; child; child = child.nextSibling) {
+      if (child.name === 'TableCell') node = child
+      if (child.name !== 'TableDelimiter') continue
+      if (!first || node) cells.push({ node, at: node?.from ?? Math.min(at + 1, child.from) })
+      first = false
+      at = child.to
+      node = undefined
+    }
+    if (node) cells.push({ node, at: node.from })
+    // Markdown leaves out what is beyond the last column. A note is no place for text that nobody sees.
+    for (let i = 0; i < Math.max(align.length, cells.length); i++) {
+      const cell = cells[i]
+      const td = element(row.name === 'TableHeader' ? 'th' : 'td')
+      td.dataset.at = String((cell?.at ?? row.to) - table.from)
+      if (align[i]) td.style.textAlign = align[i]
+      if (cell?.node) renderInline(td, doc, cell.node, cell.node.from, cell.node.to, changed, macros)
+      tr.append(td)
+    }
+    dom.append(tr)
+  }
+  return dom
+}

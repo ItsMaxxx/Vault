@@ -20,7 +20,12 @@ crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenf�
                        http.rs    Website ausliefern, WebSocket, Verlauf, wer überhaupt hineindarf
                        auth.rs    Anmeldung, siehe anmeldung.md
                        folder.rs  Markdown-Ordner; kennt die Datenbank nur über den Trait FolderStore
-web/                   Website
+web/                   Website; darin src/
+                       sync.ts       Abgleich und Speicherung im Browser
+                       links.ts      findet Links, nach denselben Regeln wie vault-md
+                       markdown.ts   Grammatik: Markdown mit den Zusätzen von Obsidian
+                       preview.ts    zeigt Links, Tabellen, Checkboxen und Formeln statt ihres Textes
+                       backlinks.ts  welche Notizen wohin verlinken
 ```
 
 Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die Datenbank liegt immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
@@ -33,6 +38,9 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 - Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
 - Zwei Pfade sind gleich, wenn sie nach NFC und Kleinschreibung gleich sind (`path_key`). Neue Namen aus der Website prüft `check_path`. Verboten sind dort auch Kurznamen wie `VAULT~1`: Windows meint damit einen langen Namen, hier `.vault`.
 - Ein Link meint die Notiz, deren ganzer Pfad sein Ziel ist oder auf `/` + Ziel endet (verglichen mit `path_key`, fehlendes `.md` ergänzt); passen mehrere, gewinnt der kürzeste Pfad (gezählt wie `length` in JavaScript), dann der alphabetisch erste.
+- Links sind `[[Ziel]]`, `![[Ziel]]`, `[Text](Ziel.md)` und `![Text](Ziel.md)`, auch im Kopfbereich, nicht in Code. Bei den letzten beiden ist das Ziel prozentkodiert oder steht in `<…>`; was einen Doppelpunkt hat oder mit `//` beginnt, führt ins Internet. `/`, `./` und `../` am Anfang zählen nirgends. Im Kopfbereich steht ein Apostroph in einem Text in einfachen Anführungszeichen doppelt, wie YAML es verlangt. Server und Website lesen Links mit eigenem Code, aber nach denselben Beispielen: `crates/vault-md/tests/links.json`.
+- Beim Umbenennen werden alle Links auf die Notiz angepasst, der Rest jeder Datei bleibt Zeichen für Zeichen gleich. Würde ein Link auf eine *andere* Notiz danach die umbenannte meinen, bekommt er so viele Ordner dazu, dass er weiter seine Notiz meint. Nur wenn so ein Ordner `#`, `|`, `[` oder `]` im Namen hat (das geht nur von außen), bleibt ein `[[…]]` stehen, denn dafür gibt es keine Schreibweise. Notizen im Papierkorb und Links hinter einem nie geschlossenen Codeblock werden nicht angepasst.
+- Auch im Yjs-Text ändert das Umbenennen nur die Ziele der Links. So bleibt, wo es ist, was jemand gleichzeitig daneben schreibt.
 
 ## Datenbank
 
@@ -80,11 +88,14 @@ JSON vom Gerät:
 - `{"t":"hello","proto":1}` als erste Nachricht
 - `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
 - `{"t":"rename","id","path"}`: nur mit Verbindung. Passt alle Links auf die Notiz an, auch in ihr selbst.
+- `{"t":"undo","id"}`: nimmt das zurück.
 - `{"t":"delete","id"}`, `{"t":"restore","id"}`: nur mit Verbindung.
 - `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung. Eine gelöschte Notiz lebt dabei wieder auf.
 - `{"t":"ping"}`
 
-`rename`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Diese Antwort kommt zusätzlich zu den Meldungen, die an alle gehen, und nach ihnen. Nur sie beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag.
+`rename`, `undo`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Diese Antwort kommt zusätzlich zu den Meldungen, die an alle gehen, und nach ihnen. Nur sie beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag. Beim Umbenennen nennt sie außerdem, wie viele Links in wie vielen Notizen angepasst wurden: `"links"`, `"notes"`.
+
+`undo` nimmt das letzte Umbenennen einer Notiz zurück. Notizen, deren Links seither gleich geblieben sind, bekommen genau die alten zurück; ein Link, der den neuen Namen schon vorher meinte, bleibt also. In den anderen werden die Links angepasst wie beim Umbenennen. Der Server merkt sich dafür die letzten 20, nur solange er läuft. Heißt die Notiz inzwischen anders: `refused` mit `renamed_since`.
 
 JSON vom Server:
 
@@ -92,7 +103,7 @@ JSON vom Server:
 - `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin.
 - `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
-- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `unknown`, `too_large` oder `broken`.
+- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"pong"}`
 
@@ -151,11 +162,19 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 
 **Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen. Die Schnittstelle `EditContext` bleibt abgeschaltet: Mit ihr verdoppelt Chrome unter Android Buchstaben, wenn sich die Notiz während eines Wortes anderswo ändert. Ohne sie geschieht das noch, wenn die Änderung dieselbe Zeile trifft. Deshalb zeigt ein Editor Änderungen von woanders in der Zeile, in der gerade ein Wort entsteht, erst nach dem Wort; ebenso kurz alle, solange CodeMirror den letzten Buchstaben oder Enter noch nicht gelesen hat. Das betrifft nur die Anzeige dieses einen Editors: Yjs-Dokument, IndexedDB und Server haben sie sofort, eigene Änderungen gehen sofort hinaus und werden auf den Stand mit dem Zurückgehaltenen umgerechnet. Bleibt ein Wort lange offen, zeigt seine Zeile so lange den alten Stand. Der Editor eines Abschnitts beginnt mit der Schreibmarke an dessen Ende, nie im verborgenen Teil. Brauchen Embeds sehr großer Notizen zu lange, kommen die übrigen etwas später, damit die Seite nicht einfriert.
 
-**Bedienung.** Es gibt nur ein Blatt. Ein Embed in einem Blatt ersetzt dessen Inhalt, „Fertig“ führt zurück zum äußeren. Liste, Blatt und Dialoge haben je einen Eintrag im Verlauf des Browsers: Die Zurück-Taste schließt zuerst sie und führt dann zur vorigen Notiz an die Stelle, an der man war. Diese Stellen merkt sich der Tab (`sessionStorage`), die Wahl für Embeds der Browser (`localStorage`). Was man gerade liest, bleibt stehen, wenn darüber etwas höher oder niedriger wird, egal wo die Schreibmarke ist. Darum kümmert sich CodeMirror, auch dort, wo es das von sich aus nicht tut (`keepPlace`).
+**Bedienung.** Es gibt nur ein Blatt. Ein Embed in einem Blatt ersetzt dessen Inhalt, „Fertig“ führt zurück zum äußeren. Liste, Blatt und Dialoge haben je einen Eintrag im Verlauf des Browsers: Die Zurück-Taste schließt zuerst sie und führt dann zur vorigen Notiz an die Stelle, an der man war. Die Adresse nennt die Notiz und, wenn ein Link dorthin führte, die Stelle darin (`#<id>:#Überschrift`), deshalb führt Zurück auch nach einem Sprung in derselben Notiz an den alten Ort. Diese Stellen merkt sich der Tab (`sessionStorage`), die Wahl für Embeds der Browser (`localStorage`). Was man gerade liest, bleibt stehen, wenn darüber etwas höher oder niedriger wird, egal wo die Schreibmarke ist. Darum kümmert sich CodeMirror, auch dort, wo es das von sich aus nicht tut (`keepPlace`).
+
+**Lesen.** Der Editor zeigt eine Notiz so, wie sie gemeint ist: Zeichen wie `**` und `[[` sind ausgeblendet, Tabellen, Checkboxen und Formeln gezeichnet. Wo die Schreibmarke steht, erscheint der Text selbst. Das ändert nie etwas an der Notiz; nur ein Klick auf eine Checkbox tauscht das eine Zeichen in der Klammer. Während die Maustaste gedrückt ist, bleibt die Anzeige, wie sie ist, sonst rutschte der Text unter dem Zeiger weg. Gezeichnet wird nur mit Elementen und Text, nie als HTML aus der Notiz; von HTML-Tags wirken `<br>` und einfache wie `<u>`. Formeln zeichnet MathJax, das erst mit der ersten Formel geladen wird und auch ohne Verbindung da ist. Eigene Befehle (`\newcommand`, `\def`) gelten in der ganzen Notiz und nur dort. Links in Formeln werden entfernt, und eine Formel, die sich zu riesiger Größe entfaltet, wird abgelehnt.
+
+Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeichen, sonst risse Enter einen Link auseinander. Tippen über eine Auswahl macht Vault selbst statt des Browsers: CodeMirror liest die Seite sonst zurück und verliert dabei Zeilenumbrüche hinter gezeichneten Tabellen. Text, der in einer gezeichneten Tabelle markiert ist, lässt sich nur kopieren.
+
+**Links.** Ein Klick oder Tipp öffnet, wohin der Link führt. Steht die Schreibmarke darin, ist er Text: dann mit Strg oder mit Alt+Enter. Führt er zu einer Notiz, die es nicht gibt, bietet die Website an, sie anzulegen; von allein geschieht das nie. Ins Internet führen nur `http`, `https`, `mailto`, `tel` und `obsidian`, immer in einem neuen Tab, der nichts über Vault erfährt. Eine Überschrift wird wie in Obsidian auch gefunden, wenn im Link Satzzeichen fehlen.
+
+**Verlinkt von.** Unter jeder Notiz steht, welche anderen hierher verlinken, mit der Zeile um den Link. Das berechnet jedes Gerät selbst aus den Notizen, die es hat, also auch ohne Verbindung.
 
 **Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
 
-**Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Eine neue Fassung gilt ab dem nächsten Öffnen, nie halb. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
+**Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Eine neue Fassung gilt ab dem nächsten Öffnen, nie halb. Was unter `/assets/` liegt, trägt eine Prüfsumme im Namen und wird aus der vorigen Fassung übernommen, statt es neu zu laden. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
 
 **Ohne HTTPS** (Handy im WLAN) gibt es weder Service Worker noch `crypto.randomUUID` und Web Locks. Alles muss ohne sie gehen; nur neu laden lässt sich die Seite dann offline nicht.
 
@@ -210,7 +229,7 @@ Immer:
 
 `vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] (--notes <Ordner> [--container] | --demo)`
 
-Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe, mit `--origin` danach `Einrichtungscode: <Code>` (nur solange nötig) und als Letztes `Anmeldung: <Adresse>`. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
+Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). Kommt mit einer neueren Fassung ein Beispiel dazu, wird es einmal nachgereicht. So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe, mit `--origin` danach `Einrichtungscode: <Code>` (nur solange nötig) und als Letztes `Anmeldung: <Adresse>`. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
 
 `Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben. Neben jeder Kopie steht in `quelle.txt`, von welchem Ordner sie ist; ein anderer Ordner mit demselben Namen bekommt den Zusatz ` 2`. Der Ordnername darf jedes Zeichen enthalten: `start.mjs` liest ihn aus der ganzen Befehlszeile von Windows, nicht aus dem Parameter, und `Start.cmd` endet immer mit `exit`, damit Windows nie einen Teil des Namens als Befehl ausführt.
 
@@ -224,4 +243,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Anhänge, `.base`, Gliederung, Suche im Text, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Anhänge, `.base`, Gliederung, Suche im Text, Vorschläge beim Tippen von `[[`, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.

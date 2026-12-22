@@ -6,8 +6,9 @@ import { defineConfig } from 'vite'
 const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('base64')
 
 export default defineConfig({
-  // The warning would show up in the window of Start.cmd. The page is one file on purpose: it must be complete to work offline.
-  build: { chunkSizeWarningLimit: 1000 },
+  // The warning would show up in the window of Start.cmd. The page is one file on purpose, only what draws formulas is loaded later.
+  // The service worker keeps all files, so it is complete without a connection as well.
+  build: { chunkSizeWarningLimit: 2000 },
   plugins: [{
     name: 'service-worker',
     writeBundle({ dir }) {

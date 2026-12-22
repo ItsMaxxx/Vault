@@ -5,7 +5,12 @@ const CACHE = `vault-${__VERSION__}`
 // The checksums make sure that one cache holds exactly one build, even if the server is updated in between.
 addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(CACHE)
-  await cache.addAll(Object.entries(FILES).map(([url, integrity]) => new Request(url, { integrity, cache: 'reload' })))
+  await Promise.all(Object.entries(FILES).map(async ([url, integrity]) => {
+    // The name of an asset has a checksum of its content, so one from an earlier build need not be fetched again. The formulas are large.
+    const same = url.startsWith('/assets/') && await caches.match(url)
+    if (same) await cache.put(url, same)
+    else await cache.add(new Request(url, { integrity, cache: 'reload' }))
+  }))
   await skipWaiting()
 })()))
 

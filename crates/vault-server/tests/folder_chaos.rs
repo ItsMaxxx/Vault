@@ -54,7 +54,7 @@ fn app(store: Handle, seed: u64) -> Vec<String> {
         match random.below(10) {
             0 => {
                 let path = PATHS[random.below(PATHS.len())];
-                store.wait(move |s| s.rename(id, path, None)).unwrap();
+                let _ = store.wait(move |s| s.rename(id, path, None)).unwrap();
             }
             1 if ids.len() > 2 => drop(store.wait(move |s| s.delete(id)).unwrap()),
             2 => store.wait(move |s| s.create(1, Uuid::now_v7(), "Neu.md")).unwrap(),

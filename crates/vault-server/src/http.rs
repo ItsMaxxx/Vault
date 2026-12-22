@@ -45,6 +45,7 @@ enum Command {
     Hello { proto: u32 },
     Create { id: Uuid, path: String },
     Rename { id: Uuid, re: u64, path: String },
+    Undo { id: Uuid, re: u64 },
     Delete { id: Uuid, re: u64 },
     Restore { id: Uuid, re: u64 },
     Revert { id: Uuid, re: u64, rev: i64 },
@@ -229,8 +230,9 @@ async fn connection(mut socket: WebSocket, store: Handle, who: Option<Who>) -> R
                         Command::Ping => send(&mut socket, Message::text(PONG)).await?,
                         Command::Create { id, path } => store.tell(conn, move |s| s.create(conn, id, &path)).await?,
                         Command::Rename { id, re, path } => {
-                            store.tell(conn, move |s| s.answer(conn, re, id, "rename", |s| s.rename(id, &path, who))).await?
+                            store.tell(conn, move |s| s.answer_rename(conn, re, id, Some(&path), who)).await?
                         }
+                        Command::Undo { id, re } => store.tell(conn, move |s| s.answer_rename(conn, re, id, None, who)).await?,
                         Command::Delete { id, re } => store.tell(conn, move |s| s.answer(conn, re, id, "delete", |s| s.delete(id))).await?,
                         Command::Restore { id, re } => {
                             store.tell(conn, move |s| s.answer(conn, re, id, "restore", |s| s.restore(id))).await?

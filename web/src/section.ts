@@ -4,6 +4,9 @@ import { ySyncAnnotation } from 'y-codemirror.next'
 
 export interface Range { from: number; to: number }
 
+/** Obsidian leaves out some characters when it writes a link to a heading, and finds it without them. */
+const loose = (heading: string) => heading.toLowerCase().replace(/[!"#$%&()*+,.:;<=>?@^`{|}~/[\]\\]/g, ' ').replace(/\s+/g, ' ').trim()
+
 /** Finds the part of a note that `#Heading` or `#^block` points to. `to` excludes the closing newline. */
 export function findSection(doc: string, anchor: string): Range | null {
   const lines: { from: number; to: number; text: string; level: number }[] = []
@@ -18,7 +21,16 @@ export function findSection(doc: string, anchor: string): Range | null {
     pos += text.length + 1
   }
   if (anchor.startsWith('^')) {
-    const at = lines.findIndex(l => l.text.trimEnd().endsWith(` ${anchor}`))
+    let at = lines.findIndex(l => l.text.trimEnd().endsWith(` ${anchor}`))
+    // On a line of its own it means the block above it, for example a whole list or table.
+    const alone = at < 0 ? lines.findIndex(l => l.text.trim() === anchor) : -1
+    if (alone >= 0) {
+      at = alone - 1
+      while (at > 0 && !lines[at].text.trim()) at--
+      let first = at
+      while (first > 0 && lines[first - 1].text.trim() && !lines[at].level && !lines[first - 1].level) first--
+      return at < 0 ? null : { from: lines[first].from, to: lines[at].to }
+    }
     if (at < 0) return null
     let first = at
     if (!/^\s*([-*+]|\d+[.)])\s/.test(lines[at].text)) while (first > 0 && lines[first - 1].text.trim() && !lines[first - 1].level) first--
@@ -28,11 +40,12 @@ export function findSection(doc: string, anchor: string): Range | null {
   let start = -1
   let end = lines.length
   for (const part of anchor.split('#')) {
-    const wanted = part.trim().toLowerCase()
-    let found = -1
-    for (let i = start + 1; i < end; i++) {
-      if (lines[i].level && lines[i].text.replace(/^#+\s+/, '').trim().toLowerCase() === wanted) { found = i; break }
+    const find = (form: (heading: string) => string) => {
+      const wanted = form(part)
+      return wanted ? lines.findIndex((l, i) => i > start && i < end && l.level > 0 && form(l.text.replace(/^#+\s+/, '')) === wanted) : -1
     }
+    let found = find(heading => heading.trim().toLowerCase())
+    if (found < 0) found = find(loose)
     if (found < 0) return null
     start = found
     for (let i = start + 1; i < end; i++) if (lines[i].level && lines[i].level <= lines[start].level) { end = i; break }

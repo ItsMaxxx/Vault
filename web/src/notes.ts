@@ -7,15 +7,36 @@ export const stem = (path: string) => path.replace(/\.md$/i, '')
 export const baseName = (path: string) => stem(path).split('/').pop()!
 
 let byName: Map<string, Note[]> | undefined
-onNames.add(() => { byName = undefined })
+/** What was asked for before. Large pages ask for the same names again and again. */
+const answers = new Map<string, Note | undefined>()
+onNames.add(() => { byName = undefined; answers.clear() })
 
 /** Finds the note a link means, by the same rule as `Names` in vault-md: a whole path or the end of one, the shortest wins. */
 export function findNote(target: string): Note | undefined {
+  // Notes that appear, change their path or go are announced a moment later.
+  if (byName && answers.has(target)) return answers.get(target)
+  const note = search(target)
+  answers.set(target, note)
+  return note
+}
+function search(target: string): Note | undefined {
   byName ??= Map.groupBy(notes.values(), n => nameKey(n.path).split('/').pop()!)
   const wanted = nameKey(`${stem(target.trim())}.md`)
   return byName.get(wanted.split('/').pop()!)
     ?.map(note => ({ note, key: nameKey(note.path) })).filter(({ key }) => `/${key}`.endsWith(`/${wanted}`))
     .sort((a, b) => a.key.length - b.key.length || (a.key < b.key ? -1 : 1))[0]?.note
+}
+
+/** Whether a new note may have this path, by the same rules as `check_path` in vault-md. */
+export function allowedPath(path: string): boolean {
+  const parts = path.split('/')
+  const [name, ...folders] = parts.toReversed()
+  return path.endsWith('.md') && [...path].length <= 200 && !/[<>:"\\|?*#^[\]\p{Cc}]/u.test(path) && !/\s\.md$/.test(path)
+    && !folders.some(folder => /\.md$/i.test(folder)) && name !== '.md' && parts.every(part => {
+      const [start] = part.split('.')
+      return part && new TextEncoder().encode(part).length <= 255 && !/^[.\s]|[.\s]$/.test(part)
+        && !/^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9¹²³])$/i.test(start.trimEnd()) && !([...start].length <= 8 && /~\d+$/.test(start))
+    })
 }
 
 export function getNote(target: string): Y.Text | undefined {

@@ -1,9 +1,9 @@
 # Vault
 
-Eine eigene Notiz-Website: Markdown-Notizen im Browser bearbeiten, auch eingebettete Notizen direkt in der Seite.
+Eine eigene Notiz-Website: Markdown-Notizen im Browser lesen und bearbeiten, auch eingebettete Notizen direkt in der Seite.
 Ein kleiner Server speichert sie und gleicht sie zwischen Geräten ab. Alle Notizen liegen zusätzlich als normale `.md`-Dateien in einem Ordner; was dort geändert wird, übernimmt Vault.
 
-**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Eine Anmeldung mit Passwort, 2FA-Code und Passkeys ist gebaut und lässt sich mit Beispielnotizen ausprobieren. An eigene Notizen kommt bisher nur der PC selbst. Bilder und andere Anhänge zeigt Vault noch nicht an.
+**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Links lassen sich anklicken und ziehen beim Umbenennen mit, Tabellen, Checkboxen und Formeln werden dargestellt. Eine Anmeldung mit Passwort, 2FA-Code und Passkeys ist gebaut und lässt sich mit Beispielnotizen ausprobieren. An eigene Notizen kommt bisher nur der PC selbst. Bilder und andere Anhänge zeigt Vault noch nicht an.
 
 ## Starten
 

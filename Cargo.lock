@@ -2793,6 +2793,7 @@ dependencies = [
 name = "vault-md"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "unicode-normalization",
 ]
 

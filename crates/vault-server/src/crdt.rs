@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
+use vault_md::links;
 use yrs::block::{
     BLOCK_GC_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, ClientID, HAS_ORIGIN,
     HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
@@ -154,6 +155,30 @@ impl Note {
         } else {
             Applied::AlreadyKnown
         })
+    }
+
+    /// Replaces parts of the text and nothing else, so that whoever is typing beside them stays where they are.
+    pub fn replace(&self, changes: &[links::Change]) -> Vec<u8> {
+        let text = self.text();
+        if changes.len() > MAX_CHANGES {
+            return self.edit(&links::replace(&text, changes));
+        }
+        let (mut at, mut read) = (0, 0);
+        let mut places = Vec::new();
+        for (range, new) in changes {
+            at += utf16(&text[read..range.start]);
+            let len = utf16(&text[range.clone()]);
+            places.push((at, len, new));
+            at += len;
+            read = range.end;
+        }
+        let mut txn = self.doc.transact_mut();
+        // From the end, so that the places before stay right.
+        for (at, removed, new) in places.into_iter().rev() {
+            self.md.insert(&mut txn, at + removed, new);
+            self.md.remove_range(&mut txn, at, removed);
+        }
+        txn.encode_update_v1()
     }
 
     /// Turns the text into `new`, touching as little as possible, and returns the update.

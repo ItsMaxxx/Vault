@@ -1,10 +1,14 @@
 import { EditorView } from '@codemirror/view'
-import { createEditor, destroyEditor, focusAt, live, settings } from './editor'
-import { baseName, findNote, getNote, nameKey, stem } from './notes'
+import { allRead, linksTo, onLinks } from './backlinks'
+import { createEditor, destroyEditor } from './editor'
+import { allowedPath, baseName, findNote, getNote, nameKey, stem } from './notes'
+import { focusAt } from './preview'
+import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
 import { $, button, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, toast, uncover } from './ui'
+import { live, settings } from './views'
 import { followLogin, signIn } from './account'
 
 const modeSelect = $<HTMLSelectElement>('mode')
@@ -20,37 +24,85 @@ function storage<T>(use: () => T): T | undefined {
 }
 
 /** Asks the server to do something, and says so if it takes a while or did not happen. */
-async function ask(...what: Parameters<typeof request>): Promise<boolean> {
+async function ask(...what: Parameters<typeof request>) {
   const timer = setTimeout(() => toast('Einen Moment …'), 500)
-  const reason = await request(...what)
+  const answer = await request(...what)
   clearTimeout(timer)
   $('toast').hidden = true
-  if (reason) explain(reason)
-  return !reason
+  if (answer.refused) return void explain(answer.refused)
+  return answer
 }
 
 // --- The open note
 
 let page: { view: EditorView; note: Note } | undefined
 let openedIn = 0
-const current = () => notes.get(location.hash.slice(1))
-async function go(id: string) {
+/**
+ * The address names the open note and, after a colon, the place in it that a link leads to: `#<id>:#Heading` or `#<id>:<position>`.
+ * So the back button, a reload and another tab know it as well.
+ */
+const address = (id: string, to?: string | number) => `#${id}${to === undefined || to === '' ? '' : `:${typeof to === 'number' ? to : encodeURIComponent(`#${to}`)}`}`
+const current = () => notes.get(location.hash.slice(1).split(':')[0])
+function goal(): string | number | undefined {
+  try {
+    const to = decodeURIComponent(/:(.*)/.exec(location.hash)?.[1] ?? '')
+    return to[0] === '#' ? to.slice(1) : /^\d+$/.test(to) ? Number(to) : undefined
+  } catch {}
+}
+async function go(id: string, to?: string | number) {
   await uncover(0)
   document.body.classList.remove('list')
-  location.hash = id
+  const hash = address(id, to)
+  // Whoever follows a link wants to see where it leads, not where they were the last time.
+  if (hash.includes(':')) { delete places[hash]; if (hash === shownHash) shownHash = '' }
+  location.hash = hash
   showPage()
 }
 
-/** The line at the top of the screen in each note, and how far it is scrolled out. */
-const places: Record<string, { line: number; offset: number }> = JSON.parse(storage(() => sessionStorage.getItem('places')) ?? '{}')
+settings.openLink = ({ name, anchor, url }, view, aside) => {
+  if (url) return void open(url, '_blank', 'noopener,noreferrer')
+  const text = live.get(view)
+  const note = name ? findNote(name) : [...notes.values()].find(n => n.text === text)
+  if (note && aside) open(`/${address(note.id, anchor)}`, '_blank')
+  else if (note) go(note.id, anchor)
+  else if (isFile(name)) toast('Bilder und andere Anhänge kommen später.')
+  else if (!allowedPath(`${stem(name)}.md`)) toast(`„${name}“ gibt es nicht, und so kann eine Notiz auch nicht heißen.`)
+  else toast(`„${name}“ gibt es noch nicht.`, 'Anlegen', () => { if (ready()) go((findNote(name) ?? create(`${stem(name)}.md`)).id) })
+}
+
+/** What is at the top of the screen, for each address: a line and how far it is scrolled out, or how far one is below the start of the links. */
+const places: Record<string, { line: number; offset: number } | { below: number }> = JSON.parse(storage(() => sessionStorage.getItem('places')) ?? '{}')
+/** The address whose place is on the screen. */
+let shownHash = ''
+const barEnd = () => $('bar').getBoundingClientRect().bottom
+const linksStart = () => $('backlinks').getBoundingClientRect().top
 addEventListener('scroll', () => {
-  if (!page) return
-  const height = $('bar').getBoundingClientRect().bottom - page.view.documentTop
+  if (!page || shownHash !== location.hash) return
+  const height = barEnd() - page.view.documentTop
   const line = page.view.lineBlockAtHeight(height)
-  if (scrollY) places[page.note.id] = { line: line.from, offset: height - line.top }
-  else delete places[page.note.id]
+  if (!scrollY) delete places[shownHash]
+  else if (barEnd() > page.view.dom.getBoundingClientRect().bottom && !$('backlinks').hidden) places[shownHash] = { below: barEnd() - linksStart() }
+  else places[shownHash] = { line: line.from, offset: height - line.top }
   storage(() => sessionStorage.setItem('places', JSON.stringify(places)))
 }, { passive: true })
+/** Shows the place where one was, or else the one the address names. */
+function arrive({ view }: { view: EditorView }) {
+  shownHash = location.hash
+  const place = places[shownHash], to = goal()
+  const show = (at: number, yMargin: number) => view.dispatch({ effects: EditorView.scrollIntoView(Math.min(at, view.state.doc.length), { y: 'start', yMargin }) })
+  if (place && 'line' in place) show(place.line, -place.offset)
+  else if (place) {
+    // The last lines get their real height only when they are on the screen.
+    const restore = () => { if (page?.view === view && shownHash === location.hash) scrollBy(0, linksStart() - barEnd() + place.below) }
+    restore()
+    requestAnimationFrame(() => { restore(); requestAnimationFrame(restore) })
+  } else if (to !== undefined) {
+    const at = typeof to === 'number' ? to : findSection(view.state.doc.toString(), to)?.from
+    if (at !== undefined) return show(at, 8)
+    toast(`„${to}“ gibt es in dieser Notiz nicht.`)
+    scrollTo(0, 0)
+  } else scrollTo(0, 0)
+}
 history.scrollRestoration = 'manual'
 
 function showPage(rebuild = false) {
@@ -59,8 +111,12 @@ function showPage(rebuild = false) {
   document.title = note ? `${baseName(note.path)} – Vault` : 'Vault'
   $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
   $('tools').hidden = !note
-  for (const a of document.querySelectorAll<HTMLAnchorElement>('#entries a')) a.ariaCurrent = a.hash === location.hash ? 'page' : null
-  if (page && page.note === note && !rebuild) return
+  for (const a of document.querySelectorAll<HTMLAnchorElement>('#entries a')) a.ariaCurrent = note && a.hash === address(note.id) ? 'page' : null
+  if (page && page.note === note && !rebuild) {
+    if (shownHash !== location.hash) arrive(page)
+    return
+  }
+  $('backlinks').hidden = true
   if (page) destroyEditor(page.view)
   page = undefined
   $('editor').replaceChildren()
@@ -74,9 +130,8 @@ function showPage(rebuild = false) {
   settings.mode = modeSelect.value === 'auto' ? (phone ? 'sheet' : 'inline') : modeSelect.value as 'inline' | 'sheet'
   const begin = performance.now()
   page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id }) }
-  const place = places[note.id]
-  if (place) page.view.dispatch({ effects: EditorView.scrollIntoView(Math.min(place.line, page.view.state.doc.length), { y: 'start', yMargin: -place.offset }) })
-  else scrollTo(0, 0)
+  showBacklinks()
+  arrive(page)
   requestAnimationFrame(() => setTimeout(() => { openedIn = Math.round(performance.now() - begin); showStatus() }))
 }
 modeSelect.value = storage(() => localStorage.getItem('mode')) ?? 'auto'
@@ -84,6 +139,35 @@ modeSelect.onchange = () => { storage(() => localStorage.setItem('mode', modeSel
 addEventListener('hashchange', () => { document.body.classList.toggle('list', !location.hash); showPage() })
 // A short note is a small target. Below it there is nothing else to tap.
 $('editor').onclick = e => { if (page && e.target === $('editor')) focusAt(page.view, page.view.state.doc.length) }
+
+/** Which notes lead to the open one, with the line around each link. */
+let shownLinks = ''
+function showBacklinks() {
+  const section = $('backlinks')
+  if (!page) return
+  const found = linksTo(page.note).sort((a, b) => byName.compare(baseName(a.from.path), baseName(b.from.path)))
+  section.hidden = !found.length && !allRead()
+  // It is often asked and seldom changes. Whoever is about to tap must not lose it.
+  const now = JSON.stringify([page.note.id, found.map(({ from, places }) => [from.id, from.path, places])])
+  if (now === shownLinks) return
+  shownLinks = now
+  $('backlinks-title').textContent = found.length ? `Verlinkt von (${found.length})` : 'Noch keine andere Notiz verlinkt hierher.'
+  $('backlinks-list').replaceChildren(...found.map(({ from, places }) => el('div', 'source',
+    noteLink(from, undefined, el('span', '', baseName(from.path)), el('span', 'muted', folderOf(from.path))),
+    ...places.map(p => noteLink(from, p.from, p.embed ? 'eingebettet' : p.line)))))
+}
+onLinks.add(showBacklinks)
+/** A link that a click with Ctrl opens in another tab, like any other. */
+function noteLink(note: Note, at: number | undefined, ...content: (string | Node)[]) {
+  const a = el('a', '', ...content)
+  a.href = address(note.id, at)
+  a.onclick = e => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return
+    e.preventDefault()
+    go(note.id, at)
+  }
+  return a
+}
 
 /** Shows one embed at a time. An embed inside of it takes its place until it is closed. */
 let sheetOpen: { view: EditorView; note: Note } | undefined
@@ -124,16 +208,7 @@ function showList() {
   const now = found.map(n => n.id + n.path).join('\n')
   if (now === shown && now) return
   shown = now
-  $('entries').replaceChildren(...found.map(n => {
-    const a = el('a', '', el('span', '', baseName(n.path)), el('span', 'muted', folderOf(n.path)))
-    a.href = `#${n.id}`
-    a.onclick = e => {
-      if (e.ctrlKey || e.metaKey || e.shiftKey) return
-      e.preventDefault()
-      go(n.id)
-    }
-    return a
-  }))
+  $('entries').replaceChildren(...found.map(n => noteLink(n, undefined, el('span', '', baseName(n.path)), el('span', 'muted', folderOf(n.path)))))
   if (!found.length) $('entries').append(el('p', 'muted', notes.size ? 'Nichts gefunden.' : 'Noch keine Notizen.'))
 }
 $('filter').oninput = () => { showList(); showPage() }
@@ -188,7 +263,8 @@ $('rename').onclick = async () => {
   if (!note || !online()) return
   const name = await askName('Umbenennen', 'Umbenennen', stem(note.path))
   if (!name || `${name}.md` === note.path) return
-  ask('rename', note.id, { path: `${name}.md` })
+  const done = await ask('rename', note.id, { path: `${name}.md` })
+  if (done?.links) toast(`${count(done.links, 'Link', 'Links')} in ${count(done.notes!, 'Notiz', 'Notizen')} angepasst.`, 'Rückgängig', () => ask('undo', note.id))
 }
 $('delete').onclick = async () => {
   const note = current()
