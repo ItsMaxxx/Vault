@@ -1,0 +1,15 @@
+# VAULT_NOTES ist der Ordner mit den Notizen, zum Beispiel in einer Datei .env neben dieser.
+services:
+  vault:
+    build: .
+    ports:
+      # Es gibt noch keine Anmeldung: nur dieser Computer darf hinein.
+      - 127.0.0.1:8421:8080
+    volumes:
+      - ${VAULT_NOTES:?Der Ordner mit den Notizen fehlt}:/notes
+      # Nie ein Windows-Ordner: Darin kann die Datenbank kaputtgehen.
+      - state:/state
+    restart: unless-stopped
+
+volumes:
+  state:

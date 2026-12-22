@@ -176,9 +176,13 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 
 Mit `--demo` liegen die Notizen in `<state>/notes` und werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe. Strg+C und SIGTERM beenden ihn sauber.
 
+`Start.cmd` baut alles und startet entweder die Beispielnotizen (`--demo`, Port 8420) oder eine Kopie eines daraufgezogenen Ordners (nur `127.0.0.1`, Port 8421). Zwei Ports, weil der Browser die Notizen je Adresse getrennt aufbewahrt. Die Daten liegen in `daten/`, eine vorhandene Kopie wird nie überschrieben.
+
+`compose.yaml` veröffentlicht nur `127.0.0.1:8421`. Der Notizordner wird eingebunden (`VAULT_NOTES`), die Datenbank liegt in einem Volume.
+
 ## Tests
 
-Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder Test startet einen eigenen Server mit eigenem Temp-Ordner und Port 0. Die Notizen für den Großtest legt der Test selbst an, nicht die Website.
+Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder Test startet einen eigenen Server mit eigenem Temp-Ordner und Port 0. Mit `VAULT_IMAGE` laufen die Gesamttests gegen das Docker-Image, mit `VAULT_TESTDATA` zusätzlich gegen eine Kopie eines echten Notizordners. Die Notizen für den Großtest legt der Test selbst an, nicht die Website.
 
 ## Bewusst nicht dabei
 

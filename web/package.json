@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
-    "test": "cargo build -j 3 && npm run build && vite build --mode test --outDir dist-test && playwright test"
+    "test": "cargo build && npm run build && vite build --mode test --outDir dist-test && playwright test"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

@@ -6,6 +6,8 @@ import { defineConfig } from 'vite'
 const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('base64')
 
 export default defineConfig({
+  // The warning would show up in the window of Start.cmd. The page is one file on purpose: it must be complete to work offline.
+  build: { chunkSizeWarningLimit: 1000 },
   plugins: [{
     name: 'service-worker',
     writeBundle({ dir }) {

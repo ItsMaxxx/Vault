@@ -1,16 +1,31 @@
 # Vault
 
 Eine eigene Notiz-Website: Markdown-Notizen im Browser bearbeiten, auch eingebettete Notizen direkt in der Seite.
-Später kommt ein Server dazu, der die Notizen speichert und zwischen Geräten abgleicht.
+Ein kleiner Server speichert sie und gleicht sie zwischen Geräten ab. Alle Notizen liegen zusätzlich als normale `.md`-Dateien in einem Ordner; was dort geändert wird, übernimmt Vault.
 
-**Stand:** erster Versuch mit erfundenen Beispielnotizen in `web/demo`. Es wird nichts gespeichert, Neuladen setzt alles zurück.
+**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Es gibt noch **keine Anmeldung**, deshalb kommt an eigene Notizen nur der PC selbst. Bilder und andere Anhänge zeigt Vault noch nicht an.
 
 ## Starten
 
-`Start.cmd` doppelklicken (braucht [Node.js](https://nodejs.org)). Der Browser öffnet die Seite.
-Fürs Handy im selben WLAN die Adresse eintippen, die im Fenster hinter „Handy im WLAN“ steht.
+Einmal installieren: [Node.js](https://nodejs.org) und [Rust](https://rustup.rs). Dann:
+
+- **Ausprobieren:** `Start.cmd` doppelklicken. Der Browser öffnet erfundene Beispielnotizen. Fürs Handy im selben WLAN die Adresse eintippen, die im Fenster hinter „Handy im WLAN“ steht. Fragt Windows, ob Vault ins Netzwerk darf: zulassen.
+- **Eigene Notizen:** den Ordner auf `Start.cmd` ziehen. Vault kopiert ihn nach `daten\kopien` und arbeitet nur mit der Kopie, das Original bleibt unberührt. Zum Weiterarbeiten denselben Ordner noch einmal daraufziehen. Eine vorhandene Kopie wird nie überschrieben.
+
+Beim ersten Mal baut Vault sich selbst, das dauert etwas. Das Fenster offen lassen; schließen beendet Vault.
+
+Ohne HTTPS lässt sich die Seite am Handy nur öffnen, wenn der PC erreichbar ist. Eine schon offene Seite arbeitet auch ohne Verbindung weiter.
+
+## Docker
+
+In eine Datei `.env` neben `compose.yaml` schreiben, wo die Notizen liegen: `VAULT_NOTES=C:/Pfad/zu/den/Notizen`. Vault ändert die Dateien in diesem Ordner, also zuerst mit einer Kopie testen.
+Danach `docker compose up -d --build` und <http://127.0.0.1:8421> öffnen.
 
 ## Tests
 
-In `web`: einmal `npx playwright install chromium`, danach `npm test`.
-Läuft `Start.cmd` gerade, vorher `VAULT_URL=http://localhost:5173` setzen.
+- Server: `cargo test`
+- Website und alles zusammen: in `web` einmal `npm ci` und `npx playwright install chromium`, danach `npm test`.
+- Mit einem echten Notizordner: `VAULT_TESTDATA` auf den Ordner setzen. Die Tests lesen ihn nur und geben nur Zahlen aus.
+- Gegen das Docker-Image: `docker build -t vault .`, dann in `web` mit `VAULT_IMAGE=vault` `npx playwright test together real-vault`.
+
+Wie Speichern und Abgleich funktionieren, steht in [docs/speichern-und-abgleich.md](docs/speichern-und-abgleich.md).
