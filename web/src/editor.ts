@@ -2,7 +2,7 @@ import { defaultKeymap, indentWithTab, insertNewlineAndIndent } from '@codemirro
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
-import { Decoration, DecorationSet, EditorView, keymap, WidgetType } from '@codemirror/view'
+import { Decoration, DecorationSet, EditorView, keymap, ViewPlugin, WidgetType } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
 import { yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
@@ -106,15 +106,9 @@ class EmbedWidget extends WidgetType {
     }
     show()
     onNames.add(show)
-    let height = 0
     const ro = new ResizeObserver(() => {
-      // Grown above the screen, by an edit elsewhere: what is being read stays where it is.
-      if (height && this.trail.length === 1 && dom.getBoundingClientRect().bottom < 0) {
-        (dom.closest('dialog') ?? document.scrollingElement!).scrollBy(0, dom.offsetHeight - height)
-      }
-      height = dom.offsetHeight
-      if (height) heights.set(this.place, height)
-      host.requestMeasure()
+      if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
+      measure(host)
     })
     ro.observe(dom)
     cleanups.set(dom, () => {
@@ -201,6 +195,33 @@ function enterEmbed(dir: -1 | 1) {
   }
 }
 
+/** The bar stays at the top and covers what is behind it. */
+const barHeight = (view: EditorView) => (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar')!).clientHeight
+
+/**
+ * What is being read stays where it is when something above it gets another height: an embed that is drawn for the first time
+ * or changed elsewhere. CodeMirror does that only with the focus or right after the wheel, and takes what is behind the bar for visible.
+ */
+function keepPlace(view: EditorView) {
+  const { inputState, viewState } = view as unknown as { inputState: object; viewState: { scrollAnchorAt: (top: number) => unknown } }
+  Object.defineProperty(inputState, 'lastWheelEvent', { get: () => Infinity, set: () => {} })
+  const anchorAt = viewState.scrollAnchorAt
+  viewState.scrollAnchorAt = top => {
+    const height = top + barHeight(view)
+    // Below this embed it is up to the editor around it. The first line never moves.
+    return height > view.contentHeight ? view.lineBlockAt(0) : anchorAt.call(viewState, height)
+  }
+}
+/**
+ * The editors around this one look first how high it is now. Otherwise they would move the page once more.
+ * Being asked to measure something also makes CodeMirror correct the place after it has drawn more lines, which it forgets otherwise.
+ */
+const measure = (view: EditorView) => view.requestMeasure({
+  key: measure,
+  read() { for (const [outer] of live) if (outer !== view && outer.dom.contains(view.dom)) (outer as unknown as { measure: () => void }).measure() }
+})
+const measureChanges = ViewPlugin.define(view => ({ update(u) { if (u.docChanged || u.viewportChanged) measure(view) } }))
+
 export interface EditorOptions {
   parent: HTMLElement
   name: string
@@ -229,18 +250,21 @@ export function createEditor(o: EditorOptions): EditorView {
         markdown({ base: markdownLanguage }),
         look,
         EditorView.lineWrapping,
-        // The bar stays at the top and covers what is behind it.
-        EditorView.scrollMargins.of(view => ({ top: (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar')!).clientHeight })),
+        EditorView.scrollMargins.of(view => ({ top: barHeight(view) })),
         // CodeMirror turns all writing aids off by default.
         EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        // Chrome on Android makes two line breaks of Enter if the selection reaches the end of a line.
+        EditorView.inputHandler.of((view, from, to, text) => text === '\n\n' && from < to && insertNewlineAndIndent(view)),
         sizeLimit(() => settings.tooLarge()),
         wholeCharacters,
         sharedText(o.text, history(o.place, o.text)),
-        embeds(o.place, trail)
+        embeds(o.place, trail),
+        measureChanges
       ]
     })
   })
+  keepPlace(view)
   live.set(view, o.text)
   return view
 }
@@ -249,5 +273,3 @@ export function destroyEditor(view: EditorView) {
   live.delete(view)
   view.destroy()
 }
-        // Chrome on Android makes two line breaks of Enter if the selection reaches the end of a line.
-        EditorView.inputHandler.of((view, from, to, text) => text === '\n\n' && from < to && insertNewlineAndIndent(view)),
