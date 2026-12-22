@@ -222,7 +222,11 @@ $('list-close').onclick = () => { document.body.classList.remove('list'); uncove
 onNames.add(() => {
   showList()
   showPage()
-  if (sheetOpen && notes.get(sheetOpen.note.id) !== sheetOpen.note) { sheet.close(); toast('Diese Notiz wurde gelöscht.') }
+  const note = sheetOpen && notes.get(sheetOpen.note.id)
+  if (!sheetOpen || note === sheetOpen.note) return
+  // It may have come back at once, then its text follows in a moment.
+  if (!note) { sheet.close(); toast('Diese Notiz wurde gelöscht.') }
+  else if (note.loaded) showSheet()
 })
 
 // --- New, rename, delete

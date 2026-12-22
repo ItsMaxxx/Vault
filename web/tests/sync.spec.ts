@@ -614,6 +614,30 @@ test('a letter typed while a deleted note comes back is not missing', async ({ p
   await saved(page)
 })
 
+test('a sheet stays open when its note is deleted and comes back at once', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server, 'Koffein und Schlaf')
+  await saved(page)
+  await page.selectOption('#mode', 'sheet')
+  await page.locator('.embed[data-target="Koffein"]').click()
+  const other = await device(browser, server, 'Koffein')
+  let held: string | Buffer | undefined, back = false
+  line.fromServer = m => {
+    if (typeof m !== 'string') return true
+    if (m.includes('"gone"')) { held = m; return false }
+    if (held && m.includes('"doc"')) { line.socket!.send(held); held = undefined; back = true }
+    return true
+  }
+  await other.locator('#delete').click()
+  await other.locator('#toast-action').click()
+  await expect.poll(() => back).toBe(true)
+  await has(other, 'Koffein', '## Kurz')
+  await other.evaluate(() => (window as any).vault.getNote('Koffein').insert(0, 'Wieder da '))
+  await expect(page.locator('#sheet-editor')).toContainText('Wieder da')
+  await expect(page.locator('#toast')).toBeHidden()
+})
+
 test('a refused rename is reported although somebody else types in the note', async ({ page, browser, server }) => {
   await server.start()
   const line = await wire(page)
