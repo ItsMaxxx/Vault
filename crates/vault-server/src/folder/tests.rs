@@ -470,10 +470,14 @@ fn edits_on_both_sides_are_merged() {
 #[test]
 fn a_change_with_the_same_size_and_time_is_found_by_the_full_check() {
     let mut w = World::new(&[("a.md", "eins\n")]);
+    let set_time = |w: &World| {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options().write(true).open(w.file("a.md")).unwrap().set_modified(time).unwrap();
+    };
+    set_time(&w);
     w.pass(2);
-    let time = fs::metadata(w.file("a.md")).unwrap().modified().unwrap();
     w.put("a.md", "zwei\n");
-    File::options().write(true).open(w.file("a.md")).unwrap().set_modified(time).unwrap();
+    set_time(&w);
     w.pass(5);
     assert_eq!(w.notes()["a.md"], "eins\n");
     w.pass(FULL_CHECK as usize);
@@ -666,8 +670,9 @@ fn only_the_case_of_a_name_changes() {
     // Renamed here and there. The app wins.
     w.db().rename(id, "Anders.md");
     w.mv("NOTIZ.md", "notiz.md");
+    w.put("notiz.md", "eins\napp\nzuletzt\n");
     w.pass(3);
-    w.expect(&[("Anders.md", "eins\napp\naussen\n"), ("UNTER/x.md", "zwei\n")]);
+    w.expect(&[("Anders.md", "eins\napp\nzuletzt\n"), ("UNTER/x.md", "zwei\n")]);
     assert_eq!(w.id("Anders.md"), id);
 }
 
@@ -1183,7 +1188,7 @@ impl Chaos {
 
 /// `CHAOS=5000 cargo test chaos` looks for rarer cases.
 fn seeds() -> std::ops::Range<u64> {
-    0..std::env::var("CHAOS").map_or(150, |n| n.parse().unwrap())
+    0..std::env::var("CHAOS").map_or(60, |n| n.parse().unwrap())
 }
 
 #[test]

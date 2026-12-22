@@ -370,11 +370,10 @@ impl Folder {
             if self.seen.contains_key(&disk.path) || self.blocker(&disk.path).is_some() {
                 continue;
             }
-            // Either we were stopped right after renaming the file, or only its spelling is different.
-            let renamed_by_us = new.get(&doc.path).filter(|p| !doc.deleted || self.seen[*p].hash == Some(disk.hash));
-            let respelled = || by_key.get(&path_key(&disk.path));
-            let both = || by_key.get(&path_key(&doc.path)).filter(|_| !doc.deleted);
-            match renamed_by_us.or_else(respelled).or_else(both).filter(|p| new.contains(*p)).cloned() {
+            // Either only its spelling is different, or we were stopped right after renaming it.
+            let respelled = by_key.get(&path_key(&disk.path));
+            let renamed_by_us = || by_key.get(&path_key(&doc.path)).filter(|_| !doc.deleted);
+            match respelled.or_else(renamed_by_us).filter(|p| new.contains(*p)).cloned() {
                 Some(path) => {
                     self.follow(doc, disk, &path);
                     new.remove(&path);
