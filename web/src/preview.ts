@@ -258,6 +258,8 @@ function decorate(view: EditorView): DecorationSet {
   const blocks = state.field(drawn).set
   /** Tags such as `<u>` that are still open, per element they are in. */
   let tags: { name: string; from: number; to: number; parent: number }[] = []
+  /** Where a table ends whose text is shown. Its rows stay one line each. */
+  let raw = 0
   const lines = (from: number, to: number, name: string, screen: { from: number; to: number }) => {
     for (let at = Math.max(from, doc.lineAt(screen.from).from); at <= Math.min(to, screen.to); at = doc.lineAt(at).to + 1) out.push(line(name).range(doc.lineAt(at).from))
   }
@@ -265,6 +267,7 @@ function decorate(view: EditorView): DecorationSet {
 
   for (const screen of view.visibleRanges) {
     tags = []
+    raw = 0
     walk(tree, screen.from, screen.to, ref => {
       const { name, from, to } = ref
       if (name === 'Table' || name === 'BlockMath') {
@@ -276,7 +279,7 @@ function decorate(view: EditorView): DecorationSet {
           conceal(from, to, Decoration.replace({ widget: new Formula(texOf(doc, ref.node), true, macrosOf(state, tree)) }))
           return false
         }
-        if (name === 'Table') lines(from, to, 'raw', screen)
+        if (name === 'Table') { lines(from, to, 'raw', screen); raw = to }
       } else if (name.startsWith('ATXHeading')) {
         const mark = ref.node.getChild('HeaderMark')!
         const row = doc.lineAt(from)
@@ -350,7 +353,7 @@ function decorate(view: EditorView): DecorationSet {
         const source = doc.sliceString(from, to)
         const tag = PLAIN_TAGS.exec(source)
         const parent = ref.node.parent!.from
-        if (BREAK.test(source) && !touched(state, from, to)) conceal(from, to, Decoration.replace({ widget: new Break() }))
+        if (BREAK.test(source)) { if (from >= raw && !touched(state, from, to)) conceal(from, to, Decoration.replace({ widget: new Break() })) }
         else if (tag && !tag[1]) tags.push({ name: tag[2].toLowerCase(), from, to, parent })
         else if (tag) {
           const at = tags.findLastIndex(t => t.name === tag[2].toLowerCase() && t.parent === parent)

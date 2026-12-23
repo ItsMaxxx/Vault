@@ -69,6 +69,9 @@ test('a table is drawn, and a click into a cell edits there', async ({ page, ser
   // The empty cell.
   await table(page).locator('td').nth(2).click()
   await expect(table(page)).toHaveCount(0)
+  // While the text of the table is shown, a row stays one line.
+  await expect(lines(page).nth(4)).toContainText('a <br> b')
+  await expect(lines(page).nth(4).locator('br')).toHaveCount(0)
   await page.keyboard.type('neu')
   await expect.poll(() => text(page, 'Seite')).toBe(content.replace('\n|  |', '\n| neu |'))
   await lines(page).first().click()
