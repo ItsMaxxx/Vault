@@ -195,7 +195,7 @@ impl FolderStore for Store {
             .collect())
     }
 
-    fn found(&self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome> {
+    fn found(&self, path: &str, file: &TextFile, hash: Hash, _: Times) -> Result<Outcome> {
         self.commit(|db| {
             ensure!(!std::mem::take(&mut db.broken));
             if let Some(id) = db.at(path)
@@ -1644,7 +1644,10 @@ fn after_any_chaos_folder_and_notes_agree() {
 
 #[test]
 fn attachments_are_listed_and_never_touched() {
-    let mut world = World::new(&[("a.md", "a\n"), ("Bilder/x.png", "x"), ("Skript.pdf", "s"), (".obsidian/app.json", "{}")]);
+    let files =
+        [("a.md", "a\n"), ("Tabelle.base", "views: []\n"), ("Bilder/x.png", "x"), ("Skript.pdf", "s"), (".obsidian/app.json", "{}")];
+    let mut world = World::new(&files);
+    assert!(world.db().at("Tabelle.base").is_some(), "a table of notes is a note");
     for hidden in ["Bilder/@eaDir/x.png/thumb.jpg", "Thumbs.db", "~$Brief.docx", "halb.tmp", ".vault/uploads/x"] {
         world.put(hidden, "h");
     }

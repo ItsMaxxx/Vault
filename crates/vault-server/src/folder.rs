@@ -13,7 +13,7 @@ use file_id::{FileId, get_file_id};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_md::file::{NotANote, TextFile};
-use vault_md::path::{is_hidden, path_key};
+use vault_md::path::{is_hidden, is_note, path_key, split_note};
 
 /// SHA-256 of a file's bytes.
 pub type Hash = [u8; 32];
@@ -35,6 +35,24 @@ pub struct FolderDoc {
     pub writing: Option<OnDisk>,
     /// The database is newer than the folder: text, path or deletion.
     pub stale: bool,
+}
+
+/// When a file was made and last changed, in milliseconds since 1970.
+#[derive(Clone, Copy, Debug)]
+pub struct Times {
+    pub created: i64,
+    pub edited: i64,
+}
+
+impl Times {
+    fn of(path: &Path) -> Times {
+        let ms = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let now = ms(SystemTime::now());
+        let meta = fs::metadata(path).ok();
+        let edited = meta.as_ref().and_then(|m| m.modified().ok()).map_or(now, ms).min(now);
+        // A copy is made later than what it is a copy of.
+        Times { created: meta.and_then(|m| m.created().ok()).map_or(edited, ms).min(edited), edited }
+    }
 }
 
 /// A note's content as the file should have it.
@@ -101,7 +119,7 @@ pub trait FolderStore: Send {
     fn docs(&self) -> Result<Vec<FolderDoc>>;
 
     /// A file that belongs to no note. A note without a file at this path makes room, or adopts the file if the text is the same.
-    fn found(&self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome>;
+    fn found(&self, path: &str, file: &TextFile, hash: Hash, times: Times) -> Result<Outcome>;
     /// A note's file has new content. Brings a deleted note back.
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
     /// The text the note's file last had.
@@ -176,7 +194,7 @@ fn identity(path: &Path) -> Option<Identity> {
     Some((get_file_id(path).ok()?, fs::metadata(path).ok()?.created().ok()?))
 }
 
-/// A `.md` file as the last round saw it.
+/// The file of a note as the last round saw it.
 struct Seen {
     identity: Option<Identity>,
     len: u64,
@@ -413,7 +431,7 @@ impl Folder {
                 // For links and junctions neither `is_dir` nor `is_file` is true.
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => dirs.push(path),
-                    Ok(kind) if kind.is_file() && name.ends_with(".md") => {
+                    Ok(kind) if kind.is_file() && is_note(name) => {
                         if !notes {
                             continue;
                         }
@@ -421,7 +439,7 @@ impl Folder {
                         let seen = self.look(&path, fs::metadata(entry.path()), before.remove(&path));
                         self.seen.insert(path, seen);
                     }
-                    Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {
+                    Ok(kind) if kind.is_file() && split_note(name).1.is_empty() => {
                         // One that cannot be read now will be there in the next round.
                         if !is_hidden(&path)
                             && let Some(found) = self.look_at_attachment(&path)
@@ -643,7 +661,7 @@ impl Folder {
                     all_in &= settled && self.seen[&path].bad.is_some();
                     continue;
                 };
-                match self.store.found(&path, &file, hash) {
+                match self.store.found(&path, &file, hash, Times::of(&self.root.join(&path))) {
                     Ok(Outcome::Done) => continue,
                     Ok(Outcome::Taken) => self.problem(&path, SAME_NAME),
                     Err(_) => self.problem(&path, NOT_SAVED),

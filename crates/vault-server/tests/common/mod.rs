@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
-use vault_server::{attachments::Attachments, crdt::Note, http, http::Access, store::Handle};
+use vault_server::{attachments::Attachments, crdt::Note, folder::Times, http, http::Access, store::Handle};
 
 pub const PULL: u8 = 1;
 pub const PUSH: u8 = 2;
@@ -24,6 +24,7 @@ pub const ACK: u8 = 18;
 pub const UPDATE: u8 = 19;
 pub const RESYNC: u8 = 20;
 pub const PART: u8 = 21;
+pub const TIMES: Times = Times { created: 1, edited: 2 };
 /// Longer payloads travel in pieces.
 pub const PIECE: usize = 16_000;
 

@@ -7,12 +7,19 @@ pub fn path_key(path: &str) -> String {
     path.nfc().collect::<String>().to_lowercase()
 }
 
-/// Splits off the ending `.md` in any case; it is empty if there is none.
-pub(crate) fn split_md(path: &str) -> (&str, &str) {
-    match path.len().checked_sub(3).and_then(|at| path.split_at_checked(at)) {
-        Some((stem, md)) if md.eq_ignore_ascii_case(".md") => (stem, md),
-        _ => (path, ""),
-    }
+/// What Vault keeps in its database: Markdown, and the definitions of tables that Obsidian calls Bases.
+const ENDINGS: [&str; 2] = [".md", ".base"];
+
+/// Splits off the ending of a note in any case; it is empty if there is none.
+pub fn split_note(path: &str) -> (&str, &str) {
+    let split =
+        |ending: &str| path.split_at_checked(path.len().checked_sub(ending.len())?).filter(|(_, end)| end.eq_ignore_ascii_case(ending));
+    ENDINGS.into_iter().find_map(split).unwrap_or((path, ""))
+}
+
+/// Whether this file is a note. Its ending is written in small letters.
+pub fn is_note(path: &str) -> bool {
+    ENDINGS.contains(&split_note(path).1)
 }
 
 fn forbidden(c: char) -> bool {
@@ -41,14 +48,14 @@ fn is_short_name(part: &str) -> bool {
 
 /// Whether a new note may have this path. It must work on Windows, on Linux, in links and in Obsidian.
 pub fn check_path(path: &str) -> bool {
-    path.strip_suffix(".md").is_some_and(|stem| check(path, stem))
+    is_note(path) && check(path, split_note(path).0)
 }
 
 /// Whether a new attachment may have this path, by the same rules. It is no note and nothing that `is_hidden`.
 pub fn check_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let stem = name.rsplit_once('.').map(|(stem, _)| stem);
-    stem.is_some_and(|stem| check(path, stem)) && split_md(name).1.is_empty() && !is_hidden(path)
+    stem.is_some_and(|stem| check(path, stem)) && split_note(name).1.is_empty() && !is_hidden(path)
 }
 
 /// `stem` is the path or name without its ending.
@@ -59,10 +66,9 @@ fn check(path: &str, stem: &str) -> bool {
         // Links are trimmed, so `[[a ]]` could never mean `a .md`.
         && !stem.ends_with(char::is_whitespace)
         // A folder `a.md` would stand in the way of the note `a.md`.
-        && !folders.split('/').any(|folder| !split_md(folder).1.is_empty())
+        && !folders.split('/').any(|folder| !split_note(folder).1.is_empty())
         && path.split('/').all(|part| {
             !part.is_empty()
-                && part != ".md"
                 // The limit of Linux file systems.
                 && part.len() <= 255
                 && !part.starts_with(dot_or_space)
@@ -88,7 +94,8 @@ pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
     if check_path(wanted) && !taken(wanted) {
         return wanted.to_owned();
     }
-    free(split_md(wanted.trim()).0, ".md", 2, check_path, taken)
+    let (stem, ending) = split_note(wanted.trim());
+    free(stem, if ending.eq_ignore_ascii_case(".base") { ".base" } else { ".md" }, 2, check_path, taken)
 }
 
 /// The same for an attachment. Like in Obsidian the first one that has to give way gets a ` 1`.
@@ -160,6 +167,7 @@ mod tests {
             "ca. ~5.md",
             "Langer Name~1.md",
             "~a.md",
+            "Ordner/Bücher.base",
         ] {
             assert!(check_path(p), "{p}");
         }
@@ -188,6 +196,9 @@ mod tests {
             "VAULT~1/a.md",
             "LANGEN~1.md",
             "GI2A~12.txt.md",
+            ".base",
+            "a.BASE",
+            "a.base/b.md",
         ] {
             assert!(!check_path(p), "{p}");
         }
@@ -211,11 +222,13 @@ mod tests {
             ("VAULT~1/LANGEN~2.md", "VAULT-1/LANGEN-2.md"),
             ("a.md/b.md", "b.md"),
             ("", "Unbenannt.md"),
+            ("Was: das?.BASE", "Was- das-.base"),
             ("Ordner/.md", "Ordner/Unbenannt.md"),
         ] {
             assert_eq!(free_path(wanted, |_| false), path, "{wanted:?}");
         }
         assert_eq!(free_path("a.md", |p| ["a.md", "a 2.md"].contains(&p)), "a 3.md");
+        assert_eq!(free_path("a.base", |p| p == "a.base"), "a 2.base");
         let long = "ä".repeat(300);
         assert_eq!(free_path(&long, |p| !p.ends_with(" 2.md")), format!("{} 2.md", "ä".repeat(125)));
         assert_eq!(free_path(&format!("a/{}/b", "c".repeat(190)), |_| false), "a/b.md");
@@ -231,6 +244,7 @@ mod tests {
             ("../.vault/id", "vault/id.bin"),
             (".obsidian/app.json", "obsidian/app.json"),
             ("Notiz.md", "Notiz.bin"),
+            ("Tabelle.base", "Tabelle.bin"),
             ("a.tmp", "a.bin"),
             ("~$Brief.docx", "-$Brief.docx"),
             ("desktop.ini", "deskto.ini"),
@@ -244,7 +258,7 @@ mod tests {
             assert!(check_file(path), "{path}");
         }
         assert_eq!(free_file("a.png", |p| ["a.png", "a 1.png"].contains(&p)), "a 2.png");
-        for p in ["a.md", "a.MD", "a", "x/.git/a.png", "#recycle/a.png", "Thumbs.db", "a\\b.png", "../a.png", "a.png/"] {
+        for p in ["a.md", "a.MD", "a.base", "a", "x/.git/a.png", "#recycle/a.png", "Thumbs.db", "a\\b.png", "../a.png", "a.png/"] {
             assert!(!check_file(p), "{p}");
         }
     }

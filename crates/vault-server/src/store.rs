@@ -16,10 +16,10 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use vault_md::file::TextFile;
 use vault_md::links::{self, Names, links, rename_links};
-use vault_md::path::{check_path, free_path, path_key};
+use vault_md::path::{check_path, free_path, path_key, split_note};
 
 use crate::crdt::{Applied, Note, check};
-use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, WriteJob};
+use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, Times, WriteJob};
 use accounts::{Author, Who};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
@@ -325,22 +325,30 @@ impl Store {
         Ok(query.query_row([path_key(path)], |r| r.get(0)).optional()?)
     }
 
-    fn insert(&mut self, id: Uuid, path: &str, file: &TextFile) -> Result<()> {
+    fn insert(&mut self, id: Uuid, path: &str, file: &TextFile, times: Times) -> Result<()> {
         let note = Note::default();
         let update = note.edit(&file.text);
         let seq = self.next_seq()?;
         self.db.execute(
-            "INSERT INTO docs(id, path, path_key, bom, crlf, seq, created_at, edited_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-            params![id, path, path_key(path), file.bom, file.crlf, seq, now(), note.state()],
+            "INSERT INTO docs(id, path, path_key, bom, crlf, seq, created_at, edited_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, path, path_key(path), file.bom, file.crlf, seq, times.created, times.edited, note.state()],
         )?;
         // Only files bring a text with them.
         self.record(id, &check(&update)?, Author::FOLDER)?;
-        self.announce(id, path, seq);
+        self.announce(id)
+    }
+
+    fn announce(&mut self, id: Uuid) -> Result<()> {
+        let message = self.doc_message(id)?;
+        self.broadcast(None, Message::text(message.to_string()));
         Ok(())
     }
 
-    fn announce(&mut self, id: Uuid, path: &str, seq: i64) {
-        self.broadcast(None, Message::text(doc_message(id, path, seq).to_string()));
+    fn doc_message(&self, id: Uuid) -> Result<Value> {
+        let mut query = self.db.prepare_cached(&format!("SELECT {LISTED} FROM docs WHERE id = ?"))?;
+        let mut message = query.query_row([id], listed)?;
+        message["t"] = json!("doc");
+        Ok(message)
     }
 
     /// Gives a note its path; a deleted one lives again.
@@ -350,8 +358,7 @@ impl Store {
             "UPDATE docs SET path = ?, path_key = ?, seq = ?, deleted_at = NULL WHERE id = ?",
             params![path, path_key(path), seq, id],
         )?;
-        self.announce(id, path, seq);
-        Ok(())
+        self.announce(id)
     }
 
     fn revive(&mut self, row: &Row) -> Result<()> {
@@ -471,10 +478,8 @@ impl Store {
         }
         let vault = self.vault_id()?;
         let seq: i64 = self.db.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
-        let mut query = self.db.prepare("SELECT id, path, seq FROM docs WHERE deleted_at IS NULL")?;
-        let docs = query
-            .query_map([], |r| Ok(json!({ "id": r.get::<_, Uuid>(0)?, "path": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)? })))?;
-        let docs: Value = docs.collect::<rusqlite::Result<_>>()?;
+        let mut query = self.db.prepare(&format!("SELECT {LISTED} FROM docs WHERE deleted_at IS NULL"))?;
+        let docs: Value = query.query_map([], listed)?.collect::<rusqlite::Result<_>>()?;
         drop(query);
         let mut welcome = json!({ "t": "welcome", "vault": vault, "seq": seq, "docs": docs, "problems": self.problems });
         welcome["files"] = json!(self.attachments.as_ref().map(|all| all.values().map(attachment_json).collect::<Vec<_>>()));
@@ -562,10 +567,14 @@ impl Store {
     pub fn create(&mut self, conn: u64, id: Uuid, path: &str) -> Result<()> {
         match self.row(id)? {
             Some(row) if row.deleted => self.send_json(conn, gone_message(id)),
-            Some(row) => self.send_json(conn, doc_message(id, &row.path, row.seq)),
+            Some(_) => {
+                let message = self.doc_message(id)?;
+                self.send_json(conn, message)
+            }
             None => {
                 let path = free(path, &self.live_keys()?);
-                self.insert(id, &path, &TextFile { text: String::new(), bom: false, crlf: false })?;
+                let times = Times { created: now(), edited: now() };
+                self.insert(id, &path, &TextFile { text: String::new(), bom: false, crlf: false }, times)?;
             }
         }
         Ok(())
@@ -593,7 +602,7 @@ impl Store {
     fn answer_with(&mut self, conn: u64, re: u64, id: Uuid, op: &str, refused: Refused, mut more: Value) -> Result<()> {
         let mut answer = match (refused, self.row(id)?) {
             (Some(reason), _) => refused_message(id, op, reason),
-            (None, Some(row)) if !row.deleted => doc_message(id, &row.path, row.seq),
+            (None, Some(row)) if !row.deleted => self.doc_message(id)?,
             _ => gone_message(id),
         };
         more["re"] = re.into();
@@ -626,7 +635,8 @@ impl Store {
         if row.path == path {
             return Ok(Ok(relinked));
         }
-        if !check_path(path) {
+        // The ending says what the note is.
+        if !check_path(path) || split_note(path).1 != split_note(&row.path).1 {
             return Ok(Err("path_invalid"));
         }
         if self.at_path(path)?.is_some_and(|other| other != id) {
@@ -752,7 +762,7 @@ impl Store {
         Ok(Outcome::Done)
     }
 
-    fn found(&mut self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome> {
+    fn found(&mut self, path: &str, file: &TextFile, hash: Hash, times: Times) -> Result<Outcome> {
         if let Some(id) = self.at_path(path)? {
             let row = self.settled_row(id)?;
             let has_file: bool = self.db.query_row("SELECT disk_path IS NOT NULL FROM docs WHERE id = ?", [id], |r| r.get(0))?;
@@ -766,7 +776,7 @@ impl Store {
             return Ok(Outcome::Taken);
         }
         let id = Uuid::now_v7();
-        self.insert(id, path, file)?;
+        self.insert(id, path, file, times)?;
         let row = self.row(id)?.context("a note is missing")?;
         self.set_disk(id, path, hash, Some(row.seq), &row.state)?;
         self.add_revision(id, "import", path, &file.text)?;
@@ -974,9 +984,9 @@ impl FolderStore for Handle {
     fn docs(&self) -> Result<Vec<FolderDoc>> {
         self.wait(|s| s.docs())
     }
-    fn found(&self, path: &str, file: &TextFile, hash: Hash) -> Result<Outcome> {
+    fn found(&self, path: &str, file: &TextFile, hash: Hash, times: Times) -> Result<Outcome> {
         let (path, file) = (path.to_owned(), file.clone());
-        self.wait(move |s| s.found(&path, &file, hash))
+        self.wait(move |s| s.found(&path, &file, hash, times))
     }
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
         let file = file.clone();
@@ -1069,8 +1079,12 @@ fn free(wanted: &str, taken: &HashSet<String>) -> String {
     free_path(wanted, |path| taken.contains(&path_key(path)))
 }
 
-fn doc_message(id: Uuid, path: &str, seq: i64) -> Value {
-    json!({ "t": "doc", "id": id, "path": path, "seq": seq })
+/// What devices get to know about a note without its content.
+const LISTED: &str = "id, path, seq, created_at, edited_at";
+fn listed(row: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let (id, path): (Uuid, String) = (row.get(0)?, row.get(1)?);
+    let (seq, created, edited): (i64, i64, i64) = (row.get(2)?, row.get(3)?, row.get(4)?);
+    Ok(json!({ "id": id, "path": path, "seq": seq, "created": created, "edited": edited }))
 }
 
 fn gone_message(id: Uuid) -> Value {
@@ -1152,7 +1166,7 @@ mod tests {
             panic!()
         });
         together(&mut store, vec![create, fail.0, job(move |s| s.receive(1, &next)).0]);
-        assert_eq!(a.try_recv().unwrap(), Message::text(doc_message(good, "Gut.md", 1).to_string()));
+        assert_eq!(a.try_recv().unwrap(), Message::text(store.doc_message(good).unwrap().to_string()));
         assert_eq!(a.try_recv().unwrap().into_data()[0], RESYNC);
         assert!(a.try_recv().is_err());
         assert!(store.row(bad).unwrap().is_none());
@@ -1292,7 +1306,8 @@ mod tests {
         now.push(("device".into(), Some(second.device), 6, None));
         assert_eq!(store.authorship(id), now);
 
-        store.found("Liste.md", &TextFile { text: "[[Tee]]".into(), bom: false, crlf: false }, [0; 32]).unwrap();
+        let times = Times { created: 1, edited: 2 };
+        store.found("Liste.md", &TextFile { text: "[[Tee]]".into(), bom: false, crlf: false }, [0; 32], times).unwrap();
         let list = store.at_path("Liste.md").unwrap().unwrap();
         store.rename(id, "Chai.md", Some(second)).unwrap().unwrap();
         assert_eq!(store.authorship(list), [("folder".into(), None, 7, None), ("server".into(), Some(second.device), 4, None)]);

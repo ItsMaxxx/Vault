@@ -1,7 +1,7 @@
 //! Finds `[[links]]`, `![[embeds]]` and `[links](to.md)`, decides which note they mean and adjusts them when a note is renamed.
 //! The website does the same in `web/src/links.ts`; both read the examples in `tests/links.json`.
 
-use crate::path::{path_key, split_md};
+use crate::path::{path_key, split_note};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -390,7 +390,7 @@ fn target(text: &str, inner: Range<usize>) -> Range<usize> {
 
 /// Which note a link means. The website follows the same rule:
 ///
-/// Compare `path_key`s, with `.md` added to the target if it is missing. A note matches if its whole path is the target or ends with
+/// Compare `path_key`s, with `.md` added to the target if it has no ending of a note. A note matches if its whole path is the target or ends with
 /// `/` + target. Of several matches the shortest path wins (in UTF-16 units, as in JavaScript), then the alphabetically first.
 /// An exact path therefore always wins: every other match is longer.
 pub struct Names {
@@ -413,7 +413,7 @@ fn rank(path: &str) -> Rank {
 }
 
 fn target_key(target: &str) -> String {
-    path_key(&format!("{}.md", split_md(target).0))
+    if split_note(target).1.is_empty() { path_key(&format!("{target}.md")) } else { path_key(target) }
 }
 
 fn file_name(path: &str) -> &str {
@@ -483,7 +483,7 @@ pub fn rename_links(text: &str, before: &Names, old: &str, new: &str) -> Vec<Cha
         let whole_path = had > 0 && had == folders(meant)
             || text[link.target.clone()].starts_with(['/', '.']) && without_dots(&text[link.target.clone()]).len() < link.target.len();
         let keep = if whole_path { folders(path) } else { had.min(folders(path)) };
-        let whole = format!("{}{}", split_md(path).0, split_md(&name).1);
+        let whole = format!("{}{}", split_note(path).0, split_note(&name).1);
         let mut shorter = (keep..=folders(path)).map(|n| whole.splitn(folders(path) - n + 1, '/').last().unwrap_or(&whole));
         let Some(renamed) = link.write(shorter.find(|target| means(&target_key(target), path)).unwrap_or(path)) else { continue };
         if renamed != text[link.target.clone()] {
@@ -514,7 +514,9 @@ mod tests {
 
     #[test]
     fn a_name_means_the_closest_note() {
-        let names = Names::new(["b/Tee.md", "a/Tee.md", "a/b/Tee.md", "Lang/Kaffee.md", "x/ΟΔΟΣ.md", "Mu\u{308}sli 1.5.md"].into_iter());
+        let names = Names::new(
+            ["b/Tee.md", "a/Tee.md", "a/b/Tee.md", "Lang/Kaffee.md", "x/ΟΔΟΣ.md", "Mu\u{308}sli 1.5.md", "c/Tee.base"].into_iter(),
+        );
         for (target, path) in [
             ("Tee", Some("a/Tee.md")),
             ("tee.MD", Some("a/Tee.md")),
@@ -527,6 +529,7 @@ mod tests {
             ("ang/Kaffee", None),
             ("c/Tee", None),
             ("Tee.png", None),
+            ("tee.BASE", Some("c/Tee.base")),
             ("", None),
         ] {
             assert_eq!(names.resolve(target), path, "{target}");
@@ -535,7 +538,7 @@ mod tests {
 
     #[test]
     fn renaming_changes_only_the_name() {
-        let names = Names::new(["Tee.md", "a/Kaffee.md", "a/b/Saft.md", "c/Milch.md"].into_iter());
+        let names = Names::new(["Tee.md", "a/Kaffee.md", "a/b/Saft.md", "c/Milch.md", "x/Sorten.base"].into_iter());
         for (old, new, text, expected) in [
             (
                 "Tee.md",
@@ -553,6 +556,7 @@ mod tests {
             ("a/Kaffee.md", "Kaffee.md", "[[a/Kaffee]]", "[[Kaffee]]"),
             ("a/b/Saft.md", "a/b/Most.md", "[[b/Saft]] [[a/b/Saft]]", "[[b/Most]] [[a/b/Most]]"),
             ("Tee.md", "TEE.md", "[[Tee]]", "[[TEE]]"),
+            ("x/Sorten.base", "x/Arten.base", "![[Sorten.base#A]] [[Sorten]]", "![[Arten.base#A]] [[Sorten]]"),
             // `[[Tee.md]]` would mean Tee.md.
             ("a/Kaffee.md", "a/Tee.md.md", "[[Kaffee]]", "[[a/Tee.md.md]]"),
             // Markdown links.

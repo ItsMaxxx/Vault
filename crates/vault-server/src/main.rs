@@ -183,7 +183,10 @@ mod tests {
     #[test]
     fn all_example_notes_are_included() {
         let names = |dir: &str| -> Vec<String> {
-            fs::read_dir(format!("../../web/demo/{dir}")).unwrap().map(|e| dir.to_owned() + &e.unwrap().file_name().into_string().unwrap()).collect()
+            fs::read_dir(format!("../../web/demo/{dir}"))
+                .unwrap()
+                .map(|e| dir.to_owned() + &e.unwrap().file_name().into_string().unwrap())
+                .collect()
         };
         let mut files = names("");
         files.retain(|name| name != "Vorlagen");

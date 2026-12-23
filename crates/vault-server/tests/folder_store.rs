@@ -4,7 +4,7 @@ mod common;
 
 use std::path::Path;
 
-use common::PUSH;
+use common::{PUSH, TIMES};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_md::file::TextFile;
@@ -103,7 +103,7 @@ impl Vault {
 
     fn import(&self, path: &str, text: &str) -> Uuid {
         let (file, hash) = file(text);
-        assert_eq!(self.found(path, &file, hash).unwrap(), Outcome::Done);
+        assert_eq!(self.found(path, &file, hash, TIMES).unwrap(), Outcome::Done);
         self.at(path)
     }
 }
@@ -272,7 +272,7 @@ fn a_new_file_keeps_its_name() {
 
     // Same text: it is the note's file, in the file's spelling.
     let (same, same_hash) = file("eins\n");
-    assert_eq!(vault.found("tee.md", &same, same_hash).unwrap(), Outcome::Done);
+    assert_eq!(vault.found("tee.md", &same, same_hash, TIMES).unwrap(), Outcome::Done);
     let doc = vault.doc(a);
     assert_eq!((doc.path.as_str(), doc.disk.unwrap().path.as_str(), doc.stale), ("Tee.md", "tee.md", true));
     vault.file_at(a, "Tee.md").unwrap();
@@ -285,7 +285,7 @@ fn a_new_file_keeps_its_name() {
 
     // The note has its own file, only spelled differently: possible under Linux.
     let (other, other_hash) = file("vier\n");
-    assert_eq!(vault.found("TEE.md", &other, other_hash).unwrap(), Outcome::Taken);
+    assert_eq!(vault.found("TEE.md", &other, other_hash, TIMES).unwrap(), Outcome::Taken);
     assert_eq!(vault.moved(new, "TEE.md").unwrap(), Outcome::Taken);
     assert_eq!(vault.docs().unwrap().len(), 3);
 

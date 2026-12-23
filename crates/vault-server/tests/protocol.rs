@@ -156,6 +156,7 @@ async fn renaming_adapts_links_everywhere() {
         (tea, "liste.md", "path_taken"),
         (tea, "a:b.md", "path_invalid"),
         (tea, "../Tee.md", "path_invalid"),
+        (tea, "Tee.base", "path_invalid"),
         (Uuid::now_v7(), "Neu.md", "unknown"),
     ] {
         let answer = a.ask(json!({ "t": "rename", "id": id, "path": path })).await;
@@ -163,7 +164,11 @@ async fn renaming_adapts_links_everywhere() {
     }
     b.json(json!({ "t": "rename", "id": tea, "path": "Kräuter/Grüner Tee.md", "re": 1 })).await;
     for device in [&mut a, &mut b] {
-        assert_eq!(device.next().await.json(), json!({ "t": "doc", "id": tea, "path": "Kräuter/Grüner Tee.md", "seq": 5 }));
+        let doc = device.next().await.json();
+        assert_eq!(
+            (&doc["t"], &doc["id"], &doc["path"], &doc["seq"]),
+            (&json!("doc"), &json!(tea), &json!("Kräuter/Grüner Tee.md"), &json!(5))
+        );
         assert_eq!(device.next().await.frame(UPDATE).0, 6);
         device.rest().await;
         assert_eq!(device.pull(list).await.1, "Heute [[Grüner Tee]] 🍵");
@@ -178,6 +183,27 @@ async fn renaming_adapts_links_everywhere() {
     assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[1]["id"])).await, "Heute [[Tee]] 🍵");
 
     assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
+}
+
+/// Tables of notes sort by these times. A new device gets them with the list, without the notes themselves.
+#[tokio::test]
+async fn devices_learn_when_a_note_was_made_and_edited() {
+    let server = server(false).await;
+    let mut a = server.device().await;
+    let store = server.store.clone();
+    let file = vault_md::file::TextFile { text: "views: []\n".into(), bom: false, crlf: false };
+    tokio::task::spawn_blocking(move || store.found("Bücher.base", &file, [0; 32], TIMES).unwrap()).await.unwrap();
+    let base = a.next().await.json();
+    assert_eq!((&base["path"], &base["created"], &base["edited"]), (&json!("Bücher.base"), &json!(1), &json!(2)));
+    let (tea, note) = a.write("Tee.md", "eins").await;
+    let list = |welcome: &Value| welcome["docs"].as_array().unwrap().iter().find(|d| d["id"] == json!(tea)).unwrap().clone();
+    let before = list(&server.device_and_welcome().await.1);
+    assert!(before["created"].as_i64().unwrap() > 1_700_000_000_000 && before["edited"].as_i64() >= before["created"].as_i64());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    a.send(PUSH, tea, 2, &note.edit("zwei")).await;
+    a.rest().await;
+    let after = list(&server.device_and_welcome().await.1);
+    assert!(after["edited"].as_i64() > before["edited"].as_i64() && after["created"] == before["created"]);
 }
 
 /// A paragraph is one line and may be long. Whoever is writing in it must stay where they are.
@@ -243,9 +269,9 @@ async fn renaming_a_note_with_thousands_of_links_is_answered() {
     let mut device = server.device().await;
     let store = server.store.clone();
     tokio::task::spawn_blocking(move || {
-        store.found("Ziel.md", &note("x".into()), hash).unwrap();
+        store.found("Ziel.md", &note("x".into()), hash, TIMES).unwrap();
         for n in 0..3000 {
-            store.found(&format!("{n}.md"), &note("[[Ziel]]".into()), hash).unwrap();
+            store.found(&format!("{n}.md"), &note("[[Ziel]]".into()), hash, TIMES).unwrap();
         }
     })
     .await
