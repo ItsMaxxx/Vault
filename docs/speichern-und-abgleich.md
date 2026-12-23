@@ -216,7 +216,7 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 
 **Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
 
-**Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Eine neue Fassung gilt ab dem nächsten Öffnen, nie halb. Was unter `/assets/` liegt, trägt eine Prüfsumme im Namen und wird aus der vorigen Fassung übernommen, statt es neu zu laden. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
+**Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Beim Öffnen erscheint zuerst die gespeicherte Fassung, auch ohne Verbindung. Gibt es eine neue, lädt die Seite sich gleich noch einmal, wenn noch niemand etwas berührt hat, sonst erscheint oben „Neue Fassung laden“ (`update.ts`). Danach gesucht wird bei jedem Öffnen und immer, wenn die Verbindung wieder da ist. Eine Fassung gilt immer ganz, nie halb. Was unter `/assets/` liegt, trägt eine Prüfsumme im Namen und wird aus der vorigen Fassung übernommen, statt es neu zu laden. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
 
 **Ohne HTTPS** (Handy im WLAN) gibt es weder Service Worker noch `crypto.randomUUID` und Web Locks. Alles muss ohne sie gehen; nur neu laden lässt sich die Seite dann offline nicht.
 

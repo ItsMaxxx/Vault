@@ -189,14 +189,41 @@ test('an update replaces all files together', async ({ page, server }) => {
   await page.reload()
   expect(await version()).toBe(false)
   await server.start('dist-test')
+  // Nobody has touched the page yet, so the new version comes by itself, once.
+  let loads = 0
+  page.on('load', () => loads++)
   await page.reload()
-  expect(await version()).toBe(false)
-  // The browser looks for a new version a moment after a page was opened.
-  await expect.poll(async () => { await page.reload(); return version() }, { intervals: [2500], timeout: 15_000 }).toBe(true)
+  await expect.poll(() => version().catch(() => false), { timeout: 15_000 }).toBe(true)
+  await page.waitForTimeout(3000)
+  expect(loads).toBe(2)
+  await expect(page.locator('#update')).toBeHidden()
   await server.kill()
   await page.reload()
   expect(await version()).toBe(true)
   await openNote(page, 'Koffein')
+})
+
+test('who is writing is asked before the page loads a new version', async ({ page, server }) => {
+  const web = join(server.dir, 'web')
+  await cp('dist', web, { recursive: true })
+  await server.start(web)
+  await page.goto(server.url)
+  await page.evaluate(() => navigator.serviceWorker.ready)
+  await page.reload()
+  await openNote(page, 'Koffein')
+  await editor(page).click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type('Vorher ')
+  // The page stays open while Vault is started again with a new version.
+  await server.stop()
+  await server.start('dist-test')
+  await page.keyboard.type('nachher')
+  await expect(page.locator('#update')).toBeVisible({ timeout: 20_000 })
+  expect(await page.evaluate(() => 'vault' in window)).toBe(false)
+  await page.locator('#update').click()
+  await expect.poll(() => page.evaluate(() => 'vault' in window).catch(() => false)).toBe(true)
+  await expect(page.locator('#update')).toBeHidden()
+  await has(page, 'Koffein', 'Vorher nachher')
 })
 
 test('a word being typed stays whole when the note changes elsewhere', async ({ page, browser, server }) => {

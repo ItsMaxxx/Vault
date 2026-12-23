@@ -18,6 +18,7 @@ import { create, leftovers, Note, notes, onNames, ready, request, start, sync, t
 import { $, askName, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
+import { lookForUpdate } from './update'
 import './viewer'
 
 const modeSelect = $<HTMLSelectElement>('mode')
@@ -323,6 +324,7 @@ function showStatus() {
 let shownState = sync.state
 sync.onStatus = () => {
   showStatus()
+  lookForUpdate()
   if (shownState !== sync.state) { shownState = sync.state; showPage(); followLogin() }
 }
 setInterval(showStatus, 1000)
@@ -392,7 +394,5 @@ document.body.classList.toggle('list', !location.hash)
 showPage()
 start().then(async () => { old = await leftovers(); oldFiles = await leftFiles(); showStatus() })
   .catch(error => { console.error(error); sync.broken = true; showStatus() })
-// Without HTTPS or if the browser forbids it there is no service worker; then the page only opens with a connection.
-navigator.serviceWorker?.register('/sw.js').catch(console.warn)
 
 if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded } })

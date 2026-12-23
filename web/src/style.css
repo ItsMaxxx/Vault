@@ -65,6 +65,7 @@ main:has(+ #backlinks[hidden]), #backlinks { padding-bottom: 40vh; }
   /* As high as a button, which is room for two lines. So the text below does not move when the status changes. */
   #title { flex-basis: calc(100% - 10.7rem); }
   #status { flex: 1 0 60%; max-width: none; text-align: left; }
+  :is(#signin, #update) { margin-bottom: .4rem; }
 }
 
 .cm-editor.cm-focused { outline: none; }
