@@ -255,6 +255,31 @@ test('a lost device deletes its notes', async ({ page, server, browser }) => {
   expect(await page.evaluate(() => (window as any).vault.getNote('Schlafdruck').toString())).not.toContain('Nie gesendet')
 })
 
+test('attachments are gone from this browser after signing out, which warns of one that never got out', async ({ page, server }) => {
+  await owner(page, server)
+  await page.route('**/api/v1/uploads/**', r => r.abort())
+  await openNote(page, 'Bilder und Anhänge')
+  const picture = page.locator('#editor .picture img').first()
+  await expect.poll(() => picture.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBeGreaterThan(0)
+  const address = await page.evaluate(() => `/api/v1/files/${encodeURIComponent('Koffein im Blut.png')}`)
+  expect(await page.evaluate(a => fetch(a).then(r => r.status), address)).toBe(200)
+  await page.evaluate(() => {
+    const data = new DataTransfer()
+    data.items.add(new File(['x'], 'x.zip'))
+    document.querySelector('#editor .cm-content')!.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }))
+  })
+  await expect(page.locator('#status')).toContainText('1 Anhang nur auf diesem Gerät')
+  expect((await databases(page)).filter(n => n?.startsWith('files-'))).toHaveLength(1)
+  const asked: string[] = []
+  page.on('dialog', d => { asked.push(d.message()); d.accept() })
+  await account(page)
+  await row(page, 'entfernt auch die Notizen').getByRole('button').click()
+  await expect(dialog(page)).toBeVisible()
+  expect(asked[0]).toContain('noch nicht auf dem Server')
+  expect((await databases(page)).filter(n => n !== 'vault-meta')).toEqual([])
+  expect(await page.evaluate(a => fetch(a).then(r => r.status), address)).toBe(401)
+})
+
 test('signing out removes the notes from this browser', async ({ page, server }) => {
   const { app } = await owner(page, server)
   const asked: string[] = []
@@ -421,7 +446,7 @@ test('what one user has not sent never goes out in the name of another', async (
   const before = await databases(page)
   await page.locator('#signin').click()
   await signIn(page, codes[0], true)
-  await expect.poll(async () => (await databases(page)).length).toBe(before.length + 1)
+  await expect.poll(async () => (await databases(page)).length).toBe(before.length + 2)
   await saved(page)
   await expect(status(page)).toHaveText(/^Alles auf dem Server/)
   await expect(editor(page)).not.toContainText('Nur von mir')

@@ -41,7 +41,18 @@ fn is_short_name(part: &str) -> bool {
 
 /// Whether a new note may have this path. It must work on Windows, on Linux, in links and in Obsidian.
 pub fn check_path(path: &str) -> bool {
-    let Some(stem) = path.strip_suffix(".md") else { return false };
+    path.strip_suffix(".md").is_some_and(|stem| check(path, stem))
+}
+
+/// Whether a new attachment may have this path, by the same rules. It is no note and nothing that `is_hidden`.
+pub fn check_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem);
+    stem.is_some_and(|stem| check(path, stem)) && split_md(name).1.is_empty() && !is_hidden(path)
+}
+
+/// `stem` is the path or name without its ending.
+fn check(path: &str, stem: &str) -> bool {
     let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
     path.chars().count() <= 200
         && !path.contains(forbidden)
@@ -61,24 +72,54 @@ pub fn check_path(path: &str) -> bool {
         })
 }
 
+/// Files that belong to a program and are not shown as attachments: those of Windows, a Synology and of editors that are just saving.
+pub fn is_hidden(path: &str) -> bool {
+    let key = path_key(path);
+    let (folders, name) = key.rsplit_once('/').unwrap_or(("", &key));
+    key.split('/').any(|part| part.starts_with('.'))
+        || folders.split('/').any(|folder| ["@eadir", "#recycle"].contains(&folder))
+        || ["desktop.ini", "thumbs.db"].contains(&name)
+        || name.starts_with("~$")
+        || [".tmp", ".part", ".crdownload"].iter().any(|ending| name.ends_with(ending))
+}
+
 /// Turns any wanted path into one that passes `check_path` and is not taken. An allowed free path stays as it is.
 pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
     if check_path(wanted) && !taken(wanted) {
         return wanted.to_owned();
     }
+    free(split_md(wanted.trim()).0, ".md", 2, check_path, taken)
+}
+
+/// The same for an attachment. Like in Obsidian the first one that has to give way gets a ` 1`.
+pub fn free_file(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    if check_file(wanted) && !taken(wanted) {
+        return wanted.to_owned();
+    }
+    let wanted = wanted.trim();
+    let ending = |(stem, ending): (&str, &str)| {
+        let plain = !ending.is_empty() && ending.len() <= 10 && ending.bytes().all(|b| b.is_ascii_alphanumeric());
+        plain.then(|| (stem.to_owned(), format!(".{ending}")))
+    };
+    let (stem, ending) = wanted.rsplit_once('.').and_then(ending).unwrap_or((wanted.to_owned(), ".bin".to_owned()));
+    // Whatever makes a name one of a program or a note, its ending does.
+    let ending = if check_file(&format!("a{ending}")) { ending } else { ".bin".to_owned() };
+    free(&stem, &ending, 1, check_file, taken)
+}
+
+fn free(wanted: &str, ending: &str, first: usize, check: fn(&str) -> bool, taken: impl Fn(&str) -> bool) -> String {
     let clean = |part: &str| {
         let part: String = part.trim_start_matches(dot_or_space).chars().take(200).collect();
         let part = part.replace(forbidden, "-").trim_end().to_owned();
-        let part = if is_short_name(&part) { part.replace('~', "-") } else { part };
+        let part = if is_short_name(&part) || part.starts_with("~$") { part.replace('~', "-") } else { part };
         if is_device(&part) { format!("-{part}") } else { part }
     };
-    let wanted = split_md(wanted.trim()).0;
     let (folders, name) = wanted.rsplit_once('/').unwrap_or(("", wanted));
     let mut folder = String::new();
     for part in folders.split('/').map(clean) {
         let deeper = format!("{folder}{}/", part.trim_end_matches(dot_or_space));
         // A folder that leaves no room for a name is left out, the note lands above it.
-        if check_path(&format!("{deeper}{}.md", "a".repeat(50))) {
+        if check(&format!("{deeper}{}{ending}", "a".repeat(50))) {
             folder = deeper;
         }
     }
@@ -87,19 +128,19 @@ pub fn free_path(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
         name = "Unbenannt".to_owned();
     }
     let mut number = String::new();
-    let mut n = 1;
+    let mut n = first;
     loop {
         let mut stem = name.clone();
-        let mut path = format!("{folder}{stem}{number}.md");
-        while !check_path(&path) {
+        let mut path = format!("{folder}{stem}{number}{ending}");
+        while !check(&path) {
             stem.pop();
-            path = format!("{folder}{stem}{number}.md");
+            path = format!("{folder}{stem}{number}{ending}");
         }
         if !taken(&path) {
             return path;
         }
-        n += 1;
         number = format!(" {n}");
+        n += 1;
     }
 }
 
@@ -180,6 +221,32 @@ mod tests {
         assert_eq!(free_path(&format!("a/{}/b", "c".repeat(190)), |_| false), "a/b.md");
         let deep = format!("{}/b.md", "c".repeat(190));
         assert_eq!(free_path(&deep, |_| false), deep);
+    }
+
+    #[test]
+    fn attachments_get_allowed_free_paths() {
+        for (wanted, path) in [
+            ("Anhänge/Pasted image 20261223120000.png", "Anhänge/Pasted image 20261223120000.png"),
+            ("Skript: Teil #1.PDF", "Skript- Teil -1.PDF"),
+            ("../.vault/id", "vault/id.bin"),
+            (".obsidian/app.json", "obsidian/app.json"),
+            ("Notiz.md", "Notiz.bin"),
+            ("a.tmp", "a.bin"),
+            ("~$Brief.docx", "-$Brief.docx"),
+            ("desktop.ini", "deskto.ini"),
+            ("@eaDir/a.png", "a.png"),
+            ("ohne Endung", "ohne Endung.bin"),
+            ("a .png", "a.png"),
+            ("nul.png", "-nul.png"),
+            (".png", "Unbenannt.png"),
+        ] {
+            assert_eq!(free_file(wanted, |_| false), path, "{wanted:?}");
+            assert!(check_file(path), "{path}");
+        }
+        assert_eq!(free_file("a.png", |p| ["a.png", "a 1.png"].contains(&p)), "a 2.png");
+        for p in ["a.md", "a.MD", "a", "x/.git/a.png", "#recycle/a.png", "Thumbs.db", "a\\b.png", "../a.png", "a.png/"] {
+            assert!(!check_file(p), "{p}");
+        }
     }
 
     #[test]

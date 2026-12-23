@@ -20,19 +20,24 @@ crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenf�
                        http.rs    Website ausliefern, WebSocket, Verlauf, wer überhaupt hineindarf
                        auth.rs    Anmeldung, siehe anmeldung.md
                        folder.rs  Markdown-Ordner; kennt die Datenbank nur über den Trait FolderStore
+                       attachments.rs  Anhänge herausgeben und neue ablegen
 web/                   Website; darin src/
                        sync.ts       Abgleich und Speicherung im Browser
                        links.ts      findet Links, nach denselben Regeln wie vault-md
                        markdown.ts   Grammatik: Markdown mit den Zusätzen von Obsidian
                        preview.ts    zeigt Links, Tabellen, Checkboxen und Formeln statt ihres Textes
                        backlinks.ts  welche Notizen wohin verlinken
+                       files.ts      Anhänge: Liste, Inhalte auf dem Gerät, Hochladen
+                       attach.ts     Einfügen: Zwischenablage, Ziehen, Auswählen, Kamera
+                       pictures.ts   Bilder in der Notiz
+                       viewer.ts     große Ansicht, pdf.ts darin für PDFs
 ```
 
 Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die Datenbank liegt immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
 
 ## Datei und Text
 
-- Notizen sind Dateien mit Endung `.md`, klein geschrieben (`.MD` belegt nur den Namen). Alles andere (Bilder, `.base`, Punktordner, Verknüpfungen) lässt der Server unberührt.
+- Notizen sind Dateien mit Endung `.md`, klein geschrieben (`.MD` belegt nur den Namen). Alles andere ändert der Server nie; was er davon als Anhang zeigt, steht unter „Anhänge“.
 - Der Text im Yjs-Dokument hat nur `\n`. BOM und einheitliches `\r\n` merkt sich die Datenbank und setzt sie beim Schreiben wieder ein. (Der Editor zählt `\r\n` als ein Zeichen; mit `\r` im Text lägen die Positionen daneben.)
 - Kein gültiges UTF-8, gemischte Zeilenenden oder einzelne `\r`: keine Notiz. Die Datei bleibt unberührt und wird als Problem gemeldet.
 - Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
@@ -100,11 +105,12 @@ JSON vom Gerät:
 JSON vom Server:
 
 - `{"t":"signin","name"}`: Ein neues Gerät hat sich angemeldet.
-- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq"}],"problems":[…]}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin.
+- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq"}],"problems":[…],"files":[…],"attachments"}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
 - `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
 - `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
+- `{"t":"files","all"?,"set":[{"path","v","size","w"?,"h"?}],"gone":[Pfade]}`: neue, geänderte und verschwundene Anhänge. Mit `all` gibt es keine anderen als die in `set`.
 - `{"t":"pong"}`
 
 Regeln des Servers:
@@ -125,6 +131,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
 - `GET /api/v1/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
 - `GET /api/v1/revisions/{rev}`: der Text, sonst 404
 - `GET /api/v1/trash`: `[{"id","path","at"}]`
+- `GET /api/v1/files/{Pfad}` und `PUT /api/v1/uploads/{id}`: siehe „Anhänge“
 - `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
 - `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.
 - Antworten unter `/api/` darf der Browser nie behalten (`no-store`).
@@ -178,6 +185,28 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 
 **Ohne HTTPS** (Handy im WLAN) gibt es weder Service Worker noch `crypto.randomUUID` und Web Locks. Alles muss ohne sie gehen; nur neu laden lässt sich die Seite dann offline nicht.
 
+## Anhänge
+
+Anhänge sind alle Dateien im Ordner außer Notizen, versteckten Dateien, Punktordnern, Verknüpfungen und Zwischendateien anderer Programme (`~$…`, `.tmp`, `.part` und Ähnliches).
+
+- **Der Ordner hat die einzige Kopie.** Die Datenbank kennt keine Anhänge; eine Sicherung braucht deshalb Datenbank *und* Ordner. Vault legt nur neue Anhänge an. Es ändert, ersetzt, verschiebt und löscht nie einen.
+- Der Server führt die Liste im Speicher: Pfad, Version (`v`, aus Größe und Änderungszeit), Größe und bei Bildern Breite und Höhe. Sie entsteht beim Durchsehen des Ordners.
+- Ein Link meint einen Anhang nach derselben Regel wie eine Notiz. Notizen gehen vor.
+- Neue Anhänge kommen in den Ordner, der in `.obsidian/app.json` steht (`attachmentFolderPath`), sonst nach `Anhänge`. Beginnt er mit `./`, liegt er neben der Notiz.
+- Ein neuer Name ist im ganzen Vault eindeutig, sonst könnte ein kurzer Link die falsche Datei meinen. Ist er vergeben, bekommt die Datei den Zusatz ` 1`. Liegt unter dem Namen schon derselbe Inhalt, gilt diese Datei; so schadet es nicht, wenn etwas zweimal gesendet wird.
+
+`GET /api/v1/files/{Pfad}` liefert den Inhalt, auch Teile (`Range`).
+
+`PUT /api/v1/uploads/{id}?path=&size=&at=` nimmt ein Stück ab der Stelle `at`, höchstens 4 MiB, zusammen höchstens 100 MiB. `id` ist eine UUID, die das Gerät wählt. Antwort ist `{"have":n}` (dort geht es weiter, auch wenn `at` nicht passte) oder, wenn alles da ist, der Eintrag der Liste, vielleicht mit anderem Pfad. Stücke liegen in `<notes>/.vault/uploads` und werden nach 7 Tagen ohne Fortschritt weggeräumt. Die Datei erscheint erst vollständig unter ihrem Namen.
+
+Auf dem Gerät gehört zu jeder Datenbank mit Notizen eine zweite, `files-…`: `kept {path, v, blob, at}` (Inhalte), `waiting` (noch nicht auf dem Server) und `meta` (Liste und Ordner, für die Arbeit ohne Netz).
+
+- **Einfügen:** Der Anhang wird zuerst auf dem Gerät gespeichert, dann der Link in die Notiz geschrieben, dann in Stücken gesendet. Reißt die Verbindung ab, geht es dort weiter. Vergibt der Server einen anderen Namen, ändert das Gerät genau den Link, den es für diese Datei geschrieben hat. Solange etwas wartet, sagt es die Anzeige; beim Abmelden warnt die Website.
+- Was aus der Zwischenablage kommt oder nur `image` heißt, bekommt einen Namen wie in Obsidian: `Pasted image 20260102030405.png`. Enthält die Zwischenablage auch Text, wird nur der Text eingefügt.
+- **Ansehen:** Was angesehen wurde, bleibt auf dem Gerät, zusammen bis 500 MB; darüber geht das zuerst, was am längsten da ist. Mit „Alle auf diesem Gerät behalten“ (Fenster „Stand“, normalerweise aus) holt das Gerät alles und räumt nichts weg.
+- **Notizen gehen vor:** Hat das Gerät keinen Platz mehr für sie, löscht es alle geholten Anhänge und schaltet „Alle behalten“ ab. Was noch nicht auf dem Server ist, bleibt.
+- Ein Bild bekommt seinen Platz, bevor es geladen ist, damit der Text nicht springt.
+
 ## Markdown-Ordner
 
 Eine Schleife, alle 2 Sekunden: offene Schreibvorgänge klären, lesen, schreiben. Kein Dateiwächter, weil Änderungen aus Windows im Docker-Container keinen auslösen würden. Beim Beenden folgt ein letzter Durchlauf, der nur noch klärt und schreibt: So kurz nach dem vorigen lässt sich nicht sagen, ob eine Datei wirklich verschwunden oder fertig ist.
@@ -222,7 +251,9 @@ Immer:
 - Beim WebSocket muss `Origin` zu `Host` passen und darf nicht fehlen. Sonst könnte jede fremde Website im selben Browser mitlesen.
 - Jede Antwort trägt `Cross-Origin-Resource-Policy: same-origin` und `X-Content-Type-Options: nosniff`. Sonst könnte eine fremde Website eine Fassung aus dem Verlauf als Skript laden und so lesen, was darin steht.
 - Kein Vite-Proxy zum Server: Er würde die Notizen ins WLAN tragen. Die Website kommt immer vom Rust-Server.
-- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt.
+- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt. `blob:` sind Bilder, die schon auf dem Gerät liegen. Bilder aus dem Internet lädt die Website nicht: Wer sie bereitstellt, sähe sonst, wer wann welche Notiz liest.
+- Ein Anhang kann alles enthalten, auch eine Webseite mit Skripten. Deshalb kommt er immer mit `Content-Disposition: attachment` und einer eigenen `Content-Security-Policy` (`default-src 'none'; sandbox`); er läuft nie als Seite von Vault. SVG zeigt die Website nur als `<img>`, darin laufen keine Skripte. PDFs zeichnet pdf.js ohne WebAssembly und ohne die Skripte im PDF.
+- Hochladen darf nur die eigene Website (`Origin` muss zu `Host` passen). Mit Anmeldung prüft der Server nach jedem Stück noch einmal, ob das Gerät noch angemeldet ist.
 - Notizinhalte, Titel, Pfade, E-Mail-Adressen und Gerätenamen stehen nie in der Ausgabe des Servers.
 
 ## Starten
@@ -243,4 +274,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Anhänge, `.base`, Gliederung, Suche im Text, Vorschläge beim Tippen von `[[`, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.base`, `.canvas`, Gliederung, Suche im Text, Vorschläge beim Tippen von `[[`, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.

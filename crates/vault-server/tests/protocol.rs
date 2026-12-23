@@ -483,7 +483,7 @@ async fn the_website_is_served_with_its_headers() {
     let server = server(false).await;
     // The last two keep a foreign website from loading notes as a script.
     let always = [
-        "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
+        "content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
         "cross-origin-resource-policy: same-origin\r\n",
         "x-content-type-options: nosniff\r\n",
     ];

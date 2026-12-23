@@ -1,6 +1,8 @@
 import { EditorView } from '@codemirror/view'
+import { attachButton } from './attach'
 import { allRead, linksTo, onLinks } from './backlinks'
 import { createEditor, destroyEditor } from './editor'
+import { download, fileName, files, keepsAll, keptStatus, leftFiles, setKeepsAll, waitingCount } from './files'
 import { allowedPath, baseName, findNote, getNote, nameKey, stem } from './notes'
 import { focusAt } from './preview'
 import { isFile } from './render'
@@ -10,6 +12,7 @@ import { create, leftovers, Note, notes, onNames, ready, request, start, sync, t
 import { $, button, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, toast, uncover } from './ui'
 import { live, settings } from './views'
 import { followLogin, signIn } from './account'
+import './viewer'
 
 const modeSelect = $<HTMLSelectElement>('mode')
 const status = $('status')
@@ -65,7 +68,7 @@ settings.openLink = ({ name, anchor, url }, view, aside) => {
   const note = name ? findNote(name) : [...notes.values()].find(n => n.text === text)
   if (note && aside) open(`/${address(note.id, anchor)}`, '_blank')
   else if (note) go(note.id, anchor)
-  else if (isFile(name)) toast('Bilder und andere Anhänge kommen später.')
+  else if (isFile(name)) settings.openFile({ name, anchor })
   else if (!allowedPath(`${stem(name)}.md`)) toast(`„${name}“ gibt es nicht, und so kann eine Notiz auch nicht heißen.`)
   else toast(`„${name}“ gibt es noch nicht.`, 'Anlegen', () => { if (ready()) go((findNote(name) ?? create(`${stem(name)}.md`)).id) })
 }
@@ -111,6 +114,7 @@ function showPage(rebuild = false) {
   document.title = note ? `${baseName(note.path)} – Vault` : 'Vault'
   $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
   $('tools').hidden = !note
+  $('attach').hidden = !note?.loaded
   for (const a of document.querySelectorAll<HTMLAnchorElement>('#entries a')) a.ariaCurrent = note && a.hash === address(note.id) ? 'page' : null
   if (page && page.note === note && !rebuild) {
     if (shownHash !== location.hash) arrive(page)
@@ -197,6 +201,8 @@ settings.openSheet = target => {
 }
 settings.tooLarge = () => toast('Nicht übernommen: Eine Notiz darf höchstens 1 Million Zeichen haben.')
 $('sheet-close').onclick = () => uncover(layers.length - 1)
+attachButton($('attach'), () => page?.view)
+attachButton($('sheet-attach'), () => sheetOpen?.view)
 
 // --- List
 
@@ -322,6 +328,8 @@ $('history-open').onclick = async () => {
 
 const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `${n} ${many}`
 let old: Awaited<ReturnType<typeof leftovers>> = []
+let oldFiles: Awaited<ReturnType<typeof leftFiles>> = []
+const megabytes = (bytes: number) => bytes && bytes < 1e5 ? 'unter 0,1 MB' : `${(bytes / 1e6).toLocaleString('de', { maximumFractionDigits: bytes < 1e7 ? 1 : 0 })} MB`
 
 /** One text that must never claim more than is true. */
 function showStatus() {
@@ -333,24 +341,29 @@ function showStatus() {
   const unsent = unsentCount() + all.filter(n => n.isNew).length
   const local = unsent ? `${count(unsent, 'Änderung', 'Änderungen')} nur auf diesem Gerät` : ''
   const missing = all.filter(n => !n.complete && !n.isNew).length
-  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused.length || old.length
+  const attached = waitingCount()
+  const { all: allFiles, here, full } = keptStatus()
+  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused.length || old.length || oldFiles.length
   const text = [
     wrong || guard.breaches ? 'Fehler in der Anzeige, bitte neu laden' : '',
     sync.broken ? 'Dieses Gerät kann nichts speichern' : '',
     sync.state === 'reset' ? 'Server-Datenbank wurde zurückgesetzt, Abgleich angehalten' : '',
     refused.length ? `${count(refused.length, 'Notiz nimmt', 'Notizen nimmt')} der Server nicht an` : '',
-    old.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
+    old.length || oldFiles.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
     sync.state === 'connecting' ? 'Verbinde …' : sync.state === 'offline' ? 'Keine Verbindung' : '',
     sync.state === 'signedout' || sync.state === 'setup' ? 'Abgemeldet' : '',
     storing ? 'Speichert …' : '',
     local,
+    attached ? `${count(attached, 'Anhang', 'Anhänge')} nur auf diesem Gerät` : '',
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
-    sync.state === 'online' && !storing && !unsent && !missing && !bad ? 'Alles auf dem Server' : '',
+    sync.state === 'online' && !missing && keepsAll() && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
+    sync.state === 'online' && !storing && !unsent && !attached && !missing && !bad ? 'Alles auf dem Server' : '',
     sync.problems.length ? count(sync.problems.length, 'Hinweis zum Ordner', 'Hinweise zum Ordner') : '',
     import.meta.env.MODE === 'test' ? `geöffnet in ${openedIn} ms` : ''
   ].filter(Boolean).join(' · ')
   if (status.textContent !== text) status.textContent = text
   status.classList.toggle('bad', Boolean(bad))
+  if (keptText.isConnected) showKept()
 }
 let shownState = sync.state
 sync.onStatus = () => {
@@ -369,6 +382,7 @@ status.onclick = () => {
     ...sync.state === 'signedout' ? [el('p', '', 'Du kannst weiterlesen und weiterschreiben. Gesendet und geholt wird wieder, sobald du dich anmeldest.')] : [],
     ...sync.state === 'reset' ? [el('p', '', 'Auf dem Server liegt ein älterer Stand als auf diesem Gerät. Hier wird nichts verworfen, aber auch nichts mehr gesendet oder geholt.')] : [],
     ...refused.map(n => el('p', '', `Zu groß oder beschädigt, wird nicht gesendet: ${stem(n.path)}`)),
+    ...attachmentInfo(),
     ...sync.problems.length ? [el('h2', '', 'Hinweise zum Ordner'), ...sync.problems.map(p => el('p', '', p))] : [],
     ...old.flatMap(o => [
       el('h2', '', 'Aus einem früheren Vault'),
@@ -381,12 +395,47 @@ status.onclick = () => {
         drop(info)
         showStatus()
       })
+    ]),
+    ...oldFiles.flatMap(o => [
+      el('h2', '', 'Anhänge aus einem früheren Vault'),
+      el('p', 'muted', 'Diese Dateien kamen nie auf dem Server an.'),
+      ...o.files.map(({ path, blob }) => el('div', 'row', el('span', '', path), button('Herunterladen', () => download(blob, fileName(path))))),
+      button('Von diesem Gerät löschen', () => {
+        if (!confirm('Diese Dateien endgültig von diesem Gerät löschen?')) return
+        indexedDB.deleteDatabase(o.db)
+        oldFiles = oldFiles.filter(x => x !== o)
+        drop(info)
+        showStatus()
+      })
     ]))
+}
+
+/** Goes on counting while the window is open. */
+const keptText = el('p', '')
+function showKept() {
+  const { all, size, here, hereSize, full } = keptStatus()
+  keptText.textContent = `${here} von ${all} sind auf diesem Gerät (${megabytes(hereSize)} von ${megabytes(size)}).${full ? ' Mehr kann dieses Gerät nicht speichern.' : ''}`
+}
+/** How many attachments are on this device, and the choice to have them all. */
+function attachmentInfo(): HTMLElement[] {
+  if (!files.size) return []
+  const { size } = keptStatus()
+  showKept()
+  const box = el('input', 'task')
+  box.type = 'checkbox'
+  box.checked = keepsAll()
+  box.onchange = () => { setKeepsAll(box.checked); showStatus() }
+  return [
+    el('h2', '', 'Anhänge'),
+    keptText,
+    el('label', 'choice', box, `Alle auf diesem Gerät behalten, auch für unterwegs (${megabytes(size)})`),
+    el('p', 'muted', 'Ohne diese Einstellung bleibt hier nur, was du schon einmal angesehen hast.')
+  ]
 }
 
 document.body.classList.toggle('list', !location.hash)
 showPage()
-start().then(async () => { old = await leftovers(); showStatus() })
+start().then(async () => { old = await leftovers(); oldFiles = await leftFiles(); showStatus() })
   .catch(error => { console.error(error); sync.broken = true; showStatus() })
 // Without HTTPS or if the browser forbids it there is no service worker; then the page only opens with a connection.
 navigator.serviceWorker?.register('/sw.js').catch(console.warn)

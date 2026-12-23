@@ -8,28 +8,33 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{self, Extension, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
+use axum::extract::{self, DefaultBodyLimit, Extension, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, get_service};
+use axum::routing::{get, get_service, put};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tower_http::compression::CompressionLayer;
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+use crate::attachments::{Attachments, MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
 use crate::store::accounts::Who;
 use crate::store::{HEAD, Handle, MAX_UPDATE, PART, now};
 
 const PROTOCOL: &str = "vault-sync.v1";
-const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// An attachment may be a website of somebody else. Opened by itself, it must not be one of ours.
+const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
+const FILES: &str = "/api/v1/files/";
 const PONG: &str = r#"{"t":"pong"}"#;
 const PING: Duration = Duration::from_secs(25);
 /// A device that takes nothing for this long is gone.
@@ -68,7 +73,7 @@ const HEALTH: &str = "/api/v1/health";
 const FORWARDED: [&str; 7] =
     ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip", "tailscale-user-login"];
 
-pub async fn serve(listener: TcpListener, store: Handle, web: &Path, access: Access) -> Result<()> {
+pub async fn serve(listener: TcpListener, store: Handle, attachments: Attachments, web: &Path, access: Access) -> Result<()> {
     let history = store.clone();
     tokio::spawn(async move {
         loop {
@@ -81,7 +86,9 @@ pub async fn serve(listener: TcpListener, store: Handle, web: &Path, access: Acc
         .route("/api/v1/sync", get(sync))
         .route("/api/v1/docs/{id}/revisions", get(revisions))
         .route("/api/v1/revisions/{rev}", get(revision))
-        .route("/api/v1/trash", get(trash));
+        .route("/api/v1/trash", get(trash))
+        .route("/api/v1/files/{*path}", get(file))
+        .route("/api/v1/uploads/{id}", put(upload).layer(DefaultBodyLimit::max(MAX_PIECE)));
     // What is not in `notes` or `auth::router` can be reached by everybody: the website itself has to open without a connection.
     let api = match &access {
         Access::SignedIn(auth) => {
@@ -95,6 +102,7 @@ pub async fn serve(listener: TcpListener, store: Handle, web: &Path, access: Acc
         .with_state(store)
         .merge(api)
         .layer(Extension(access.clone()))
+        .layer(Extension(attachments))
         .fallback_service(get_service(ServeDir::new(web)).layer(CompressionLayer::new()))
         .layer(middleware::from_fn(move |request, next| guard(access.clone(), request, next)));
     Ok(axum::serve(listener, router).await?)
@@ -102,7 +110,7 @@ pub async fn serve(listener: TcpListener, store: Handle, web: &Path, access: Acc
 
 async fn guard(access: Access, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let (assets, api) = (path.starts_with("/assets/"), path.starts_with("/api/"));
+    let (assets, api, file) = (path.starts_with("/assets/"), path.starts_with("/api/"), path.starts_with(FILES));
     // Whether the server is alive is no secret, and whoever asks may not know its address.
     let allowed = path == HEALTH || host_allowed(request.headers(), &access);
     let mut response = if !allowed {
@@ -120,7 +128,7 @@ async fn guard(access: Access, request: Request, next: Next) -> Response {
     };
     for (name, value) in [
         (CACHE_CONTROL, cache),
-        (CONTENT_SECURITY_POLICY, POLICY),
+        (CONTENT_SECURITY_POLICY, if file { FILE_POLICY } else { POLICY }),
         // A foreign website could otherwise load a note as a script.
         (HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -152,6 +160,15 @@ fn host_allowed(headers: &HeaderMap, access: &Access) -> bool {
     ["localhost", "127.0.0.1", "[::1]"].contains(&name) || matches!(access, Access::Network) && ip.parse::<IpAddr>().is_ok()
 }
 
+/// Whether our own website asks. Browsers always say so for a WebSocket and whenever something is sent.
+fn own_origin(headers: &HeaderMap, access: &Access) -> bool {
+    let origin = header(headers, ORIGIN);
+    match access {
+        Access::SignedIn(auth) => origin == auth.origin.text,
+        _ => origin.split_once("://").is_some_and(|(_, host)| host == header(headers, HOST)),
+    }
+}
+
 async fn sync(
     State(store): State<Handle>,
     Extension(access): Extension<Access>,
@@ -160,12 +177,7 @@ async fn sync(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // Browsers let every website open a WebSocket to any address and only tell who asks.
-    let origin = header(&headers, ORIGIN);
-    let own = match &access {
-        Access::SignedIn(auth) => origin == auth.origin.text,
-        _ => origin.split_once("://").is_some_and(|(_, host)| host == header(&headers, HOST)),
-    };
-    if !own {
+    if !own_origin(&headers, &access) {
         return (StatusCode::FORBIDDEN, "Fremde Website.").into_response();
     }
     let who = who.map(|Extension(who)| who);
@@ -299,6 +311,53 @@ async fn revision(State(store): State<Handle>, extract::Path(rev): extract::Path
 
 async fn trash(State(store): State<Handle>) -> Result<impl IntoResponse, Failed> {
     Ok(Json(store.ask(|s| s.trash()).await?))
+}
+
+/// The content of an attachment, also parts of it. Whoever opens the address itself gets a download.
+async fn file(
+    Extension(attachments): Extension<Attachments>,
+    extract::Path(path): extract::Path<String>,
+    request: Request,
+) -> Result<Response, Failed> {
+    let Some(file) = attachments.file(path).await? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let mut response = ServeFile::new(file).try_call(request).await.map_err(anyhow::Error::from)?.into_response();
+    response.headers_mut().insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Upload {
+    path: String,
+    size: u64,
+    at: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload(
+    State(store): State<Handle>,
+    Extension(access): Extension<Access>,
+    Extension(attachments): Extension<Attachments>,
+    who: Option<Extension<Who>>,
+    extract::Path(id): extract::Path<Uuid>,
+    Query(Upload { path, size, at }): Query<Upload>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Response, Failed> {
+    if !own_origin(&headers, &access) {
+        return Ok((StatusCode::FORBIDDEN, "Fremde Website.").into_response());
+    }
+    if size > MAX_SIZE {
+        return Ok(auth::refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+    }
+    // Asked again: the device may have been signed out while this was on its way.
+    if let Some(Extension(who)) = who
+        && !store.ask(move |s| s.active(who)).await?
+    {
+        return Err(Failed::SignedOut);
+    }
+    let piece = Piece { id, path, size, at, bytes: bytes.into() };
+    let answer = tokio::task::spawn_blocking(move || attachments.take(piece)).await.map_err(anyhow::Error::from)??;
+    Ok(Json(answer).into_response())
 }
 
 /// Whether the database still takes transactions.

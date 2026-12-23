@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
-use vault_server::{crdt::Note, http, http::Access, store::Handle};
+use vault_server::{attachments::Attachments, crdt::Note, http, http::Access, store::Handle};
 
 pub const PULL: u8 = 1;
 pub const PUSH: u8 = 2;
@@ -49,7 +49,8 @@ pub async fn serve(access: impl AsyncFnOnce(Handle) -> Access) -> Server {
     let port = listener.local_addr().unwrap().port();
     let (web, handle) = (dir.path().join("web"), store.clone());
     let access = access(store.clone()).await;
-    tokio::spawn(async move { http::serve(listener, handle, &web, access).await });
+    let attachments = Attachments::new(dir.path().join("notes"), store.clone(), Default::default());
+    tokio::spawn(async move { http::serve(listener, handle, attachments, &web, access).await });
     Server { port, store, dir }
 }
 

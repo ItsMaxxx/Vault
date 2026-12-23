@@ -11,6 +11,8 @@ export const settings = {
   openSheet: (_target: string) => {},
   /** `view` is the editor the link is in, `aside` asks for another tab. */
   openLink: (_target: Target, _view: EditorView, _aside: boolean) => {},
+  /** Shows an attachment. `edit` leads to the place in the note where it is embedded. */
+  openFile: (_target: Target, _edit?: () => void) => {},
   tooLarge: () => {}
 }
 

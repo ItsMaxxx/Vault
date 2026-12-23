@@ -1,4 +1,5 @@
 import * as Y from 'yjs'
+import type { FileInfo } from './files'
 
 // Rules: docs/speichern-und-abgleich.md, "Gerät" and "Abgleich".
 
@@ -60,7 +61,14 @@ export const sync = {
   broken: false,
   onStatus: () => {},
   /** Another device has signed in. */
-  onSignin: (_name: string) => {}
+  onSignin: (_name: string) => {},
+  // What concerns attachments is in files.ts.
+  /** The vault is known, also without a connection. */
+  onVault: async (_vault: string) => {},
+  /** News of the files. `all` means that there are no others. Comes with every connection, even if there is nothing new. */
+  onFiles: (_news: { all?: boolean; set: FileInfo[]; gone: string[]; folder?: string }) => {},
+  /** The device has no more room. */
+  onFull: () => {}
 }
 
 /** With accounts: vault and user. What one user has not sent yet must never go out in the name of another. */
@@ -123,10 +131,10 @@ function answer<T>(listen: (ok: (value: T) => void, no: (error: unknown) => void
     listen(value => { unanswered.delete(fail); ok(value) }, fail)
   })
 }
-const result = <T>(r: IDBRequest<T>) => answer<T>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
-const done = (tx: IDBTransaction) => answer<void>((ok, no) => { tx.addEventListener('complete', () => ok()); tx.addEventListener('abort', () => no(tx.error)) })
+export const result = <T>(r: IDBRequest<T>) => answer<T>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
+export const done = (tx: IDBTransaction) => answer<void>((ok, no) => { tx.addEventListener('complete', () => ok()); tx.addEventListener('abort', () => no(tx.error)) })
 
-function openDb(name: string, create: (db: IDBDatabase) => void): Promise<IDBDatabase> {
+export function openDb(name: string, create: (db: IDBDatabase) => void): Promise<IDBDatabase> {
   const r = indexedDB.open(name, 1)
   r.onupgradeneeded = () => create(r.result)
   return result(r).then(db => {
@@ -165,6 +173,7 @@ async function save(work: (w: Write) => unknown, durability: IDBTransactionDurab
 
 function broken(error: unknown) {
   console.warn(error)
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') sync.onFull()
   sync.broken = true
   sync.onStatus()
 }
@@ -206,6 +215,7 @@ async function load(id: string) {
     if (list.length > 50) save(w => compact(w, doc))
   }
   adopt(entries.filter(e => e.pending))
+  await sync.onVault(id)
   namesChanged()
 }
 
@@ -531,7 +541,7 @@ export async function forgetDevice() {
       await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').delete('vault'))
       meta.close()
     }).catch(console.error)
-    for (const { name } of await indexedDB.databases()) if (name?.startsWith('vault-') && name !== 'vault-meta') await result(indexedDB.deleteDatabase(name))
+    for (const { name } of await indexedDB.databases()) if (name && /^(vault|files)-/.test(name) && name !== 'vault-meta') await result(indexedDB.deleteDatabase(name))
     // The number of the device goes last: until then it must know what to do.
     await result(indexedDB.deleteDatabase('vault-meta'))
     try { localStorage.clear(); sessionStorage.clear() } catch {}
@@ -612,7 +622,7 @@ function wake() {
   else connect()
 }
 
-async function welcome(m: { vault: string; user?: string; seq: number; docs: Listed[]; problems: string[] }, high: number, socket: WebSocket) {
+async function welcome(m: { vault: string; user?: string; seq: number; docs: Listed[]; problems: string[]; files: FileInfo[] | null; attachments: string }, high: number, socket: WebSocket) {
   const own = m.user ? `${m.vault}-${m.user}` : m.vault
   if (vault && own !== vault) {
     await remember(own)
@@ -677,6 +687,7 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
   for (const id of listed) if (!notes.get(id)!.complete) missing.add(id)
   pull()
   namesChanged()
+  sync.onFiles({ all: m.files !== null, set: m.files ?? [], gone: [], folder: m.attachments })
   sync.onStatus()
 }
 
@@ -741,6 +752,7 @@ async function control(m: any) {
       push(note.id, [whole(note)], edits)
     }
   } else if (m.t === 'problems') sync.problems = m.list
+  else if (m.t === 'files') sync.onFiles(m)
   else if (m.t === 'signin') sync.onSignin(m.name)
   answers.get(m.re)?.({ refused: m.t === 'refused' ? m.reason : '', links: m.links, notes: m.notes })
   answers.delete(m.re)

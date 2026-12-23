@@ -1,0 +1,58 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 299 >>
+stream
+0.43 0.36 0.82 rg 0 800 595 42 re f 0.11 0.13 0.15 rg BT /F2 26 Tf 60 720 Td (Koffein auf einen Blick) Tj /F1 15 Tf 0 -50 Td 24 TL (Ein Beispiel-PDF mit drei Seiten.) Tj T* () Tj T* (Seite 2: Wie viel steckt worin?) Tj T* (Seite 3: Wie lange wirkt es?) Tj T* ET BT /F1 11 Tf 60 40 Td (Seite 1) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 322 >>
+stream
+0.43 0.36 0.82 rg 0 800 595 42 re f 0.11 0.13 0.15 rg BT /F2 26 Tf 60 720 Td (Wie viel steckt worin?) Tj /F1 15 Tf 0 -50 Td 24 TL (Filterkaffee, 200 ml: etwa 90 mg) Tj T* (Espresso, 30 ml: etwa 65 mg) Tj T* (Schwarzer Tee, 200 ml: etwa 45 mg) Tj T* (Kakao, 200 ml: etwa 5 mg) Tj T* ET BT /F1 11 Tf 60 40 Td (Seite 2) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 313 >>
+stream
+0.43 0.36 0.82 rg 0 800 595 42 re f 0.11 0.13 0.15 rg BT /F2 26 Tf 60 720 Td (Wie lange wirkt es?) Tj /F1 15 Tf 0 -50 Td 24 TL (Nach 5 Stunden ist noch die Hälfte da,) Tj T* (nach 10 Stunden ein Viertel.) Tj T* () Tj T* (Darum stört Kaffee am Nachmittag den Schlaf.) Tj T* ET BT /F1 11 Tf 60 40 Td (Seite 3) Tj ET
+endstream
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000224 00000 n 
+0000000326 00000 n 
+0000000462 00000 n 
+0000000812 00000 n 
+0000000948 00000 n 
+0000001321 00000 n 
+0000001458 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+1823
+%%EOF

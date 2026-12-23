@@ -10,6 +10,7 @@ argon2 = "0.6"
 axum = { version = "0.8.9", features = ["ws"] }
 file-id = "0.2"
 getrandom = "0.4"
+imagesize = "0.15"
 qrcodegen = "1.8"
 rusqlite = { version = "0.44", features = ["bundled", "uuid"] }
 serde = { version = "1", features = ["derive"] }

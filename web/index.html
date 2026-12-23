@@ -27,6 +27,7 @@
   <header id="bar">
     <button id="menu" class="phone" aria-label="Liste öffnen">☰</button>
     <h1 id="title"></h1>
+    <button id="attach" class="icon" aria-label="Bild oder Datei einfügen" title="Bild oder Datei einfügen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5 12 19.4a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.7"/></svg></button>
     <button id="status" class="plain" aria-live="polite"></button>
     <button id="signin" class="main" hidden>Anmelden</button>
   </header>
@@ -47,7 +48,7 @@
   </section>
 </div>
 <dialog id="sheet" aria-labelledby="sheet-title">
-  <div class="bar"><span id="sheet-title"></span><button id="sheet-close">Fertig</button></div>
+  <div class="bar"><span id="sheet-title"></span><span class="buttons"><button id="sheet-attach">Einfügen</button><button id="sheet-close">Fertig</button></span></div>
   <div id="sheet-editor"></div>
 </dialog>
 <dialog id="name" aria-labelledby="name-title">
@@ -57,6 +58,10 @@
     <p class="muted">Mit „Ordner/“ davor liegt die Notiz in einem Ordner.</p>
     <button id="name-ok" class="main" value="ok"></button>
   </form>
+</dialog>
+<dialog id="viewer" aria-labelledby="viewer-title">
+  <div class="bar"><span><strong id="viewer-title"></strong><span id="viewer-place" class="muted"></span></span><button id="viewer-close">Schließen</button><span id="viewer-tools" class="buttons"></span></div>
+  <div id="viewer-body"></div>
 </dialog>
 <dialog id="info" aria-labelledby="info-title">
   <div class="bar"><strong id="info-title"></strong><button id="info-close">Schließen</button></div>

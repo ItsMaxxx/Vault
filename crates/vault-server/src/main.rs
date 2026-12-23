@@ -6,6 +6,7 @@ use std::{env, fs, process, thread};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
+use vault_server::attachments::Attachments;
 use vault_server::auth::{Auth, Origin};
 use vault_server::{folder::Folder, http, http::Access, store::Handle};
 
@@ -16,9 +17,18 @@ const USAGE: &str =
 const RESET: [&str; 2] = ["anmeldung-zuruecksetzen", "anmeldung-zuruecksetzen.txt"];
 
 macro_rules! demo {
-    ($($name:literal),*) => { &[$(($name, include_str!(concat!("../../../web/demo/", $name)))),*] };
+    ($($name:literal),*) => { &[$(($name, include_bytes!(concat!("../../../web/demo/", $name)))),*] };
 }
-const DEMO: &[(&str, &str)] = demo!["Adenosin.md", "Koffein und Schlaf.md", "Koffein.md", "Links und Lesen.md", "Schlafdruck.md"];
+const DEMO: &[(&str, &[u8])] = demo![
+    "Adenosin.md",
+    "Bilder und Anhänge.md",
+    "Koffein auf einen Blick.pdf",
+    "Koffein im Blut.png",
+    "Koffein und Schlaf.md",
+    "Koffein.md",
+    "Links und Lesen.md",
+    "Schlafdruck.md"
+];
 
 struct Args {
     state: PathBuf,
@@ -102,7 +112,14 @@ fn run(args: Args) -> Result<()> {
         // Without --origin the whole network may read and change them.
         bail!("Diese Beispielnotizen haben eine Anmeldung. Sie lassen sich nur mit --origin öffnen.")
     }
-    let folder = Folder::open(notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
+    if let Some(folder) = Attachments::configured_folder(&notes) {
+        store.wait(move |s| {
+            s.set_attachment_folder(folder);
+            Ok(())
+        })?;
+    }
+    let folder = Folder::open(&notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
+    let attachments = Attachments::new(notes, store.clone(), folder.placing());
     let (stop_folder, stopped) = mpsc::channel();
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -126,7 +143,7 @@ fn run(args: Args) -> Result<()> {
     let folder = thread::spawn(move || folder.run(stopped));
     runtime.block_on(async {
         tokio::select! {
-            ended = http::serve(listener, store, &args.web, access) => ended,
+            ended = http::serve(listener, store, attachments, &args.web, access) => ended,
             _ = stop_signal() => Ok(()),
         }
     })?;

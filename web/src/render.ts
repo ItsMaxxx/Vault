@@ -1,15 +1,17 @@
 import { Text } from '@codemirror/state'
 import { SyntaxNode } from '@lezer/common'
+import { fileName, findFile, listed } from './files'
 import { noteTarget, wikiParts } from './links'
 import { formula } from './math'
 import { findNote } from './notes'
+import { isPicture, picture, pictureSize } from './pictures'
 import { Target } from './views'
 
 // Draws Markdown as elements. Everything goes through `createElement` and text, never as HTML, so a note cannot bring its own.
 
-/** Other files than notes. Showing them comes later. */
-const FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|pdf|mp[34]|m4a|wav|ogg|webm|mov|canvas|base|docx?|xlsx?|pptx?|zip)$/i
-export const isFile = (name: string) => FILE.test(name) && !findNote(name)
+/** Other files than notes. Of these endings also one that does not exist, so that nobody takes it for a missing note. */
+const FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|pdf|mp[34]|m4a|wav|ogg|webm|mov|canvas|base|docx?|xlsx?|pptx?|zip|txt|csv)$/i
+export const isFile = (name: string) => !findNote(name) && (FILE.test(name) || findFile(name) !== undefined)
 
 /** Only addresses that open a page or a program for writing, never `javascript:`. */
 export function webAddress(url: string): string | null {
@@ -20,7 +22,7 @@ export function webAddress(url: string): string | null {
 /** What a link element needs so that a click on it finds its way, see `linkAt`. Null if it leads nowhere. */
 export function linkAttributes({ name, anchor, url }: Target): Record<string, string> {
   if (url) return { class: 'link web', role: 'link', 'data-url': url, title: url }
-  const missing = name && !findNote(name) && !isFile(name)
+  const missing = name && !findNote(name) && !(isFile(name) && (!listed || findFile(name)))
   return { class: missing ? 'link missing' : 'link', role: 'link', 'data-name': name, 'data-anchor': anchor }
 }
 export function targetOf(element: HTMLElement): Target {
@@ -43,6 +45,37 @@ export function linkUrl(link: SyntaxNode): SyntaxNode | undefined {
 export function insideLink(node: SyntaxNode): boolean {
   for (let up = node.parent; up; up = up.parent) if ((up.name === 'Link' || up.name === 'Image') && linkUrl(up)) return true
   return false
+}
+
+/** A file that a note shows in its text: `![[picture.png|200]]` or `![text|200](picture.png)`. */
+export interface Embedded { name: string; anchor: string; label: string }
+export function embeddedFile(doc: Text, node: { name: string; from: number; to: number; node: SyntaxNode }): Embedded | null {
+  const source = doc.sliceString(node.from, node.to)
+  if (source[0] !== '!') return null
+  if (node.name === 'WikiLink') {
+    const inner = source.slice(3, -2)
+    const { name, anchor, label } = wikiParts(inner)
+    return isFile(name) ? { name, anchor, label: label < 0 ? '' : inner.slice(label) } : null
+  }
+  const target = imageTarget(doc, node.node)
+  if (!target || target.url || !isFile(target.name)) return null
+  return { ...target, label: imageLabel(doc, node.node) }
+}
+/** Where `![text](target)` leads. */
+export function imageTarget(doc: Text, node: SyntaxNode): Target | null {
+  const url = linkUrl(node)
+  return url ? markdownTarget(doc.sliceString(url.from, url.to)) : null
+}
+export function imageLabel(doc: Text, node: SyntaxNode): string {
+  const [open, close] = node.getChildren('LinkMark')
+  return doc.sliceString(open.to, close.from)
+}
+/** Draws it: a picture as it is, anything else as a button that opens it. */
+export function renderFile({ name, anchor, label }: Embedded, changed: () => void, edit?: () => void): HTMLElement {
+  if (isPicture(name)) return picture(name, pictureSize(label), changed, edit)
+  const words = label && !pictureSize(label) ? label : [fileName(name), anchor.replace(/^page=/, 'Seite ')].filter(Boolean).join(' › ')
+  const attributes = linkAttributes({ name, anchor })
+  return element('span', { ...attributes, class: `${attributes.class} file` }, words)
 }
 
 /** What a link without a text of its own shows: `Tee > Sorten`. */
@@ -76,6 +109,7 @@ export function renderInline(parent: HTMLElement, doc: Text, node: SyntaxNode, f
       renderInline(e, doc, child, child.from, child.to, changed, macros)
       out.append(e)
     } else if (name.endsWith('Mark') && name !== 'QuoteMark') continue
+    else if ((name === 'WikiLink' || name === 'Image') && embeddedFile(doc, child)) out.append(renderFile(embeddedFile(doc, child)!, changed))
     else if (name === 'WikiLink') {
       const inner = source.replace(/^!?\[\[|\]\]$/g, '')
       const { name, anchor, label } = wikiParts(inner)

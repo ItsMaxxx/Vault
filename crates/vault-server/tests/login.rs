@@ -135,6 +135,8 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
         ("GET", "/api/v1/trash".to_owned()),
         ("GET", "/api/v1/revisions/1".into()),
         ("GET", format!("/api/v1/docs/{id}/revisions")),
+        ("GET", "/api/v1/files/x.png".into()),
+        ("PUT", format!("/api/v1/uploads/{id}?path=x.png&size=2&at=0")),
         ("GET", "/api/v1/account".into()),
         ("POST", "/api/v1/logout".into()),
         ("POST", "/api/v1/account/devices/end".into()),
@@ -152,8 +154,8 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
     let open =
         ["session", "wiped", "setup/begin", "setup", "login", "login/passkey/begin", "login/passkey"].map(|p| format!("/api/v1/{p}"));
     for route in source.split(".route(\"").skip(1).map(|r| r.split('"').next().unwrap()) {
-        let listed =
-            paths.iter().any(|(_, p)| p.replace(&id.to_string(), "{id}").replace("/1", "/{rev}").replace("api/{rev}", "api/v1") == route);
+        let form = |path: &str| path.split('?').next().unwrap().replace(&id.to_string(), "{id}").replace("revisions/1", "revisions/{rev}").replace("x.png", "{*path}");
+        let listed = paths.iter().any(|(_, p)| form(p) == route);
         assert!(listed || route == "/api/v1/sync" || open.contains(&route.to_owned()), "{route} is not tested");
     }
     let name = owner.cookie.split_once('=').unwrap().0.to_owned();
@@ -339,6 +341,31 @@ async fn what_a_device_has_begun_ends_with_it() {
     }
     assert_eq!(owner.state().await, "in");
     assert_eq!(thief.sign_in("ein neues Passwort", &recovery[0]).await.0, 200);
+}
+
+#[tokio::test]
+async fn an_upload_that_was_begun_ends_with_the_session() {
+    let (server, mut owner, ..) = server_with_account().await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+        let head = format!(
+            "PUT /api/v1/uploads/{}?path=x.png&size=2&at=0 HTTP/1.1\r\nHost: localhost:1\r\nOrigin: {ORIGIN}\r\nCookie: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            Uuid::now_v7(),
+            owner.cookie
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // This server has no folder, so the first one gets as far as that.
+    for (mut stream, status) in held.into_iter().zip(["503", "401"]) {
+        stream.write_all(b"{}").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
+        owner.post("/api/v1/logout", json!({})).await;
+    }
 }
 
 #[tokio::test]

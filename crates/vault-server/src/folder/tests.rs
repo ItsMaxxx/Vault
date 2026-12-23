@@ -74,6 +74,7 @@ struct Db {
     /// The note, the hash and the file as the note knows it.
     kept: BTreeMap<Uuid, (Uuid, Synced)>,
     problems: Vec<String>,
+    attachments: Vec<(String, bool)>,
     /// The next call that takes in a file fails.
     broken: bool,
 }
@@ -353,6 +354,11 @@ impl FolderStore for Store {
             db.docs.get_mut(&id).unwrap().writing = None;
             Ok(())
         })
+    }
+
+    fn attachments(&self, list: Vec<(Attachment, bool)>) -> Result<()> {
+        lock(&self.0).attachments = list.into_iter().map(|(a, settled)| (a.path, settled)).collect();
+        Ok(())
     }
 
     fn problems(&self, list: Vec<String>) -> Result<()> {
@@ -1634,4 +1640,32 @@ fn after_any_chaos_folder_and_notes_agree() {
             assert!(kept.contains(line.as_str()) || chaos.dropped.contains(&line), "seed {seed}: lost {line}");
         }
     }
+}
+
+#[test]
+fn attachments_are_listed_and_never_touched() {
+    let mut world = World::new(&[("a.md", "a\n"), ("Bilder/x.png", "x"), ("Skript.pdf", "s"), (".obsidian/app.json", "{}")]);
+    for hidden in ["Bilder/@eaDir/x.png/thumb.jpg", "Thumbs.db", "~$Brief.docx", "halb.tmp", ".vault/uploads/x"] {
+        world.put(hidden, "h");
+    }
+    let list = |world: &World| world.db().attachments.clone();
+    let settled = |paths: &[&str]| paths.iter().map(|p| (p.to_string(), true)).collect::<Vec<_>>();
+    world.pass(1);
+    assert_eq!(list(&world), settled(&["Bilder/x.png", "Skript.pdf"]));
+    // Somebody is still copying it.
+    world.put("Film.mp4", "1");
+    world.pass(1);
+    assert!(list(&world).contains(&("Film.mp4".into(), false)));
+    world.put("Film.mp4", "12");
+    world.pass(1);
+    assert!(list(&world).contains(&("Film.mp4".into(), false)));
+    world.pass(1);
+    assert_eq!(list(&world), settled(&["Bilder/x.png", "Film.mp4", "Skript.pdf"]));
+    world.rm("Film.mp4");
+    world.mv("Bilder/x.png", "Neu/y.png");
+    world.pass(2);
+    assert_eq!(list(&world), settled(&["Neu/y.png", "Skript.pdf"]));
+    world.rm(".vault/id");
+    world.pass(2);
+    assert_eq!(list(&world), settled(&["Neu/y.png", "Skript.pdf"]));
 }

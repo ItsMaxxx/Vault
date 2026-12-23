@@ -5,6 +5,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, ensure};
@@ -12,7 +13,7 @@ use file_id::{FileId, get_file_id};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_md::file::{NotANote, TextFile};
-use vault_md::path::path_key;
+use vault_md::path::{is_hidden, path_key};
 
 /// SHA-256 of a file's bytes.
 pub type Hash = [u8; 32];
@@ -65,6 +66,33 @@ pub struct Kept {
     pub size: usize,
 }
 
+/// A file that is no note. Only the folder has its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub path: String,
+    /// Another one means another content.
+    pub version: String,
+    pub size: u64,
+    /// Width and height, so that a page can leave room for a picture before it is there.
+    pub pixels: Option<(u32, u32)>,
+}
+
+impl Attachment {
+    pub fn read(root: &Path, path: &str) -> io::Result<Attachment> {
+        let meta = fs::metadata(root.join(path))?;
+        let modified = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        Ok(Attachment { path: path.to_owned(), version: format!("{:x}-{modified:x}", meta.len()), size: meta.len(), pixels: None })
+    }
+
+    pub fn measure(&mut self, root: &Path) {
+        let key = path_key(&self.path);
+        if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif"].iter().any(|ending| key.ends_with(ending)) {
+            let size = imagesize::size(root.join(&self.path)).ok();
+            self.pixels = size.and_then(|s| Some((s.width.try_into().ok()?, s.height.try_into().ok()?))).filter(|(w, h)| *w > 0 && *h > 0);
+        }
+    }
+}
+
 /// Everything the folder needs from the database. Each call is one durable step. An error concerns only this note.
 pub trait FolderStore: Send {
     /// The vault's id, and whether the database already has notes.
@@ -108,6 +136,9 @@ pub trait FolderStore: Send {
     fn end_write(&self, id: Uuid) -> Result<()>;
     /// The begun write did not reach the folder.
     fn abort_write(&self, id: Uuid) -> Result<()>;
+
+    /// All attachments. The flag says whether the last two rounds found the same; until then somebody may still be writing.
+    fn attachments(&self, list: Vec<(Attachment, bool)>) -> Result<()>;
 
     /// Messages for the user. Replaces the previous ones.
     fn problems(&self, list: Vec<String>) -> Result<()>;
@@ -179,6 +210,10 @@ pub struct Folder {
     vault: Uuid,
     rounds: u64,
     seen: BTreeMap<String, Seen>,
+    /// As the last round saw them, and whether the one before saw the same.
+    attachments: BTreeMap<String, (Attachment, bool)>,
+    /// Held while something is looked for in the folder and told to the database, so that nothing new is put there in between.
+    placing: Arc<Mutex<()>>,
     /// Links and unreadable folders, by path key. Whatever a note has there counts as present.
     blocked: HashMap<String, String>,
     /// Keys of paths that belong to a note whose last step failed. This round leaves them alone.
@@ -206,6 +241,8 @@ impl Folder {
             vault,
             rounds: 0,
             seen: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            placing: Arc::default(),
             blocked: HashMap::new(),
             held: HashSet::new(),
             missing: HashMap::new(),
@@ -221,8 +258,15 @@ impl Folder {
             write_synced(&dir.join("id"), vault.to_string().as_bytes())?;
             sync_dir(&dir)?;
             folder.round(true)?;
+        } else if folder.is_ours() {
+            // Devices ask for them as soon as they are connected. What is wrong here, the first round says.
+            let _ = folder.list(false);
         }
         Ok(folder)
+    }
+
+    pub fn placing(&self) -> Arc<Mutex<()>> {
+        self.placing.clone()
     }
 
     /// Works until `stop` receives something or is dropped, then does one last round.
@@ -259,7 +303,7 @@ impl Folder {
         self.held.clear();
         if self.is_ours() {
             self.settle_writes()?;
-            self.scan()?;
+            self.list(true)?;
             self.undo_replacements()?;
             self.follow_files()?;
             let all_in = self.read_files(first_import)?;
@@ -278,10 +322,7 @@ impl Folder {
     }
 
     fn is_ours(&self) -> bool {
-        let dir = self.root.join(".vault");
-        fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-            && fs::symlink_metadata(dir.join("id")).is_ok_and(|m| m.is_file())
-            && fs::read_to_string(dir.join("id")).is_ok_and(|id| id.trim() == self.vault.to_string())
+        is_ours(&self.root, self.vault)
     }
 
     fn problem(&mut self, path: &str, what: &str) {
@@ -336,8 +377,17 @@ impl Folder {
 
     // ---- reading
 
-    fn scan(&mut self) -> Result<()> {
+    /// Finds out what is there, and tells the database about the attachments.
+    fn list(&mut self, notes: bool) -> Result<()> {
+        let placing = self.placing.clone();
+        let _placing = placing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.scan(notes)?;
+        self.store.attachments(self.attachments.values().cloned().collect())
+    }
+
+    fn scan(&mut self, notes: bool) -> Result<()> {
         let mut before = std::mem::take(&mut self.seen);
+        let mut attachments = BTreeMap::new();
         self.blocked.clear();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
@@ -364,18 +414,43 @@ impl Folder {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => dirs.push(path),
                     Ok(kind) if kind.is_file() && name.ends_with(".md") => {
+                        if !notes {
+                            continue;
+                        }
                         // Not from the list: there Windows shows the size and time that a file had when it was last closed.
                         let seen = self.look(&path, fs::metadata(entry.path()), before.remove(&path));
                         self.seen.insert(path, seen);
                     }
-                    Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {}
+                    Ok(kind) if kind.is_file() && !path_key(name).ends_with(".md") => {
+                        // One that cannot be read now will be there in the next round.
+                        if !is_hidden(&path)
+                            && let Some(found) = self.look_at_attachment(&path)
+                        {
+                            attachments.insert(path, found);
+                        }
+                    }
                     _ => {
                         self.blocked.insert(path_key(&path), path);
                     }
                 }
             }
         }
+        let before = std::mem::take(&mut self.attachments);
+        attachments.extend(before.into_iter().filter(|(path, _)| self.blocker(path).is_some()));
+        self.attachments = attachments;
         Ok(())
+    }
+
+    fn look_at_attachment(&self, path: &str) -> Option<(Attachment, bool)> {
+        let before = self.attachments.get(path);
+        let Ok(mut found) = Attachment::read(&self.root, path) else { return before.cloned() };
+        match before.filter(|(before, _)| before.version == found.version) {
+            Some((before, true)) => Some((before.clone(), true)),
+            settled => {
+                found.measure(&self.root);
+                Some((found, settled.is_some()))
+            }
+        }
     }
 
     fn look(&self, path: &str, meta: io::Result<Metadata>, before: Option<Seen>) -> Seen {
@@ -746,7 +821,7 @@ impl Folder {
         let target = self.root.join(&doc.path);
         let mut disk = doc.disk.clone();
         if disk.as_ref().is_none_or(|d| d.path != doc.path) {
-            self.make_parents(&doc.path)?;
+            make_parents(&self.root, &doc.path)?;
             match self.place(doc, docs)? {
                 Place::Free => {}
                 Place::Wait => return Ok(()),
@@ -817,20 +892,6 @@ impl Folder {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
-    }
-
-    /// Creates the folders above a note. Refuses to leave the notes folder, also through links.
-    fn make_parents(&self, path: &str) -> Result<()> {
-        ensure!(Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) && !path.split('/').any(|p| p.starts_with('.')));
-        let mut dir = self.root.clone();
-        let mut parts = path.split('/').peekable();
-        while let Some(part) = parts.next()
-            && parts.peek().is_some()
-        {
-            dir.push(part);
-            real_dir(&dir)?;
-        }
-        Ok(())
     }
 
     /// Whether a note's file can be put at the note's path.
@@ -911,8 +972,30 @@ fn mostly_same(a: &str, b: &str) -> bool {
     4 * common > a.len() + b.len()
 }
 
+/// Whether this folder belongs to the vault. It does not if its drive is not connected.
+pub(crate) fn is_ours(root: &Path, vault: Uuid) -> bool {
+    let dir = root.join(".vault");
+    fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        && fs::symlink_metadata(dir.join("id")).is_ok_and(|m| m.is_file())
+        && fs::read_to_string(dir.join("id")).is_ok_and(|id| id.trim() == vault.to_string())
+}
+
+/// Creates the folders above a file. Refuses to leave the notes folder, also through links.
+pub(crate) fn make_parents(root: &Path, path: &str) -> Result<()> {
+    ensure!(Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) && !path.split('/').any(|p| p.starts_with('.')));
+    let mut dir = root.to_owned();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next()
+        && parts.peek().is_some()
+    {
+        dir.push(part);
+        real_dir(&dir)?;
+    }
+    Ok(())
+}
+
 /// Like `Path::try_exists`, but a link counts as itself.
-fn exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -921,7 +1004,7 @@ fn exists(path: &Path) -> io::Result<bool> {
 }
 
 /// Makes sure that this is a folder and not a link. Its parent must exist.
-fn real_dir(path: &Path) -> Result<()> {
+pub(crate) fn real_dir(path: &Path) -> Result<()> {
     if !exists(path)? {
         fs::create_dir(path)?;
         step();
@@ -949,7 +1032,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     path.parent().map_or(Ok(()), sync_dir)
 }
 

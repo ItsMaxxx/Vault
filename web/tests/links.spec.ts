@@ -59,7 +59,7 @@ test('a link to a missing note creates it only when asked', async ({ page, serve
   await openAt(page, server, 'Start')
   await expect(link(page, 'Idee')).toHaveClass(/missing/)
   await link(page, 'Bild').click()
-  await expect(page.locator('#toast')).toContainText('kommen später')
+  await expect(page.locator('#toast')).toContainText('„Bild.png“ gibt es nicht')
   await link(page, 'Idee').click()
   await expect(page.locator('#toast')).toContainText('gibt es noch nicht')
   await expect(title(page)).toHaveText('Start')

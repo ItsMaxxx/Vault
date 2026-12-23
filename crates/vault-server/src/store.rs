@@ -2,7 +2,7 @@
 
 pub mod accounts;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +19,7 @@ use vault_md::links::{self, Names, links, rename_links};
 use vault_md::path::{check_path, free_path, path_key};
 
 use crate::crdt::{Applied, Note, check};
-use crate::folder::{FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, WriteJob};
+use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, WriteJob};
 use accounts::{Author, Who};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
@@ -153,6 +153,10 @@ pub struct Store {
     /// Goes out after the commit.
     outbox: Vec<(u64, Message)>,
     problems: Vec<String>,
+    /// All files that are no notes, by their path. `None` until the folder has been read for the first time.
+    attachments: Option<BTreeMap<String, Attachment>>,
+    /// Where new ones go: a folder, or with `./` one beside the note, as Obsidian writes it.
+    attachment_folder: String,
     /// Always as in the database, so everything goes when a transaction is taken back.
     cache: HashMap<Uuid, Note>,
     renamings: VecDeque<Renaming>,
@@ -189,7 +193,16 @@ impl Store {
         }
         ensure!(schema(&tx)? == 2, "Die Datenbank gehört zu einer anderen Version von Vault.");
         tx.commit()?;
-        Ok(Store { db, conns: HashMap::new(), outbox: Vec::new(), problems: Vec::new(), cache: HashMap::new(), renamings: VecDeque::new() })
+        Ok(Store {
+            db,
+            conns: HashMap::new(),
+            outbox: Vec::new(),
+            problems: Vec::new(),
+            attachments: None,
+            attachment_folder: "Anhänge".into(),
+            cache: HashMap::new(),
+            renamings: VecDeque::new(),
+        })
     }
 
     fn run(&mut self, mut jobs: mpsc::Receiver<Job>) {
@@ -464,6 +477,8 @@ impl Store {
         let docs: Value = docs.collect::<rusqlite::Result<_>>()?;
         drop(query);
         let mut welcome = json!({ "t": "welcome", "vault": vault, "seq": seq, "docs": docs, "problems": self.problems });
+        welcome["files"] = json!(self.attachments.as_ref().map(|all| all.values().map(attachment_json).collect::<Vec<_>>()));
+        welcome["attachments"] = json!(self.attachment_folder);
         if let Some(who) = who {
             welcome["user"] = json!(who.user);
         }
@@ -899,6 +914,56 @@ impl Store {
     }
 }
 
+/// Attachments. The database does not know them: the folder has the only copy, and Vault never changes or deletes one.
+impl Store {
+    pub fn attachments(&self) -> impl Iterator<Item = &Attachment> {
+        self.attachments.iter().flat_map(|all| all.values())
+    }
+
+    pub fn has_attachment(&self, path: &str) -> bool {
+        self.attachments.as_ref().is_some_and(|all| all.contains_key(path))
+    }
+
+    pub fn set_attachment_folder(&mut self, folder: String) {
+        self.attachment_folder = folder;
+    }
+
+    /// Everything the folder has now. What is still being written stays as it was known before.
+    fn set_attachments(&mut self, list: Vec<(Attachment, bool)>) {
+        let Some(before) = &self.attachments else {
+            let all: BTreeMap<_, _> = list.into_iter().map(|(a, _)| (a.path.clone(), a)).collect();
+            let files: Vec<_> = all.values().map(attachment_json).collect();
+            self.attachments = Some(all);
+            return self.broadcast(None, Message::text(json!({ "t": "files", "all": true, "set": files, "gone": [] }).to_string()));
+        };
+        let known = |a: Attachment, settled| if settled { Some(a) } else { before.get(&a.path).cloned() };
+        let now: BTreeMap<_, _> = list.into_iter().filter_map(|(a, settled)| known(a, settled)).map(|a| (a.path.clone(), a)).collect();
+        let set: Vec<_> = now.values().filter(|a| before.get(&a.path) != Some(a)).map(attachment_json).collect();
+        let gone: Vec<_> = before.keys().filter(|path| !now.contains_key(*path)).cloned().collect();
+        self.attachments = Some(now);
+        if !set.is_empty() || !gone.is_empty() {
+            self.broadcast(None, Message::text(json!({ "t": "files", "set": set, "gone": gone }).to_string()));
+        }
+    }
+
+    /// One that was just put into the folder. The caller makes sure that the folder is not being read at this moment.
+    pub fn add_attachment(&mut self, new: Attachment) {
+        self.broadcast(None, Message::text(json!({ "t": "files", "set": [attachment_json(&new)], "gone": [] }).to_string()));
+        if let Some(all) = &mut self.attachments {
+            all.insert(new.path.clone(), new);
+        }
+    }
+}
+
+pub fn attachment_json(a: &Attachment) -> Value {
+    let mut json = json!({ "path": a.path, "v": a.version, "size": a.size });
+    if let Some((width, height)) = a.pixels {
+        json["w"] = width.into();
+        json["h"] = height.into();
+    }
+    json
+}
+
 impl FolderStore for Handle {
     fn vault(&self) -> Result<(Uuid, bool)> {
         self.wait(|s| {
@@ -966,6 +1031,12 @@ impl FolderStore for Handle {
     }
     fn abort_write(&self, id: Uuid) -> Result<()> {
         self.wait(move |s| s.abort_write(id))
+    }
+    fn attachments(&self, list: Vec<(Attachment, bool)>) -> Result<()> {
+        self.wait(move |s| {
+            s.set_attachments(list);
+            Ok(())
+        })
     }
     fn problems(&self, list: Vec<String>) -> Result<()> {
         self.wait(move |s| {

@@ -40,7 +40,7 @@ test('changes survive a reload and a restart of the server', async ({ page, serv
 
 test('many stored edits become one, but never the unconfirmed ones', async ({ page, server }) => {
   const entries = () => page.evaluate(async () => {
-    const name = (await indexedDB.databases()).find(d => d.name !== 'vault-meta')!.name!
+    const name = (await indexedDB.databases()).find(d => d.name!.startsWith('vault-') && d.name !== 'vault-meta')!.name!
     const db = await new Promise<IDBDatabase>(ok => { const r = indexedDB.open(name); r.onsuccess = () => ok(r.result) })
     const all = await new Promise<any[]>(ok => { const r = db.transaction('updates').objectStore('updates').getAll(); r.onsuccess = () => ok(r.result) })
     db.close()

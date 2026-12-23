@@ -6,8 +6,11 @@ import { tags as t } from '@lezer/highlight'
 import { yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
+import { attachFiles } from './attach'
+import { onFiles } from './files'
 import { findNote, getNote } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
+import { isFile } from './render'
 import { findSection, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
 import { notes, onNames } from './sync'
@@ -22,10 +25,10 @@ onNames.add(() => {
   if (now !== names) refreshLinks()
   names = now
 })
+onFiles.add(refreshLinks)
 
 const MAX_DEPTH = 3
 const EMBED = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/
-const IMAGE = /\.(png|jpe?g|gif|webp|svg|pdf)(#.*)?$/i
 
 const look = syntaxHighlighting(HighlightStyle.define([
   { tag: t.heading1, fontSize: '1.5em', fontWeight: '700' },
@@ -91,8 +94,7 @@ class EmbedWidget extends WidgetType {
       watched = undefined
       text = now
       const range = text && anchor ? findSection(text.toString(), anchor) : null
-      const problem = IMAGE.test(name) ? 'Anhänge kommen später.'
-        : !text ? findNote(name) ? `„${name}“ wird geladen …` : `„${name}“ gibt es nicht.`
+      const problem = !text ? findNote(name) ? `„${name}“ wird geladen …` : `„${name}“ gibt es nicht.`
         : anchor && !range ? `„${anchor}“ gibt es in „${name}“ nicht.`
         : this.trail.includes(text) ? `„${name}“ enthält sich selbst.`
         : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''
@@ -136,7 +138,8 @@ function embedDecorations(state: EditorState, page: string, trail: Y.Text[]): De
   for (const text of state.doc.iterLines(first.number, state.doc.lineAt(shown.to).number + 1)) {
     const to = from + text.length
     const target = EMBED.exec(text)?.[1].trim()
-    if (target) {
+    // Pictures and other files are drawn by the preview.
+    if (target && !isFile(target.split('#')[0])) {
       const count = seen.get(target) ?? 0
       seen.set(target, count + 1)
       found.push(Decoration.line({ class: 'embed-line' }).range(from))
@@ -234,6 +237,7 @@ export function createEditor(o: EditorOptions): EditorView {
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
         preview,
+        attachFiles,
         keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
         look,
         EditorView.lineWrapping,

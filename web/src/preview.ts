@@ -3,10 +3,12 @@ import { cursorLineBoundaryBackward, cursorLineBoundaryForward, selectLineBounda
 import { EditorSelection, EditorState, Extension, Prec, Range as Marked, SelectionRange, StateEffect, StateField, Text } from '@codemirror/state'
 import { Command, Decoration, DecorationSet, EditorView, keymap, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view'
 import { SyntaxNode, SyntaxNodeRef, Tree } from '@lezer/common'
+import { findFile } from './files'
 import { inSingleQuotes, MARKDOWN_BLOCK, wikiParts } from './links'
 import { obsidianMarkdown } from './markdown'
 import { definitions, formula } from './math'
-import { BREAK, element, insideLink, linkAttributes, linkText, linkUrl, markdownTarget, PLAIN_TAGS, renderTable, targetOf, webAddress, WRAPPERS } from './render'
+import { isPicture, pictureHeight, pictureSize } from './pictures'
+import { BREAK, element, Embedded, embeddedFile, imageLabel, imageTarget, insideLink, linkAttributes, linkText, linkUrl, markdownTarget, PLAIN_TAGS, renderFile, renderTable, targetOf, webAddress, WRAPPERS } from './render'
 import { visibleRange } from './section'
 import { live, measure, settings } from './views'
 
@@ -230,6 +232,48 @@ class Formula extends WidgetType {
   }
 }
 
+/** An attachment in the text: a picture, or the name of a file that can be opened. */
+class Attached extends WidgetType {
+  /** Changes with everything that decides how it looks. */
+  readonly key: string
+  readonly version: string
+  /** `alone` in its line, which then begins with this. */
+  constructor(readonly what: Embedded, readonly alone?: string) {
+    super()
+    this.key = JSON.stringify([what, alone])
+    const file = findFile(what.name)
+    this.version = file ? `${file.path} ${file.v}` : linkAttributes(what).class
+  }
+  eq(o: Attached) { return o.key === this.key && o.version === this.version }
+  get estimatedHeight() {
+    if (this.alone === undefined) return -1
+    if (!isPicture(this.what.name)) return 36
+    return heights.get(this.key + this.version) ?? pictureHeight(findFile(this.what.name), pictureSize(this.what.label), (document.getElementById('editor')?.clientWidth ?? 800) - 32)
+  }
+  ignoreEvent() { return true }
+  toDOM(view: EditorView) {
+    const edit = () => { if (view.dom.contains(dom)) focusAt(view, view.state.doc.lineAt(view.posAtDOM(dom)).to) }
+    const changed = () => {
+      if (this.alone !== undefined && dom.offsetHeight) heights.set(this.key + this.version, dom.offsetHeight)
+      measure(view)
+    }
+    const shown = renderFile(this.what, changed, view.state.readOnly ? undefined : edit)
+    if (!isPicture(this.what.name)) for (const type of ['click', 'auxclick'] as const) shown.addEventListener(type, e => follow(e, view))
+    if (this.alone === undefined) { shown.contentEditable = 'false'; return shown }
+    const dom = document.createElement('div')
+    dom.className = `attachment${this.alone.includes('>') ? ' quote' : ''}`
+    dom.contentEditable = 'false'
+    // A tab is as wide as four letters, like in the text.
+    const indent = this.alone.replace(/[\s\S]*>/, '').replace(/\t/g, '    ').length
+    if (indent) dom.style.marginLeft = `${indent}ch`
+    dom.append(shown)
+    // Beside the picture there is room for the cursor.
+    dom.addEventListener('mousedown', e => { if (!view.state.readOnly) e.preventDefault() })
+    dom.addEventListener('click', e => { if (!e.defaultPrevented && !view.state.readOnly) edit() })
+    return dom
+  }
+}
+
 class Break extends WidgetType {
   eq() { return true }
   toDOM() { return document.createElement('br') }
@@ -316,6 +360,18 @@ function decorate(view: EditorView): DecorationSet {
         if (checked) out.push(line('done').range(row.from))
         if (!touched(state, from - bullet, to)) conceal(from - bullet, to + 1, Decoration.replace({ widget: new Checkbox(checked) }))
         return false
+      } else if ((name === 'WikiLink' || name === 'Image') && !touched(state, from, to) && embeddedFile(doc, ref)) {
+        let covered = false
+        blocks.between(from, to, (a, b) => { if (a < b) { covered = true; return false } })
+        if (!covered) conceal(from, to, Decoration.replace({ widget: new Attached(embeddedFile(doc, ref)!) }))
+        return false
+      } else if (name === 'Image') {
+        // Loading a picture from the web would tell somebody there who reads this and when.
+        const target = imageTarget(doc, ref.node)
+        if (target?.url && !touched(state, from, to)) {
+          conceal(from, to, Decoration.replace({ widget: new Words(`Bild im Internet: ${imageLabel(doc, ref.node) || target.url}`, linkAttributes(target)) }))
+          return false
+        }
       } else if (name === 'WikiLink') {
         const source = doc.sliceString(from, to)
         const embed = source[0] === '!'
@@ -439,7 +495,7 @@ const edges = [['Home', 'Cmd-ArrowLeft', cursorLineBoundaryBackward, selectLineB
 /** Text marked in a drawn table is only there to be copied. For the editor its old cursor still counts, somewhere else in the note. */
 function markedInBlock(view: EditorView): boolean {
   const { anchorNode } = getSelection()!
-  const block = (anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement)?.closest('.table, .formula')
+  const block = (anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement)?.closest('.table, .formula, .attachment')
   return block?.closest('.cm-content') === view.contentDOM
 }
 /** Behind a formula at the end of a line, a phone would put the cursor at its start. */
@@ -537,6 +593,18 @@ function drawBlocks(state: EditorState, was?: DecorationSet): Drawn {
   const { from: start, to: stop } = state.field(visibleRange, false) ?? { from: 0, to: doc.length }
   const out: Marked<Decoration>[] = []
   walk(tree, start, stop, node => {
+    if (node.name === 'WikiLink' || node.name === 'Image') {
+      const what = embeddedFile(doc, node)
+      const row = doc.lineAt(node.from)
+      const before = doc.sliceString(row.from, node.from)
+      if (!what || /[^\s>]/.test(before + doc.sliceString(node.to, row.to)) || row.from < start || row.to > stop) return false
+      const widget = new Attached(what, before)
+      // While its text is being edited it stays below, so that nothing jumps.
+      if (!touched(state, row.from, row.to)) out.push(Decoration.replace({ widget, block: true }).range(row.from, row.to))
+      else if (isPicture(what.name)) out.push(Decoration.widget({ widget, block: true, side: 1 }).range(row.to))
+      return false
+    }
+    if (node.name === 'Paragraph') return doc.sliceString(node.from, node.to).includes('![')
     if (node.name !== 'Table' && node.name !== 'BlockMath') return !LEAF.test(node.name)
     const first = doc.lineAt(node.from), last = doc.lineAt(node.to)
     // Beside a bullet or half outside of the section there is only the text.
@@ -555,8 +623,8 @@ function drawBlocks(state: EditorState, was?: DecorationSet): Drawn {
   }
   return { set, tree }
 }
-/** Blocks that hold no others. */
-const LEAF = /^(Paragraph|ATXHeading\d|SetextHeading\d|FrontMatter|HTMLBlock|CodeBlock|Task|HorizontalRule)$/
+/** Blocks that hold no others. In a paragraph there may be pictures. */
+const LEAF = /^(ATXHeading\d|SetextHeading\d|FrontMatter|HTMLBlock|CodeBlock|Task|HorizontalRule)$/
 
 const drawn = StateField.define<Drawn>({
   create: state => drawBlocks(state),
@@ -599,7 +667,7 @@ function blockBeside(state: EditorState, edge: number, dir: -1 | 1) {
   const beside = edge + dir
   let found: { from: number; to: number } | undefined
   if (beside >= 0 && beside <= state.doc.length) {
-    state.field(drawn).set.between(beside, beside, (from, to) => { if ((dir > 0 ? from : to) === beside) found = { from, to } })
+    state.field(drawn).set.between(beside, beside, (from, to) => { if (from < to && (dir > 0 ? from : to) === beside) found = { from, to } })
   }
   return found
 }
