@@ -31,7 +31,8 @@ const dialog = (page: Page) => page.locator('#login')
 async function scan(page: Page) {
   const app = new App((await dialog(page).locator('code').textContent())!)
   const left = 30_000 - Date.now() % 30_000
-  if (left < 4_000) await page.waitForTimeout(left)
+  // A timer may be a little early.
+  if (left < 4_000) await page.waitForTimeout(left + 100)
   return app
 }
 const press = (page: Page, name: string) => dialog(page).getByRole('button', { name, exact: true }).click()

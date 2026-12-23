@@ -5,11 +5,12 @@ import { ySyncAnnotation } from 'y-codemirror.next'
 export interface Range { from: number; to: number }
 
 /** Obsidian leaves out some characters when it writes a link to a heading, and finds it without them. */
-const loose = (heading: string) => heading.toLowerCase().replace(/[!"#$%&()*+,.:;<=>?@^`{|}~/[\]\\]/g, ' ').replace(/\s+/g, ' ').trim()
+export const loose = (heading: string) => heading.toLowerCase().replace(/[!"#$%&()*+,.:;<=>?@^`{|}~/[\]\\]/g, ' ').replace(/\s+/g, ' ').trim()
 
-/** Finds the part of a note that `#Heading` or `#^block` points to. `to` excludes the closing newline. */
-export function findSection(doc: string, anchor: string): Range | null {
-  const lines: { from: number; to: number; text: string; level: number }[] = []
+interface Row extends Range { text: string; level: number }
+/** All lines, with the level of those that are headings. */
+export function rowsOf(doc: string): Row[] {
+  const lines: Row[] = []
   let pos = 0
   let fence = ''
   for (const text of doc.split('\n')) {
@@ -20,6 +21,12 @@ export function findSection(doc: string, anchor: string): Range | null {
     lines.push({ from: pos, to: pos + text.length, text, level })
     pos += text.length + 1
   }
+  return lines
+}
+
+/** Finds the part of a note that `#Heading` or `#^block` points to. `to` excludes the closing newline. */
+export function findSection(doc: string, anchor: string): Range | null {
+  const lines = rowsOf(doc)
   if (anchor.startsWith('^')) {
     let at = lines.findIndex(l => l.text.trimEnd().endsWith(` ${anchor}`))
     // On a line of its own it means the block above it, for example a whole list or table.

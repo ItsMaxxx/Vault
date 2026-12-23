@@ -6,14 +6,16 @@ import { noteLink, pageShown, searchFor, showList } from './finder'
 import { allRead, linksTo, onIndex } from './index'
 import { address, allowedPath, baseName, findNote, folderOf, getNote, nameKey, stem } from './notes'
 import { focusAt } from './preview'
-import { remember } from './quick'
+import { remember } from './names'
+import './quick'
+import { showWords, wordsLater } from './bar'
 import { showHits } from './reveal'
 import { byTitle } from './search'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
-import { $, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, storage, toast, uncover } from './ui'
+import { $, askName, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
 import './viewer'
@@ -34,6 +36,7 @@ async function ask(...what: Parameters<typeof request>) {
 
 // --- The open note
 
+const countLater = EditorView.updateListener.of(u => { if (u.docChanged || u.selectionSet) wordsLater() })
 let page: { view: EditorView; note: Note } | undefined
 let openedIn = 0
 const current = () => notes.get(location.hash.slice(1).split(':')[0])
@@ -131,8 +134,9 @@ function showPage(rebuild = false) {
   const phone = matchMedia('(pointer: coarse) and (max-width: 600px)').matches
   settings.mode = modeSelect.value === 'auto' ? (phone ? 'sheet' : 'inline') : modeSelect.value as 'inline' | 'sheet'
   const begin = performance.now()
-  page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id }) }
+  page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id, extra: countLater }) }
   pageShown(page)
+  showWords(page.view)
   remember(note.id)
   showBacklinks()
   arrive(page)
@@ -204,22 +208,6 @@ onNames.add(() => {
 })
 
 // --- New, rename, delete
-
-function askName(title: string, ok: string, value: string): Promise<string> {
-  const dialog = $<HTMLDialogElement>('name')
-  const input = $<HTMLInputElement>('name-input')
-  $('name-title').textContent = title
-  $('name-ok').textContent = ok
-  input.value = value
-  dialog.returnValue = ''
-  openDialog(dialog)
-  input.focus()
-  return new Promise(resolve => {
-    dialog.onclose = () => resolve(dialog.returnValue && stem(input.value.trim()))
-  })
-}
-
-$('name-close').onclick = () => drop($<HTMLDialogElement>('name'))
 
 $('new').onclick = async () => {
   if (!ready()) return toast('Beim allerersten Mal braucht Vault eine Verbindung zum Server.')

@@ -1,3 +1,4 @@
+import { stem } from './notes'
 import { sync } from './sync'
 
 // What all parts of the page use: elements, messages and what lies above the page.
@@ -98,11 +99,16 @@ export function drop(dialog: HTMLDialogElement) {
   dialog.close()
 }
 export function openDialog(dialog: HTMLDialogElement) {
+  // Closed a moment ago, and its event is still to come: what belongs to it has to go first.
+  const before = dialog.open ? -1 : layers.findIndex(l => l.dialog === dialog)
+  if (before >= 0) uncover(before)
   cover({ dialog, close: () => drop(dialog) })
   lift(dialog)
 }
 for (const dialog of dialogs) {
   dialog.addEventListener('close', () => {
+    // The event comes a moment later. By then somebody may have opened it again.
+    if (dialog.open) return
     block()
     // A form closes its dialog without `drop`, then the focus is still in there.
     const [before, now] = [focused.get(dialog), document.activeElement]
@@ -122,3 +128,28 @@ export function showInfo(title: string, ...body: (string | Node)[]) {
   if (!info.open) openDialog(info)
 }
 $('info-close').onclick = () => drop(info)
+
+/** Asks for the name of a note. Empty if somebody changed their mind. `problem` says what is wrong with a name, then the window stays. */
+export function askName(title: string, ok: string, value: string, problem?: (name: string) => string | undefined): Promise<string> {
+  const dialog = $<HTMLDialogElement>('name')
+  const input = $<HTMLInputElement>('name-input')
+  const wrong = $('name-problem')
+  const name = () => stem(input.value.trim())
+  $('name-title').textContent = title
+  $('name-ok').textContent = ok
+  input.value = value
+  wrong.hidden = true
+  dialog.returnValue = ''
+  openDialog(dialog)
+  input.focus()
+  dialog.querySelector('form')!.onsubmit = e => {
+    const why = problem?.(name())
+    wrong.textContent = why ?? ''
+    wrong.hidden = !why
+    if (why) e.preventDefault()
+  }
+  return new Promise(resolve => {
+    dialog.onclose = () => resolve(dialog.returnValue && name())
+  })
+}
+$('name-close').onclick = () => drop($<HTMLDialogElement>('name'))

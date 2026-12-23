@@ -197,6 +197,28 @@ test('the paper clip inserts where the cursor is, on a phone after a choice', as
   await expect.poll(() => inFolder(server)).toEqual(['Foto.jpg'])
 })
 
+test('the paper clip never takes an embed for the page', async ({ page, server, isMobile }) => {
+  await write(server, 'Innen.md', 'innen')
+  await show(page, server, 'eins\n![[Innen]]\nzwei')
+  await expect(page.locator('.embed .cm-content')).toBeVisible()
+  const insert = async (name: string) => {
+    const chosen = page.waitForEvent('filechooser')
+    await page.locator('#attach').click()
+    if (isMobile) await page.locator('#info').getByRole('button', { name: 'Bild auswählen' }).click()
+    await (await chosen).setFiles({ name, mimeType: 'image/png', buffer: await paint(page, 'red') })
+  }
+  await editor(page).focus()
+  await page.keyboard.press('Control+Home')
+  await insert('A.png')
+  await expect.poll(() => text(page, 'Seite')).toBe('![[A.png]]eins\n![[Innen]]\nzwei')
+  await page.waitForTimeout(200)
+  // Without a cursor anywhere it goes to the end.
+  await page.evaluate(() => (document.activeElement as HTMLElement).blur())
+  await insert('B.png')
+  await expect.poll(() => text(page, 'Seite')).toBe('![[A.png]]eins\n![[Innen]]\nzwei![[B.png]]')
+  expect(await text(page, 'Innen')).toBe('innen')
+})
+
 test('a picture inserted offline survives a reload and gets another name if its own is taken', async ({ page, browser, server }) => {
   await show(page, server, 'Zeile\n')
   await page.evaluate(() => navigator.serviceWorker.ready)

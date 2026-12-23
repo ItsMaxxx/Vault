@@ -8,6 +8,7 @@
     "test": "cargo build && npm run build && vite build --mode test --outDir dist-test && playwright test"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-markdown": "^6.5.3",
     "@codemirror/language": "^6.13.1",

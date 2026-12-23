@@ -9,8 +9,8 @@ import { live } from './views'
 // Puts pictures and other files into a note: pasted, dropped, chosen or just photographed.
 
 /** A selection in a note that stays where it is while something else changes the text. */
-interface Place { view: EditorView; text: Y.Text; from: Y.RelativePosition; to: Y.RelativePosition }
-function placeIn(view: EditorView, from: number, to = from): Place | undefined {
+export interface Place { view: EditorView; text: Y.Text; from: Y.RelativePosition; to: Y.RelativePosition }
+export function placeIn(view: EditorView, from: number, to = from): Place | undefined {
   const text = live.get(view)
   if (!text || view.state.readOnly) return
   const relative = (at: number) => Y.createRelativePositionFromTypeIndex(text, Math.min(at, text.length))
@@ -57,7 +57,7 @@ async function insertFiles(list: File[], place: Place | undefined, pasted = fals
 }
 
 /** Writes at the place, which then lies behind it. Returns where it begins. */
-function write(place: Place, link: string): number | undefined {
+export function write(place: Place, link: string): number | undefined {
   const { view, text } = place
   const index = (at: Y.RelativePosition) => Y.createAbsolutePositionFromRelativePosition(at, text.doc!)?.index
   const from = index(place.from), to = index(place.to)
@@ -103,6 +103,33 @@ for (const type of ['dragover', 'drop'] as const) {
   })
 }
 
+/** Lets somebody choose what to insert here. */
+export function chooseFiles(view: EditorView, from: number, to = from) {
+  const place = placeIn(view, from, to)
+  const choose = (accept: string, camera = false) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = accept
+    input.multiple = !camera
+    if (camera) input.capture = 'environment'
+    input.onchange = () => insertFiles([...input.files ?? []], place)
+    // Without it Safari may forget the input before something is chosen.
+    input.hidden = true
+    document.body.append(input)
+    input.oncancel = () => input.remove()
+    input.click()
+    setTimeout(() => input.remove(), 10 * 60_000)
+  }
+  if (!matchMedia('(pointer: coarse)').matches) return choose('')
+  const option = (text: string, accept: string, camera?: boolean) => button(text, () => { choose(accept, camera); drop(info) })
+  showInfo('Einfügen', el('div', 'choices', option('Foto aufnehmen', 'image/*', true), option('Bild auswählen', 'image/*'), option('Andere Datei', '')))
+}
+
+/** The editor with the cursor. `EditorView.findFromDOM` would take the first embed in it, or any editor if none has the focus. */
+export function activeEditor(): EditorView | undefined {
+  for (const [view] of live) if (view.contentDOM === document.activeElement) return view
+}
+
 /** Makes this button insert something where the cursor is, or else at the end of what `page` returns. */
 export function attachButton(b: HTMLElement, page: () => EditorView | undefined) {
   // The cursor and the keyboard of a phone stay.
@@ -110,26 +137,8 @@ export function attachButton(b: HTMLElement, page: () => EditorView | undefined)
   b.onclick = () => {
     const outer = page()
     if (!outer) return
-    const active = document.activeElement instanceof HTMLElement ? EditorView.findFromDOM(document.activeElement) : null
-    const view = active && live.has(active) && outer.dom.contains(active.dom) ? active : outer
-    const { from, to } = view === active ? view.state.selection.main : { from: view.state.doc.length, to: view.state.doc.length }
-    const place = placeIn(view, from, to)
-    const choose = (accept: string, camera = false) => {
-      const input = document.createElement('input')
-      input.type = 'file'
-      input.accept = accept
-      input.multiple = !camera
-      if (camera) input.capture = 'environment'
-      input.onchange = () => insertFiles([...input.files ?? []], place)
-      // Without it Safari may forget the input before something is chosen.
-      input.hidden = true
-      document.body.append(input)
-      input.oncancel = () => input.remove()
-      input.click()
-      setTimeout(() => input.remove(), 10 * 60_000)
-    }
-    if (!matchMedia('(pointer: coarse)').matches) return choose('')
-    const option = (text: string, accept: string, camera?: boolean) => button(text, () => { choose(accept, camera); drop(info) })
-    showInfo('Einfügen', el('div', 'choices', option('Foto aufnehmen', 'image/*', true), option('Bild auswählen', 'image/*'), option('Andere Datei', '')))
+    const active = activeEditor()
+    if (active && outer.dom.contains(active.dom)) chooseFiles(active, active.state.selection.main.from, active.state.selection.main.to)
+    else chooseFiles(outer, outer.state.doc.length)
   }
 }

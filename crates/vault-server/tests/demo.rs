@@ -29,7 +29,9 @@ async fn the_demo_shows_only_the_example_notes() {
             "Koffein.md",
             "Links und Lesen.md",
             "Schlafdruck.md",
-            "Suche und Tags.md"
+            "Schreibhilfen.md",
+            "Suche und Tags.md",
+            "Vorlagen/Besprechung.md"
         ]
     );
 }

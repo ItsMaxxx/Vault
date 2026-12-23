@@ -1,5 +1,5 @@
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use std::{env, fs, process, thread};
@@ -28,7 +28,9 @@ const DEMO: &[(&str, &[u8])] = demo![
     "Koffein.md",
     "Links und Lesen.md",
     "Schlafdruck.md",
-    "Suche und Tags.md"
+    "Schreibhilfen.md",
+    "Suche und Tags.md",
+    "Vorlagen/Besprechung.md"
 ];
 
 struct Args {
@@ -76,6 +78,11 @@ fn main() {
     }
 }
 
+fn write_example(file: &Path, text: &[u8]) -> Result<()> {
+    fs::create_dir_all(file.parent().unwrap())?;
+    Ok(fs::write(file, text)?)
+}
+
 fn run(args: Args) -> Result<()> {
     let demo = args.notes.is_none();
     // The whole network may read the example notes, so nothing of anybody else must ever lie there.
@@ -85,7 +92,7 @@ fn run(args: Args) -> Result<()> {
     if demo && !notes.exists() {
         fs::create_dir(&notes)?;
         for (name, text) in DEMO {
-            fs::write(notes.join(name), text)?;
+            write_example(&notes.join(name), text)?;
         }
     }
     let store = Handle::open(&state.join("vault.db"))?;
@@ -97,7 +104,7 @@ fn run(args: Args) -> Result<()> {
         for (name, text) in DEMO.iter().filter(|(name, _)| new.contains(name)) {
             let file = notes.join(name);
             if !file.exists() {
-                fs::write(file, text)?;
+                write_example(&file, text)?;
             }
         }
         store.wait(move |s| s.delivered_examples(&names))?;
@@ -175,7 +182,12 @@ mod tests {
 
     #[test]
     fn all_example_notes_are_included() {
-        let mut files: Vec<_> = fs::read_dir("../../web/demo").unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let names = |dir: &str| -> Vec<String> {
+            fs::read_dir(format!("../../web/demo/{dir}")).unwrap().map(|e| dir.to_owned() + &e.unwrap().file_name().into_string().unwrap()).collect()
+        };
+        let mut files = names("");
+        files.retain(|name| name != "Vorlagen");
+        files.extend(names("Vorlagen/"));
         files.sort();
         assert_eq!(files, DEMO.iter().map(|d| d.0).collect::<Vec<_>>());
     }

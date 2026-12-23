@@ -1,10 +1,11 @@
 import { hasPage, searchFor, startSearch } from './finder'
 import { fileName, files, onFiles } from './files'
-import { known, onIndex } from './index'
+import { onIndex } from './index'
+import { fittingNotes, MOST, recentNotes } from './names'
 import { address, allowedPath, baseName, folderOf, nameKey, stem } from './notes'
 import { byTitle, fitsName } from './search'
 import { notes, onNames, ready } from './sync'
-import { $, dialogOpen, drop, el, openDialog, storage, uncover } from './ui'
+import { $, dialogOpen, drop, el, openDialog, uncover } from './ui'
 import { settings } from './views'
 
 // Opens a note by a few letters of its name.
@@ -12,18 +13,6 @@ import { settings } from './views'
 const dialog = $<HTMLDialogElement>('quick')
 const field = $<HTMLInputElement>('quick-input')
 const list = $('quick-list')
-const MOST = 30
-
-/** The notes opened last on this device, the newest first. Only their numbers, never a name. */
-let recent: string[] = []
-try { recent = JSON.parse(storage(() => localStorage.getItem('recent')) ?? '[]') } catch {}
-export function remember(id: string) {
-  if (recent[0] === id) return
-  recent = [id, ...recent.filter(r => r !== id)].slice(0, MOST)
-  storage(() => localStorage.setItem('recent', JSON.stringify(recent)))
-}
-
-const isOpen = (id: string) => location.hash.startsWith(`#${id}`)
 
 interface Entry { title: string; below: string; href?: string; run: () => void }
 let shown: Entry[] = []
@@ -35,17 +24,10 @@ function entriesFor(input: string): Entry[] {
     href: address(id), run: () => { settings.openNote(id) }
   })
   if (!input) {
-    // The open one is where one is already.
-    const before = recent.map(id => notes.get(id)).filter(n => n !== undefined).filter(n => !isOpen(n.id))
+    const before = recentNotes()
     return (before.length ? before : [...notes.values()].sort(byTitle)).slice(0, MOST).map(n => note(n.id, n.path))
   }
-  const found: { score: number; entry: Entry }[] = []
-  for (const n of notes.values()) {
-    const { score, alias } = fitsName(input, stem(n.path), known.get(n)?.aliases)
-    // The open one is not what somebody is looking for.
-    const place = isOpen(n.id) ? -1 : recent.indexOf(n.id)
-    if (score) found.push({ score: score + (place < 0 ? 0 : 10 - place / 3), entry: note(n.id, n.path, alias) })
-  }
+  const found = fittingNotes(input).map(({ note: n, score, alias }) => ({ score, entry: note(n.id, n.path, alias) }))
   for (const { path } of files.values()) {
     const { score } = fitsName(input, path)
     // Whoever looks for a name means a note first.

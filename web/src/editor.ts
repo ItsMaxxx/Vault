@@ -1,4 +1,4 @@
-import { defaultKeymap, indentWithTab, insertNewlineAndIndent } from '@codemirror/commands'
+import { defaultKeymap, insertNewlineAndIndent } from '@codemirror/commands'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
 import { Decoration, DecorationSet, EditorView, keymap, ViewPlugin, WidgetType } from '@codemirror/view'
@@ -7,13 +7,16 @@ import { yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs'
 import { sizeLimit, wholeCharacters } from './limits'
 import { attachFiles } from './attach'
+import { extractKey } from './extract'
 import { onFiles } from './files'
+import { formatKeys } from './format'
 import { findNote, getNote } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
 import { isFile } from './render'
 import { foundMarks } from './reveal'
 import { embedIn, findSection, MAX_DEPTH, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
+import { covered, suggestions } from './suggest'
 import { notes, onNames } from './sync'
 import { live, measure, settings } from './views'
 
@@ -195,7 +198,8 @@ export function embedAt(view: EditorView, at: number): EditorView | undefined {
 }
 
 /** The bar stays at the top and covers what is behind it. */
-const barHeight = (view: EditorView) => (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar')!).clientHeight
+/** Nothing is left of the page once a device has been locked. */
+const barHeight = (view: EditorView) => (view.dom.closest('dialog')?.querySelector('.bar') ?? document.getElementById('bar'))?.clientHeight ?? 0
 
 /**
  * What is being read stays where it is when something above it gets another height: an embed that is drawn for the first time
@@ -212,6 +216,22 @@ function keepPlace(view: EditorView) {
   }
 }
 const measureChanges = ViewPlugin.define(view => ({ update(u) { if (u.docChanged || u.viewportChanged) measure(view) } }))
+
+/**
+ * On Android CodeMirror leaves the cursor of the browser alone for a second after a finger has moved it, so that its handles can be dragged.
+ * Who types in that second and changes how the line is drawn, by a second tag for example, would go on writing somewhere else.
+ * And what a button or a key selects would be lost, because the old place is read again.
+ */
+const keepCursor = ViewPlugin.define(view => ({
+  update(u) {
+    const { inputState, docView } = view as unknown as { inputState: { androidSelectionNeedsFlush: boolean; endAndroidSelection: () => void }; docView: { domChanged: unknown } }
+    // `domChanged` is set while CodeMirror takes over what the browser has changed.
+    if (!u.docChanged && !(u.selectionSet && !docView.domChanged)) return
+    // The cursor is set right after this anyway, and not from in here.
+    inputState.androidSelectionNeedsFlush = false
+    inputState.endAndroidSelection()
+  }
+}))
 
 export interface EditorOptions {
   parent: HTMLElement
@@ -234,16 +254,21 @@ export function createEditor(o: EditorOptions): EditorView {
       // In the hidden part, typing would do nothing or break the heading.
       selection: { anchor: o.section?.to ?? 0 },
       extensions: [
+        // Before the keys that lead out of an embed.
+        suggestions,
         o.section ? sectionOnly(o.section, o.section.anchor) : [],
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
         preview,
         foundMarks,
         attachFiles,
-        keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
+        formatKeys,
+        extractKey,
+        keymap.of([...yUndoManagerKeymap, ...defaultKeymap]),
         look,
         EditorView.lineWrapping,
-        EditorView.scrollMargins.of(view => ({ top: barHeight(view) })),
+        // The sheet already stands above the buttons for writing.
+        EditorView.scrollMargins.of(view => ({ top: barHeight(view), bottom: view.dom.closest('dialog') ? 0 : covered.bottom })),
         // CodeMirror turns all writing aids off by default.
         EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
@@ -253,6 +278,7 @@ export function createEditor(o: EditorOptions): EditorView {
         wholeCharacters,
         sharedText(o.text, history(o.place, o.text)),
         embeds(o.place, trail),
+        keepCursor,
         measureChanges
       ]
     })

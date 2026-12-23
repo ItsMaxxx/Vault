@@ -68,7 +68,8 @@ main:has(+ #backlinks[hidden]), #backlinks { padding-bottom: 40vh; }
 }
 
 .cm-editor.cm-focused { outline: none; }
-.cm-editor .cm-scroller { font: inherit; line-height: inherit; }
+/* Only the page scrolls. The room around a box in the last line would make CodeMirror believe that the editor does. */
+.cm-editor .cm-scroller { font: inherit; line-height: inherit; overflow-y: hidden; }
 .cm-editor .cm-content { padding: 0; caret-color: var(--accent); }
 .cm-editor .cm-line { padding: 0 2px; }
 .link { color: var(--link); cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: .2em; }
@@ -156,7 +157,7 @@ dialog h2 { margin: 1rem 0 0; font-size: 1rem; }
 #name form > button, #login form > button { width: 100%; }
 #login form { display: flex; flex-direction: column; gap: .75rem; }
 #login form p { margin: 0; }
-#login .error, .row .error { color: light-dark(#c22, #ff7b72); }
+#login .error, #name .error, .row .error { color: light-dark(#c22, #ff7b72); }
 #login .qr { width: 220px; max-width: 100%; align-self: center; border-radius: 8px; }
 #login code, #login .codes { font-family: ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
 #login .codes { max-height: none; margin: 0; }
@@ -166,6 +167,7 @@ dialog h2 { margin: 1rem 0 0; font-size: 1rem; }
 .bar button { flex: none; }
 dialog .bar { position: sticky; top: 0; z-index: 2; padding: .6rem 0; background: inherit; }
 .bar > :first-child { min-width: 0; overflow-wrap: anywhere; }
+#sheet { bottom: var(--covered, 0); max-height: calc(85dvh - var(--covered, 0px)); }
 #sheet-title { color: var(--muted); }
 .row { display: flex; gap: .75rem; justify-content: space-between; align-items: center; padding: .5rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.35; }
 .row button { flex: none; }
@@ -173,6 +175,26 @@ dialog .bar { position: sticky; top: 0; z-index: 2; padding: .6rem 0; background
 .versions button { flex: none; text-align: left; }
 .versions [aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 pre { max-height: 38dvh; margin: .75rem 0; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+/* Above the keyboard, also over the sheet. */
+#format { position: fixed; z-index: 17; left: 0; right: 0; bottom: var(--keyboard, 0); display: flex; gap: .1rem; padding: .2rem .35rem; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; border-top: 1px solid var(--line); background: var(--side); }
+#format button { flex: none; display: grid; place-items: center; min-width: 2.7rem; height: 2.6rem; padding: 0 .4rem; border: 0; background: none; }
+#format button:active { background: light-dark(#e2dffa, #38335c); }
+#format svg { width: 1.35rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#format-toggle[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+@media (min-width: 801px) { #format { left: 290px; padding-inline: 1rem; } }
+#words { align-self: center; }
+
+/* What is offered while writing. */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete { z-index: 14; border: 1px solid var(--line); border-radius: 10px; background: light-dark(#fff, #24272b); box-shadow: 0 6px 24px #0003; overflow: hidden; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul { min-width: min(18rem, 90vw); max-width: min(34rem, 94vw); max-height: 17rem; font: inherit; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { display: flex; justify-content: space-between; gap: 1rem; padding: .3rem .7rem; line-height: 1.4; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete ul li[aria-selected] { background: light-dark(#e2dffa, #38335c); color: inherit; }
+.cm-tooltip-autocomplete .cm-completionLabel { overflow: hidden; text-overflow: ellipsis; }
+.cm-tooltip-autocomplete .cm-completionDetail { flex: 0 1 auto; max-width: 50%; margin: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: .85rem; font-style: normal; line-height: 1.65; }
+/* There the buttons always come. */
+@media (pointer: coarse) { #format-toggle { display: none; } }
+@media (pointer: coarse) { .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { padding-block: .55rem; } }
+
 /* High enough to leave the button for the trash free. */
 #toast { position: fixed; z-index: 20; left: 50%; bottom: 4rem; transform: translateX(-50%); width: max-content; max-width: calc(100% - 2rem); display: flex; gap: .75rem; align-items: center; padding: .6rem 1rem; border: 1px solid #5c5f66; border-radius: 10px; background: #1d2126; color: #fff; }
 #toast button { flex: none; background: none; color: #c9c1ff; border-color: #5c5f66; }

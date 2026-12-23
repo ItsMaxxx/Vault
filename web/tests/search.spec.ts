@@ -119,12 +119,27 @@ test('the list of tags counts notes and follows changes elsewhere', async ({ pag
   if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
   await page.locator('#tags-open').click()
   const rows = page.locator('#entries .tag-row')
-  await expect(rows).toHaveText(['#Anleitung3', '#Beispiel1', '#Beispiel/Kaffee1', '#Tee2', '#Tee/Grün1', '#tee/schwarz1'])
+  await expect(rows).toHaveText(['#Anleitung3', '#Beispiel1', '#Beispiel/Kaffee1', '#Besprechung1', '#Tee2', '#Tee/Grün1', '#tee/schwarz1'])
   const other = await device(browser, server, 'Koffein')
   await type(other, ' #Tee')
-  await expect(rows.nth(3)).toHaveText('#Tee3')
-  await rows.nth(3).click()
+  await expect(rows.nth(4)).toHaveText('#Tee3')
+  await rows.nth(4).click()
   await expect(titles(page)).toHaveText(['A', 'B', 'Koffein'])
+})
+
+test('a window opened again at once stays, and the back button closes it once', async ({ page, server, isMobile }) => {
+  test.skip(isMobile, 'has no keys for it')
+  await server.start()
+  await openAt(page, server, 'Adenosin')
+  const press = (key: string, ctrlKey: boolean) => `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}', ctrlKey: ${ctrlKey}, bubbles: true, cancelable: true }))`
+  // All before the browser says that the first one is closed.
+  await page.evaluate([press('o', true), press('Escape', false), press('o', true)].join(';'))
+  await page.waitForTimeout(300)
+  await expect(page.locator('#quick-input')).toBeFocused()
+  expect(await page.evaluate(() => history.state)).toBe(1)
+  await page.goBack()
+  await expect(page.locator('#quick')).toBeHidden()
+  await expect(title(page)).toHaveText('Adenosin')
 })
 
 test('everything is found without a connection, also what was just written', async ({ page, server }) => {
