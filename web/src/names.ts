@@ -1,8 +1,9 @@
 import { known } from './index'
 import { nameKey, pathOf, stem } from './notes'
 import { fitsName } from './search'
-import { Note, notes } from './sync'
-import { storage } from './ui'
+import { ownSetting, setOwn } from './own'
+import { place } from './place'
+import { Note, notes, onVault } from './sync'
 
 // Which notes somebody means who types a few letters, and how a link names a note.
 
@@ -11,14 +12,14 @@ export const MOST = 30
 
 /** The notes opened last on this device, the newest first. Only their numbers, never a name. */
 let recent: string[] = []
-try { recent = JSON.parse(storage(() => localStorage.getItem('recent')) ?? '[]') } catch {}
+onVault.add(() => { try { recent = JSON.parse(ownSetting('recent') ?? '[]') } catch {} })
 export function remember(id: string) {
   if (recent[0] === id) return
   recent = [id, ...recent.filter(r => r !== id)].slice(0, MOST)
-  storage(() => localStorage.setItem('recent', JSON.stringify(recent)))
+  setOwn('recent', JSON.stringify(recent))
 }
 
-const isOpen = (id: string) => location.hash.startsWith(`#${id}`)
+const isOpen = (id: string) => place().note === id
 /** Without the open one: there one is already. */
 export const recentNotes = (): Note[] => recent.map(id => notes.get(id)).filter(n => n !== undefined).filter(n => !isOpen(n.id))
 

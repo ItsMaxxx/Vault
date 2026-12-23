@@ -10,12 +10,12 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{self, DefaultBodyLimit, Extension, Query, Request, State};
+use axum::extract::{self, DefaultBodyLimit, Extension, Query, RawPathParams, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, get_service, put};
+use axum::routing::{get, get_service, post, put};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -25,16 +25,16 @@ use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::attachments::{Attachments, MAX_PIECE, MAX_SIZE, Piece};
+use crate::accounts::Who;
+use crate::attachments::{MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
-use crate::store::accounts::Who;
-use crate::store::{HEAD, Handle, MAX_UPDATE, PART, now};
+use crate::store::{HEAD, MAX_UPDATE, PART, now};
+use crate::vaults::{Vault, Vaults};
 
 const PROTOCOL: &str = "vault-sync.v1";
 const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// An attachment may be a website of somebody else. Opened by itself, it must not be one of ours.
 const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
-const FILES: &str = "/api/v1/files/";
 const PONG: &str = r#"{"t":"pong"}"#;
 const PING: Duration = Duration::from_secs(25);
 /// A device that takes nothing for this long is gone.
@@ -73,44 +73,72 @@ const HEALTH: &str = "/api/v1/health";
 const FORWARDED: [&str; 7] =
     ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip", "tailscale-user-login"];
 
-pub async fn serve(listener: TcpListener, store: Handle, attachments: Attachments, web: &Path, access: Access) -> Result<()> {
-    let history = store.clone();
+pub async fn serve(listener: TcpListener, vaults: Vaults, web: &Path, access: Access) -> Result<()> {
+    let regular = vaults.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(30)).await;
-            let _ = history.ask(|s| s.save_revisions(now())).await;
-            let _ = history.ask(|s| s.touch(now())).await;
+            for vault in regular.all() {
+                let _ = vault.store.ask(|s| s.save_revisions(now())).await;
+            }
+            let _ = regular.accounts().ask(|a| a.touch(now())).await;
         }
     });
+    // Every address names the vault, and `chosen` looks whether it may be opened before anything else happens.
     let notes = Router::new()
+        .route("/api/v1/vaults/{vault}", post(rename_vault))
+        .route("/api/v1/vaults/{vault}/sync", get(sync))
+        .route("/api/v1/vaults/{vault}/docs/{id}/revisions", get(revisions))
+        .route("/api/v1/vaults/{vault}/revisions/{rev}", get(revision))
+        .route("/api/v1/vaults/{vault}/trash", get(trash))
+        .route("/api/v1/vaults/{vault}/files/{*path}", get(file))
+        .route("/api/v1/vaults/{vault}/uploads/{id}", put(upload).layer(DefaultBodyLimit::max(MAX_PIECE)))
+        // A website from before there were several vaults connects here. It gets the one it knows, and fetches the new website as soon as it does.
         .route("/api/v1/sync", get(sync))
-        .route("/api/v1/docs/{id}/revisions", get(revisions))
-        .route("/api/v1/revisions/{rev}", get(revision))
-        .route("/api/v1/trash", get(trash))
-        .route("/api/v1/files/{*path}", get(file))
-        .route("/api/v1/uploads/{id}", put(upload).layer(DefaultBodyLimit::max(MAX_PIECE)));
+        .route_layer(middleware::from_fn_with_state(vaults.clone(), chosen))
+        .route("/api/v1/vaults", post(create_vault));
     // What is not in `notes` or `auth::router` can be reached by everybody: the website itself has to open without a connection.
     let api = match &access {
         Access::SignedIn(auth) => {
             let required = middleware::from_fn_with_state(auth.clone(), auth::required);
-            notes.route_layer(required).with_state(store.clone()).merge(auth::router(auth.clone()))
+            notes.route_layer(required).with_state(vaults.clone()).merge(auth::router(auth.clone()))
         }
-        _ => notes.with_state(store.clone()).route("/api/v1/session", get(async || Json(json!({ "login": false })))),
+        _ => notes.route("/api/v1/session", get(without_login)).with_state(vaults.clone()),
     };
     let router = Router::new()
         .route(HEALTH, get(health))
-        .with_state(store)
+        .with_state(vaults)
         .merge(api)
         .layer(Extension(access.clone()))
-        .layer(Extension(attachments))
         .fallback_service(get_service(ServeDir::new(web)).layer(CompressionLayer::new()))
         .layer(middleware::from_fn(move |request, next| guard(access.clone(), request, next)));
     Ok(axum::serve(listener, router).await?)
 }
 
+async fn without_login(State(vaults): State<Vaults>) -> Result<impl IntoResponse, Failed> {
+    Ok(Json(json!({ "login": false, "vaults": vaults.list().await? })))
+}
+
+/// Finds the vault that the address names.
+async fn chosen(
+    State(vaults): State<Vaults>,
+    who: Option<Extension<Who>>,
+    params: RawPathParams,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let vault = match params.iter().find(|(name, _)| *name == "vault") {
+        Some((_, id)) => Uuid::parse_str(id).ok().and_then(|id| vaults.find(id, who.map(|Extension(who)| who))),
+        None => vaults.first(),
+    };
+    let Some(vault) = vault else { return auth::refuse(StatusCode::NOT_FOUND, "unknown_vault") };
+    request.extensions_mut().insert(vault);
+    next.run(request).await
+}
+
 async fn guard(access: Access, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let (assets, api, file) = (path.starts_with("/assets/"), path.starts_with("/api/"), path.starts_with(FILES));
+    let (assets, api) = (path.starts_with("/assets/"), path.starts_with("/api/"));
     // Whether the server is alive is no secret, and whoever asks may not know its address.
     let allowed = path == HEALTH || host_allowed(request.headers(), &access);
     let mut response = if !allowed {
@@ -126,9 +154,10 @@ async fn guard(access: Access, request: Request, next: Next) -> Response {
         _ if api => "no-store",
         _ => "no-cache",
     };
+    // `file` has a stricter one.
+    response.headers_mut().entry(CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(POLICY));
     for (name, value) in [
         (CACHE_CONTROL, cache),
-        (CONTENT_SECURITY_POLICY, if file { FILE_POLICY } else { POLICY }),
         // A foreign website could otherwise load a note as a script.
         (HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -170,7 +199,8 @@ fn own_origin(headers: &HeaderMap, access: &Access) -> bool {
 }
 
 async fn sync(
-    State(store): State<Handle>,
+    State(vaults): State<Vaults>,
+    Extension(vault): Extension<Arc<Vault>>,
     Extension(access): Extension<Access>,
     who: Option<Extension<Who>>,
     headers: HeaderMap,
@@ -187,17 +217,23 @@ async fn sync(
     }
     upgrade.on_upgrade(async move |socket| {
         // An error here only means that the connection is over; the device starts a new one.
-        let _ = connection(socket, store, who).await;
+        let _ = connection(socket, vaults, vault, who).await;
     })
 }
 
-async fn connection(mut socket: WebSocket, store: Handle, who: Option<Who>) -> Result<()> {
+async fn connection(mut socket: WebSocket, vaults: Vaults, vault: Arc<Vault>, who: Option<Who>) -> Result<()> {
+    let store = &vault.store;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     let Some(Ok(Message::Text(hello))) = timeout(PING, socket.recv()).await? else { bail!("no hello") };
     let Command::Hello { proto: 1 } = serde_json::from_str(&hello)? else { bail!("no hello") };
     let (queue, mut waiting) = mpsc::channel(QUEUE);
+    let window = queue.downgrade();
     store.ask(move |s| s.connect(conn, queue, who)).await?;
+    if let Some(who) = who {
+        // It was allowed in before, but that may have changed since then. Nothing has been sent yet.
+        vaults.accounts().ask(move |a| a.enter(conn, who, window)).await?;
+    }
 
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -300,28 +336,33 @@ impl From<anyhow::Error> for Failed {
     }
 }
 
-async fn revisions(State(store): State<Handle>, extract::Path(id): extract::Path<Uuid>) -> Result<impl IntoResponse, Failed> {
-    Ok(Json(store.ask(move |s| s.revisions(id)).await?))
+type Chosen = Extension<Arc<Vault>>;
+
+async fn revisions(Extension(vault): Chosen, extract::Path((_, id)): extract::Path<(Uuid, Uuid)>) -> Result<impl IntoResponse, Failed> {
+    Ok(Json(vault.store.ask(move |s| s.revisions(id)).await?))
 }
 
-async fn revision(State(store): State<Handle>, extract::Path(rev): extract::Path<i64>) -> Result<Response, Failed> {
-    let text = store.ask(move |s| s.revision(rev)).await?;
+async fn revision(Extension(vault): Chosen, extract::Path((_, rev)): extract::Path<(Uuid, i64)>) -> Result<Response, Failed> {
+    let text = vault.store.ask(move |s| s.revision(rev)).await?;
     Ok(text.map_or(StatusCode::NOT_FOUND.into_response(), IntoResponse::into_response))
 }
 
-async fn trash(State(store): State<Handle>) -> Result<impl IntoResponse, Failed> {
-    Ok(Json(store.ask(|s| s.trash()).await?))
+async fn trash(Extension(vault): Chosen) -> Result<impl IntoResponse, Failed> {
+    Ok(Json(vault.store.ask(|s| s.trash()).await?))
 }
 
 /// The content of an attachment, also parts of it. Whoever opens the address itself gets a download.
 async fn file(
-    Extension(attachments): Extension<Attachments>,
-    extract::Path(path): extract::Path<String>,
+    Extension(vault): Chosen,
+    extract::Path((_, path)): extract::Path<(Uuid, String)>,
     request: Request,
 ) -> Result<Response, Failed> {
-    let Some(file) = attachments.file(path).await? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let mut response = ServeFile::new(file).try_call(request).await.map_err(anyhow::Error::from)?.into_response();
+    let mut response = match vault.attachments.file(path).await? {
+        Some(file) => ServeFile::new(file).try_call(request).await.map_err(anyhow::Error::from)?.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    };
     response.headers_mut().insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    response.headers_mut().insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_POLICY));
     Ok(response)
 }
 
@@ -332,36 +373,84 @@ struct Upload {
     at: u64,
 }
 
+/// Asked again once everything has arrived: the device may have been signed out while it was on its way.
+async fn still_allowed(vaults: &Vaults, access: &Access, who: Option<Extension<Who>>, headers: &HeaderMap) -> Result<(), Response> {
+    if !own_origin(headers, access) {
+        return Err((StatusCode::FORBIDDEN, "Fremde Website.").into_response());
+    }
+    let Some(Extension(who)) = who else { return Ok(()) };
+    match vaults.accounts().ask(move |a| a.active(who)).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failed::SignedOut.into_response()),
+        Err(_) => Err(Failed::Store.into_response()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload(
-    State(store): State<Handle>,
+    State(vaults): State<Vaults>,
     Extension(access): Extension<Access>,
-    Extension(attachments): Extension<Attachments>,
+    Extension(vault): Chosen,
     who: Option<Extension<Who>>,
-    extract::Path(id): extract::Path<Uuid>,
+    extract::Path((_, id)): extract::Path<(Uuid, Uuid)>,
     Query(Upload { path, size, at }): Query<Upload>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Response, Failed> {
-    if !own_origin(&headers, &access) {
-        return Ok((StatusCode::FORBIDDEN, "Fremde Website.").into_response());
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
     }
     if size > MAX_SIZE {
         return Ok(auth::refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
     }
-    // Asked again: the device may have been signed out while this was on its way.
-    if let Some(Extension(who)) = who
-        && !store.ask(move |s| s.active(who)).await?
-    {
-        return Err(Failed::SignedOut);
-    }
     let piece = Piece { id, path, size, at, bytes: bytes.into() };
-    let answer = tokio::task::spawn_blocking(move || attachments.take(piece)).await.map_err(anyhow::Error::from)??;
+    let answer = tokio::task::spawn_blocking(move || vault.attachments.take(piece)).await.map_err(anyhow::Error::from)??;
     Ok(Json(answer).into_response())
 }
 
-/// Whether the database still takes transactions.
-async fn health(State(store): State<Handle>) -> Result<&'static str, Failed> {
-    store.ask(|_| Ok(())).await?;
+#[derive(Deserialize)]
+struct VaultForm {
+    name: String,
+}
+
+async fn create_vault(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    who: Option<Extension<Who>>,
+    headers: HeaderMap,
+    Json(form): Json<VaultForm>,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    // Goes on if the browser hangs up. A folder with many notes takes a while.
+    let made = tokio::task::spawn_blocking(move || vaults.create(&form.name)).await.map_err(anyhow::Error::from)??;
+    Ok(match made {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(reason) => auth::refuse(StatusCode::BAD_REQUEST, reason),
+    })
+}
+
+async fn rename_vault(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    headers: HeaderMap,
+    Json(form): Json<VaultForm>,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    let done = tokio::task::spawn_blocking(move || vaults.rename(vault.id, &form.name)).await.map_err(anyhow::Error::from)??;
+    Ok(done.map_or_else(|reason| auth::refuse(StatusCode::BAD_REQUEST, reason), |()| Json(json!({})).into_response()))
+}
+
+/// Whether all databases still take transactions.
+async fn health(State(vaults): State<Vaults>) -> Result<&'static str, Failed> {
+    vaults.accounts().ask(|_| Ok(())).await?;
+    for vault in vaults.all() {
+        vault.store.ask(|_| Ok(())).await?;
+    }
     Ok("ok")
 }

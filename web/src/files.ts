@@ -1,6 +1,7 @@
 import * as Y from 'yjs'
 import { nameKey } from './notes'
-import { done, Note, notes, openDb, result, sync, textOf } from './sync'
+import { ownSetting, setOwn } from './own'
+import { belongs, done, Note, notes, onVault, openDb, result, sync, textOf } from './sync'
 
 // Attachments: which there are, their content, and those that still have to get to the server.
 // Rules: docs/speichern-und-abgleich.md, "Anhänge".
@@ -108,7 +109,7 @@ async function write(store: StoreName, work: (s: IDBObjectStore) => void, durabi
 }
 const readAll = <T>(store: StoreName) => result<T[]>(db!.transaction(store).objectStore(store).getAll())
 
-sync.onVault = async vault => {
+onVault.add(async vault => {
   try {
     db = await openFiles(vault)
     db.onclose = () => { db = undefined }
@@ -122,7 +123,7 @@ sync.onVault = async vault => {
     await adopt()
   } catch (error) { console.warn(error) }
   changed()
-}
+})
 
 /** Takes over what this or another window has left behind, and forgets what another one has sent. */
 async function adopt() {
@@ -164,7 +165,7 @@ sync.onFiles = ({ all, set, gone, folder: place }) => {
 
 // --- Content
 
-export const urlOf = ({ path, v }: FileInfo) => `/api/v1/files/${path.split('/').map(encodeURIComponent).join('/')}?v=${v}`
+export const urlOf = ({ path, v }: FileInfo) => `/api/v1/vaults/${sync.vault}/files/${path.split('/').map(encodeURIComponent).join('/')}?v=${v}`
 
 /** What is on this device, even if it is an older one. */
 async function own(file: FileInfo): Promise<{ v: string; blob: Blob } | undefined> {
@@ -238,9 +239,9 @@ export function address(file: FileInfo): Promise<string> {
 // --- Everything on this device, if wanted
 
 const KEEPS = 'keep-files'
-export function keepsAll() { try { return localStorage.getItem(KEEPS) === '1' } catch { return false } }
+export const keepsAll = () => ownSetting(KEEPS) === '1'
 export function setKeepsAll(on: boolean) {
-  try { if (on) localStorage.setItem(KEEPS, '1'); else localStorage.removeItem(KEEPS) } catch {}
+  setOwn(KEEPS, on ? '1' : '0')
   if (on) { full = false; navigator.storage?.persist?.(); keepAll() }
 }
 export function keptStatus() {
@@ -331,7 +332,7 @@ async function upload(item: Waiting) {
   const { id, path, blob } = item
   for (let at = 0, stuck = 0; stuck < 5;) {
     const query = new URLSearchParams({ path, size: String(blob.size), at: String(at) })
-    const r = await fetch(`/api/v1/uploads/${id}?${query}`, { method: 'PUT', body: blob.slice(at, at + PIECE), signal: AbortSignal.timeout(180_000) })
+    const r = await fetch(`/api/v1/vaults/${sync.vault}/uploads/${id}?${query}`, { method: 'PUT', body: blob.slice(at, at + PIECE), signal: AbortSignal.timeout(180_000) })
     if (!r.ok) throw new Error(String(r.status))
     const answer: { have: number } | FileInfo = await r.json()
     if ('path' in answer) return finish(item, answer)
@@ -379,11 +380,18 @@ function uuid() {
   return Array.from(b, x => x.toString(16).padStart(2, '0')).join('').replace(/(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-')
 }
 
+/** How many wait in another vault. They are sent when it is opened: the server may give one another name, and then its link has to follow. */
+export async function waitingIn(vault: string): Promise<number> {
+  if (!(await indexedDB.databases()).some(d => d.name === `files-${vault}`)) return 0
+  const other = await openFiles(vault)
+  try { return await result(other.transaction('waiting').objectStore('waiting').count()) } finally { other.close() }
+}
+
 /** Files that never reached a server which has been replaced since then. */
-export async function leftFiles(): Promise<{ db: string; files: { path: string; blob: Blob }[] }[]> {
+export async function leftFiles(everybody = false): Promise<{ db: string; files: { path: string; blob: Blob }[] }[]> {
   const found = []
   for (const { name } of await indexedDB.databases()) {
-    if (!db || !name?.startsWith('files-') || name === db.name) continue
+    if (!db || !name?.startsWith('files-') || name === db.name || !everybody && belongs(name)) continue
     const old = await openFiles(name.slice(6))
     const left = await result<Waiting[]>(old.transaction('waiting').objectStore('waiting').getAll())
     old.close()

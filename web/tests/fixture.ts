@@ -22,7 +22,7 @@ export class Server {
   private container = ''
   /** Lets the first user in. Only printed as long as there is none. */
   setupCode = ''
-  constructor(readonly dir: string, private demo = false, private login = false) {}
+  constructor(readonly dir: string, private demo = false, public login = false) {}
   get notes() { return join(this.dir, this.demo ? 'state/notes' : 'notes') }
   get state() { return join(this.dir, 'state') }
 
@@ -57,10 +57,10 @@ export class Server {
     await ended
   }
   kill() { return this.stop('SIGKILL') }
-  /** The database of the stopped server. */
-  database() {
+  /** A database of the stopped server: that of the first vault, or `accounts.db`. */
+  database(name = 'vault.db') {
     if (image) docker('cp', `${this.container}:/state`, this.state)
-    return join(this.state, 'vault.db')
+    return join(this.state, name)
   }
   async remove() {
     await this.kill()

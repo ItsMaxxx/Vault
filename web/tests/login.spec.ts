@@ -99,7 +99,7 @@ const loseAnswer = (page: Page, path: string) => page.route(`**/api/v1/${path}`,
 /** Changes the database of the server while it is stopped. */
 async function meanwhile(server: Server, sql: string) {
   await server.stop()
-  const db = new DatabaseSync(server.database())
+  const db = new DatabaseSync(server.database('accounts.db'))
   db.exec(sql)
   db.close()
   await server.start()
@@ -224,7 +224,7 @@ test('signed out, one can go on writing, and it is sent after signing in again',
 
   await server.stop()
   const db = new DatabaseSync(server.database())
-  const written = db.prepare(`SELECT d.name AS device, a.offline, a.source FROM authorship a LEFT JOIN devices d ON d.id = a.device_id
+  const written = db.prepare(`SELECT a.offline, a.source FROM authorship a
     JOIN docs ON docs.id = a.doc_id WHERE docs.path = 'Schlafdruck.md' ORDER BY a.id`).all().map(r => [r.source, r.offline])
   db.close()
   expect(written).toEqual([['folder', null], ['device', 1], ['device', 0]])
@@ -262,11 +262,11 @@ test('a lost device deletes its notes', async ({ page, server, browser }) => {
 
 test('attachments are gone from this browser after signing out, which warns of one that never got out', async ({ page, server }) => {
   await owner(page, server)
-  await page.route('**/api/v1/uploads/**', r => r.abort())
+  await page.route('**/api/v1/vaults/*/uploads/**', r => r.abort())
   await openNote(page, 'Bilder und Anhänge')
   const picture = page.locator('#editor .picture img').first()
   await expect.poll(() => picture.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBeGreaterThan(0)
-  const address = await page.evaluate(() => `/api/v1/files/${encodeURIComponent('Koffein im Blut.png')}`)
+  const address = await page.evaluate(() => `/api/v1/vaults/${location.hash.slice(1, 37)}/files/${encodeURIComponent('Koffein im Blut.png')}`)
   expect(await page.evaluate(a => fetch(a).then(r => r.status), address)).toBe(200)
   await page.evaluate(() => {
     const data = new DataTransfer()
@@ -310,6 +310,44 @@ test('signing out removes the notes from this browser', async ({ page, server })
   await expect(editor(page)).not.toBeEmpty()
 })
 
+test('signing out removes the notes of all vaults and warns of what waits in another one', async ({ page, server }) => {
+  await owner(page, server)
+  const list = page.locator('#list')
+  const menu = async () => { if (!await list.isVisible()) await page.locator('#menu').click(); await page.locator('#vault-open').click() }
+  await menu()
+  await page.getByRole('button', { name: 'Neuer Vault' }).click()
+  await page.locator('#name-input').fill('Wissen')
+  await page.locator('#name-ok').click()
+  await expect(page.locator('#vault-name')).toHaveText('Wissen')
+  await saved(page)
+  await page.evaluate(() => navigator.serviceWorker.ready)
+  await page.reload()
+  await saved(page)
+  await server.stop()
+  await wake(page)
+  await expect(status(page)).toContainText('Keine Verbindung')
+  await create(page, 'Nur hier')
+  await type(page, 'x')
+  await menu()
+  await page.locator('#info button.vault', { hasText: 'notizen' }).click()
+  await expect(status(page)).toContainText('„Wissen“')
+  // The server takes nothing for that vault, so it goes on waiting.
+  await page.routeWebSocket(/\/sync$/, ws => { if (ws.url().includes(page.url().split('#')[1].slice(0, 36))) ws.connectToServer(); else ws.close() })
+  await server.start()
+  await page.reload()
+  await expect(page.locator('#account-open')).toBeAttached()
+  await expect(status(page)).toContainText('„Wissen“')
+  expect((await databases(page)).filter(n => n?.startsWith('vault-') && n !== 'vault-meta')).toHaveLength(2)
+  const asked: string[] = []
+  page.on('dialog', d => { asked.push(d.message()); d.accept() })
+  await expect(status(page)).not.toContainText(/Verbinde|Keine Verbindung/)
+  await account(page)
+  await row(page, 'entfernt auch die Notizen').getByRole('button').click()
+  await expect(dialog(page)).toBeVisible()
+  expect(asked[0]).toContain('gehen sie verloren')
+  expect((await databases(page)).filter(n => n !== 'vault-meta')).toEqual([])
+})
+
 test('signing out also works if the answer to it gets lost', async ({ page, server, browser }) => {
   // Waits for what Vault only does after a while.
   test.slow()
@@ -349,7 +387,7 @@ test('a browser that knows an earlier vault shows the codes and offers what was 
   await owner(page, server)
   await server.stop()
   await type(page, 'Nie gesendet')
-  for (const end of ['', '-wal', '-shm']) await rm(server.database() + end, { force: true })
+  await rm(server.state, { recursive: true })
   await rm(join(server.notes, '.vault'), { recursive: true })
   await server.start()
   await wake(page)
@@ -539,6 +577,24 @@ test('a passkey only counts if the finger or the PIN was checked', async ({ page
 
 test.describe('without a login', () => {
   test.use({ login: false })
+  test('what was written before there was a login is offered after it', async ({ page, server }) => {
+    await server.start()
+    const url = server.url.replace('127.0.0.1', 'localhost')
+    await page.goto(url)
+    await openNote(page, 'Schlafdruck')
+    await saved(page)
+    await server.stop()
+    await type(page, ' Vor der Anmeldung.')
+    await expect(status(page)).toContainText('nur auf diesem Gerät')
+    await stored(page)
+    await page.goto('about:blank')
+    Object.assign(server, { login: true, url })
+    await server.start()
+    await setUp(page, server)
+    await press(page, 'Später, unter „Konto“')
+    await expect(status(page)).toContainText('Ungesicherte Notizen aus einem früheren Vault')
+  })
+
   test('nobody is asked for one', async ({ page, server }) => {
     await server.start()
     await page.goto(server.url)

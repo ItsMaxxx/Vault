@@ -23,10 +23,11 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 use webauthn_rs_proto::ResidentKeyRequirement;
 
+use crate::accounts::{Accounts, Book, Browser, Second, Session, Setup, Who};
 use crate::folder::Hash;
 use crate::http::{Failed, header};
-use crate::store::accounts::{Browser, Second, Session, Setup, Who};
-use crate::store::{Handle, Store, now};
+use crate::store::now;
+use crate::vaults::Vaults;
 
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 200;
@@ -120,7 +121,8 @@ pub struct Auth {
     pub origin: Origin,
     /// Lets the first user in. Only there as long as nobody can sign in; a new one with every start.
     pub setup_code: Option<String>,
-    store: Handle,
+    vaults: Vaults,
+    accounts: Accounts,
     webauthn: Webauthn,
     cookie: String,
     /// Locked while a password is checked: one at a time, because each takes a lot of memory.
@@ -130,17 +132,19 @@ pub struct Auth {
 }
 
 impl Auth {
-    pub async fn open(store: Handle, origin: Origin) -> Result<Auth> {
-        let (vault, setup) = store.ask(|s| Ok((s.vault_id()?, s.needs_setup()?))).await?;
+    pub async fn open(vaults: Vaults, origin: Origin) -> Result<Auth> {
+        let accounts = vaults.accounts().clone();
+        let (server, setup) = accounts.ask(|s| Ok((s.server()?, s.needs_setup()?))).await?;
         let url = Url::parse(&origin.text)?;
         let webauthn = WebauthnBuilder::new(&origin.name, &url).and_then(|b| b.rp_name("Vault").build())?;
-        // Browsers send a cookie to every port of a computer, so each vault has its own. `__Host-` ties it to this address and HTTPS.
-        let cookie = format!("{}vault-{}", if origin.secure() { "__Host-" } else { "" }, &vault.simple().to_string()[20..]);
+        // Browsers send a cookie to every port of a computer, so each server has its own. `__Host-` ties it to this address and HTTPS.
+        let cookie = format!("{}vault-{}", if origin.secure() { "__Host-" } else { "" }, &server.simple().to_string()[20..]);
         let setup_code = if setup { Some(random_code()?) } else { None };
         Ok(Auth {
             origin,
             setup_code,
-            store,
+            vaults,
+            accounts,
             webauthn,
             cookie,
             failures: Default::default(),
@@ -166,8 +170,8 @@ impl Auth {
 
     /// Does something in the name of a device. `required` has let the request in, but that was before its body arrived, which may take as long as
     /// the sender wants. So it is checked again here, together with the change.
-    async fn ask_as<T: Send + 'static>(&self, actor: Actor, f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static) -> Result<T, Failed> {
-        let checked = move |s: &mut Store| {
+    async fn ask_as<T: Send + 'static>(&self, actor: Actor, f: impl FnOnce(&mut Book) -> Result<T> + Send + 'static) -> Result<T, Failed> {
+        let checked = move |s: &mut Book| {
             if !s.active(actor.who)? {
                 return Ok(Err(Failed::SignedOut));
             }
@@ -176,7 +180,24 @@ impl Auth {
             }
             f(s).map(Ok)
         };
-        self.store.ask(checked).await?
+        self.accounts.ask(checked).await?
+    }
+
+    /// `ask_as` for what signs out devices: also closes the windows of all that may not stay, in every vault. Goes on if the browser hangs up,
+    /// or a device could be signed out and still be connected.
+    async fn end_as<T: Send + 'static>(
+        self: &Arc<Self>,
+        actor: Actor,
+        f: impl FnOnce(&mut Book) -> Result<T> + Send + 'static,
+        stays: impl Fn(Who) -> bool + Clone + Send + 'static,
+    ) -> Result<T, Failed> {
+        let auth = self.clone();
+        let ending = tokio::spawn(async move {
+            let done = auth.ask_as(actor, f).await?;
+            auth.vaults.close(stays).await?;
+            Ok(done)
+        });
+        ending.await.map_err(|_| Failed::Store)?
     }
 
     /// Everything that is checked about a password and a code. The caller holds `failures` until the result is noted.
@@ -184,7 +205,7 @@ impl Auth {
         if let Some(wait) = failures.passwords.wait() {
             return Ok(Err(wait));
         }
-        let Some(found) = self.store.ask(|s| s.login()).await? else {
+        let Some(found) = self.accounts.ask(|s| s.login()).await? else {
             return Ok(Err(refuse(StatusCode::FORBIDDEN, "wrong")));
         };
         if !verify_password(login.password.clone(), found.password).await? {
@@ -384,7 +405,7 @@ pub fn router(auth: Arc<Auth>) -> Router {
 /// Lets only signed-in devices through and says who it is.
 pub(crate) async fn required(State(auth): App, mut request: Request, next: Next) -> Answer {
     let who = match auth.token(request.headers()) {
-        Some(token) => auth.store.ask(move |s| s.authorize(&token)).await?,
+        Some(token) => auth.accounts.ask(move |s| s.authorize(&token)).await?,
         None => None,
     };
     let who = who.ok_or(Failed::SignedOut)?;
@@ -413,14 +434,18 @@ struct Known {
 
 async fn session(State(auth): App, Query(known): Query<Known>, headers: HeaderMap) -> Answer {
     let token = auth.token(&headers);
-    let (state, device) = match auth.store.ask(move |s| s.session(token, known.device)).await? {
+    let mut vaults = None;
+    let (state, device) = match auth.accounts.ask(move |s| s.session(token, known.device)).await? {
         Session::Setup => ("setup", None),
         // The cookie stays: another window may have signed in a moment ago.
         Session::Out => ("out", None),
         Session::Wipe => ("wipe", None),
-        Session::In(who) => ("in", Some(who.device)),
+        Session::In(who) => {
+            vaults = Some(auth.vaults.list().await?);
+            ("in", Some(who.device))
+        }
     };
-    let mut answer = Json(json!({ "login": true, "state": state, "device": device })).into_response();
+    let mut answer = Json(json!({ "login": true, "state": state, "device": device, "vaults": vaults })).into_response();
     // Found in the store, so it is one of ours. Its time in the browser starts again.
     if state == "in"
         && let Some(token) = auth.raw_token(&headers)
@@ -432,7 +457,7 @@ async fn session(State(auth): App, Query(known): Query<Known>, headers: HeaderMa
 
 async fn wiped(State(auth): App, headers: HeaderMap, Json(known): Json<Known>) -> Answer {
     let token = auth.token(&headers);
-    auth.store.ask(move |s| s.wiped(token, known.device)).await?;
+    auth.accounts.ask(move |s| s.wiped(token, known.device)).await?;
     Ok(signed_out(&auth))
 }
 
@@ -466,7 +491,7 @@ fn right_setup_code(auth: &Auth, typed: &str) -> bool {
 }
 
 async fn setup_begin(State(auth): App, Json(form): Json<SetupBegin>) -> Answer {
-    if !right_setup_code(&auth, &form.setup) || !auth.store.ask(|s| s.needs_setup()).await? {
+    if !right_setup_code(&auth, &form.setup) || !auth.accounts.ask(|s| s.needs_setup()).await? {
         return Ok(refuse(StatusCode::FORBIDDEN, "setup_code"));
     }
     Ok(Json(new_secret()?).into_response())
@@ -493,7 +518,7 @@ async fn setup(State(auth): App, headers: HeaderMap, Json(form): Json<SetupForm>
     let (recovery, codes) = new_recovery()?;
     let setup = Setup { password: hash_password(form.password).await?, totp, step, recovery };
     let (browser, token) = browser(&auth, &headers, &form.name)?;
-    let Some(who) = auth.store.ask(move |s| s.set_up(&setup, &browser)).await? else {
+    let Some(who) = auth.accounts.ask(move |s| s.set_up(&setup, &browser)).await? else {
         return Ok(refuse(StatusCode::FORBIDDEN, "setup_code"));
     };
     Ok(signed_in(&auth, &headers, who, None, &token, json!({ "recovery": codes })))
@@ -508,7 +533,7 @@ struct LoginForm {
 
 async fn before(auth: &Auth, headers: &HeaderMap) -> Result<Option<Who>> {
     match auth.token(headers) {
-        Some(token) => auth.store.ask(move |s| s.authorize(&token)).await,
+        Some(token) => auth.accounts.ask(move |s| s.authorize(&token)).await,
         None => Ok(None),
     }
 }
@@ -527,7 +552,7 @@ async fn sign_in(auth: Arc<Auth>, headers: HeaderMap, form: LoginForm) -> Answer
     let known = before(&auth, &headers).await?;
     let (browser, token) = browser(&auth, &headers, &form.name)?;
     let recovery = matches!(second, Second::Recovery(_));
-    let Some(who) = auth.store.ask(move |s| s.sign_in_with(user, &second, &browser)).await? else {
+    let Some(who) = auth.accounts.ask(move |s| s.sign_in_with(user, &second, &browser)).await? else {
         // A code from the app was right, but not fresh. A recovery code may just as well be made up.
         if recovery {
             failures.codes.fail(30, 60 * 60);
@@ -561,7 +586,7 @@ async fn passkey_login(State(auth): App, headers: HeaderMap, Json(form): Json<Pa
     let Ok((user, credential)) = auth.webauthn.identify_discoverable_authentication(&form.credential) else { return unknown() };
     let (credential, rp_id) = (credential.to_vec(), auth.origin.name.clone());
     let wanted = credential.clone();
-    let Some(data) = auth.store.ask(move |s| s.passkey(user, &rp_id, &wanted)).await? else { return unknown() };
+    let Some(data) = auth.accounts.ask(move |s| s.passkey(user, &rp_id, &wanted)).await? else { return unknown() };
     let mut passkey: Passkey = serde_json::from_str(&data).context("a stored passkey is broken")?;
     // Also makes sure that the finger, the face or the PIN was checked.
     let Ok(result) = auth.webauthn.finish_discoverable_authentication_v2(&form.credential, state, &passkey) else { return unknown() };
@@ -569,7 +594,7 @@ async fn passkey_login(State(auth): App, headers: HeaderMap, Json(form): Json<Pa
     let data = serde_json::to_string(&passkey).context("a passkey cannot be stored")?;
     let known = before(&auth, &headers).await?;
     let (browser, token) = browser(&auth, &headers, &form.name)?;
-    let Some(who) = auth.store.ask(move |s| s.sign_in_with_passkey(user, &credential, &data, &browser)).await? else { return unknown() };
+    let Some(who) = auth.accounts.ask(move |s| s.sign_in_with_passkey(user, &credential, &data, &browser)).await? else { return unknown() };
     *auth.failures.lock().await = Failures::default();
     Ok(signed_in(&auth, &headers, who, known, &token, Value::Null))
 }
@@ -582,7 +607,8 @@ async fn account(State(auth): App, Extension(actor): Extension<Actor>) -> Answer
 }
 
 async fn logout(State(auth): App, Extension(actor): Extension<Actor>) -> Answer {
-    auth.ask_as(actor, move |s| s.end_device(actor.who.user, actor.who.device, "leaving")).await?;
+    let own = actor.who.device;
+    auth.end_as(actor, move |s| s.end_device(actor.who.user, own, "leaving"), move |who| who.device != own).await?;
     // It keeps its cookie until it says that its copy is gone.
     Ok(Json(json!({})).into_response())
 }
@@ -600,8 +626,9 @@ async fn wipe_device(State(auth): App, Extension(actor): Extension<Actor>, Json(
     end(&auth, actor, form.id, "wipe").await
 }
 
-async fn end(auth: &Auth, actor: Actor, device: Uuid, state: &'static str) -> Answer {
-    let found = device != actor.who.device && auth.ask_as(actor, move |s| s.end_device(actor.who.user, device, state)).await?;
+async fn end(auth: &Arc<Auth>, actor: Actor, device: Uuid, state: &'static str) -> Answer {
+    let end = move |s: &mut Book| s.end_device(actor.who.user, device, state);
+    let found = device != actor.who.device && auth.end_as(actor, end, move |who| who.device != device).await?;
     Ok(if found { Json(json!({})).into_response() } else { refuse(StatusCode::NOT_FOUND, "unknown") })
 }
 
@@ -617,7 +644,8 @@ async fn set_password(State(auth): App, Extension(actor): Extension<Actor>, Json
     let hash = hash_password(form.password).await?;
     // Nobody may be in the middle of signing in with the old one. Whoever has made us wait with it can do nothing any more.
     let mut failures = auth.failures.lock().await;
-    auth.ask_as(actor, move |s| s.set_password(actor.who, &hash)).await?;
+    let own = actor.who;
+    auth.end_as(actor, move |s| s.set_password(own, &hash), move |who| who.user != own.user || who.device == own.device).await?;
     failures.codes = Count::default();
     Ok(Json(json!({})).into_response())
 }

@@ -8,7 +8,7 @@ Festlegung für Konto, Geräte und Anmeldung. Gilt, bis hier etwas anderes steht
 2. Vault fragt nicht nach einer E-Mail-Adresse und verschickt keine E-Mails. 2FA-App und Passwortmanager zeigen als Namen „Vault“. Erst mit weiteren Nutzern braucht jeder eine Kennung; das Feld `users.email` bleibt bis dahin leer.
 3. Anmelden schützt die Verbindung zum Server. Auf jedem angemeldeten Gerät liegt eine lesbare Kopie aller Notizen; die schützt nur die Sperre des Geräts.
 4. Wer abgemeldet wird, verliert nichts: Lesen und Schreiben gehen weiter, gesendet wird nach dem nächsten Anmelden. Gelöscht wird eine Kopie nur auf ausdrücklichen Auftrag („Sperren und löschen“) oder beim Abmelden an diesem Gerät selbst. „Unbekannt“ oder „abgelaufen“ heißt nie löschen.
-5. Bisher gibt es genau einen Nutzer.
+5. Bisher gibt es genau einen Nutzer. Ihm gehören alle Vaults dieses Servers; das Konto liegt deshalb neben ihnen in `accounts.db`.
 
 ## Wann eine Anmeldung nötig ist
 
@@ -29,7 +29,7 @@ Ohne Anmeldung erreichbar sind nur die Dateien der Website (ohne Notizen), `/api
 
 Solange sich niemand anmelden kann, schreibt der Server beim Start `Einrichtungscode: …` in die Ausgabe, bei jedem Start einen neuen. Die Website nimmt ihn auch aus der Adresse (`/#setup=<Code>`) und entfernt ihn dort sofort. Schritte: Passwort, 2FA-App mit einem ersten Code, zehn Wiederherstellungscodes, auf Wunsch ein Passkey. Es gewinnt genau eine Einrichtung.
 
-**Passwort oder 2FA verloren:** mit einem Wiederherstellungscode statt des 2FA-Codes, mit einem Passkey, oder über den Server: eine leere Datei `anmeldung-zuruecksetzen` (auch `.txt`) neben `vault.db` anlegen und neu starten. Danach gibt es wieder einen Einrichtungscode. Passwort, 2FA, Wiederherstellungscodes und Passkeys sind weg, alle Geräte abgemeldet. Notizen, Geräteliste und Nutzer bleiben, also passt auch, was Geräte noch nicht gesendet haben. Wer in diesen Ordner schreiben kann, kann die Notizen ohnehin lesen.
+**Passwort oder 2FA verloren:** mit einem Wiederherstellungscode statt des 2FA-Codes, mit einem Passkey, oder über den Server: eine leere Datei `anmeldung-zuruecksetzen` (auch `.txt`) neben `accounts.db` anlegen und neu starten. Danach gibt es wieder einen Einrichtungscode. Passwort, 2FA, Wiederherstellungscodes und Passkeys sind weg, alle Geräte abgemeldet. Notizen, Geräteliste und Nutzer bleiben, also passt auch, was Geräte noch nicht gesendet haben. Wer in diesen Ordner schreiben kann, kann die Notizen ohnehin lesen.
 
 ## Regeln beim Anmelden
 
@@ -43,7 +43,7 @@ Solange sich niemand anmelden kann, schreibt der Server beim Start `Einrichtungs
 
 ## Geräte
 
-Ein Gerät ist ein Browser. Es bekommt ein Cookie `vault-<Ende der Vault-Kennung>` (mit HTTPS `__Host-…` und `Secure`; immer `HttpOnly`, `SameSite=Strict`). Die Datenbank kennt nur die Prüfsumme. Wer 90 Tage nicht da war, meldet sich neu an. Meldet sich ein abgemeldetes Gerät wieder an, bleibt es dasselbe Gerät.
+Ein Gerät ist ein Browser. Es bekommt ein Cookie `vault-<Ende der Server-Kennung>` (mit HTTPS `__Host-…` und `Secure`; immer `HttpOnly`, `SameSite=Strict`). Die Kennung steht in `accounts.db`; kam das Konto aus einer älteren Datenbank, ist sie die des ersten Vaults, damit alle angemeldet bleiben. Die Datenbank kennt nur die Prüfsumme. Wer 90 Tage nicht da war, meldet sich neu an. Meldet sich ein abgemeldetes Gerät wieder an, bleibt es dasselbe Gerät.
 
 | Zustand | Bedeutung |
 |---|---|
@@ -54,7 +54,7 @@ Ein Gerät ist ein Browser. Es bekommt ein Cookie `vault-<Ende der Vault-Kennung
 | `wipe` | muss seine Kopie löschen, sobald es wieder fragt |
 | `wiped` | hat das getan |
 
-Jede Änderung wirkt sofort: Offene Verbindungen des Geräts werden geschlossen, und was von ihm noch wartet, wird nicht mehr ausgeführt. Dafür prüft der Server Gerät und frische Anmeldung noch einmal zusammen mit der Änderung selbst (`ask_as`): Eine Anfrage kann beliebig lange unterwegs sein.
+Jede Änderung wirkt sofort: Offene Verbindungen des Geräts werden in allen Vaults geschlossen, und was von ihm noch wartet, wird nicht mehr ausgeführt. Dafür prüft der Server Gerät und frische Anmeldung noch einmal zusammen mit der Änderung selbst (`ask_as`): Eine Anfrage kann beliebig lange unterwegs sein.
 
 **Sperren und löschen** erreicht ein Gerät erst, wenn dort jemand Vault öffnet und es Verbindung hat. Bis dahin schützt nur seine Bildschirmsperre, und das sagt die Website. Das Gerät erkennt sich auch ohne Cookie an seiner Nummer. Diese Nummer ist kein Geheimnis und öffnet nichts.
 
@@ -65,8 +65,8 @@ Jede Änderung wirkt sofort: Offene Verbindungen des Geräts werden geschlossen,
 - Fenster (`dialog`) sperren nur die Seite von Vault, nicht den ganzen Browser-Tab (`lift` in `ui.ts` statt `showModal`). Sonst ließen sich die Kästchen nicht anklicken, die ein Passwortmanager in die Seite setzt.
 - Vor jedem Verbinden fragt die Website `GET /api/v1/session`, weil der Browser nicht verrät, warum ein WebSocket abgelehnt wurde. Keine Antwort heißt ohne Verbindung. Abgemeldet fragt sie alle 30 Sekunden und beim Zurückkehren, weil sich ein anderes Fenster angemeldet haben kann.
 - Gibt es schon Notizen, steht oben „Abgemeldet“ und „Anmelden“, und man kann weiterschreiben. Sonst erscheint gleich das Formular.
-- Die IndexedDB heißt `vault-<vault>-<Nutzer>`. Was ein Nutzer noch nicht gesendet hat, geht nie im Namen eines anderen hinaus. `vault-meta` enthält zusätzlich die Nummer des Geräts.
-- Abmelden löscht alle Notizen und Einstellungen dieses Browsers und warnt vorher, wenn etwas noch nicht gesendet ist, auch aus einem früheren Vault. Andere Fenster laden dabei neu. Geht die Antwort des Servers verloren, löscht der Browser beim nächsten Verbinden, denn `session` antwortet ihm bis dahin mit `wipe`.
+- Die IndexedDB heißt `vault-<vault>-<Nutzer>`. Was ein Nutzer noch nicht gesendet hat, geht nie im Namen eines anderen hinaus. Was vor dem Einschalten der Anmeldung geschrieben und nicht gesendet wurde, gehört niemandem; die Website bietet es als „früherer Vault“ an. `vault-meta` enthält zusätzlich die Nummer des Geräts.
+- Abmelden löscht alle Notizen und Einstellungen dieses Browsers und warnt vorher, wenn etwas noch nicht gesendet ist, auch in einem anderen oder früheren Vault. Andere Fenster laden dabei neu. Geht die Antwort des Servers verloren, löscht der Browser beim nächsten Verbinden, denn `session` antwortet ihm bis dahin mit `wipe`.
 - Lässt sich die Kopie nicht löschen, zeigt die Seite keine Notizen mehr, sagt das und versucht es beim nächsten Öffnen wieder. Der Server erfährt erst davon, wenn sie wirklich weg ist.
 - Solange die Wiederherstellungscodes zu sehen sind, verbindet sich die Seite nicht: Gehört der Browser noch zu einem früheren Vault, würde sie sonst neu laden, und die Codes wären weg.
 
@@ -76,7 +76,7 @@ Alles unter `/api/v1/`, JSON. POST nur mit passendem `Origin`. Fehler: `{"error"
 
 | Weg | Inhalt |
 |---|---|
-| `GET session?device=` | ohne Anmeldung `{"login":false}`, sonst `{"login":true,"state":"setup|out|in|wipe","device"}` |
+| `GET session?device=` | ohne Anmeldung `{"login":false,"vaults"}`, sonst `{"login":true,"state":"setup|out|in|wipe","device"}`, nur bei `in` auch mit `vaults` |
 | `POST wiped` | `{device}`: Kopie ist gelöscht (nach `wipe` oder `leaving`) |
 | `POST setup/begin` | `{setup}` → `{secret,uri,qr}` |
 | `POST setup` | `{setup,password,secret,code,name}` → `{device,recovery}` |

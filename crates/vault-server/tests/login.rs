@@ -110,8 +110,8 @@ fn code(secret: &str, step: i64) -> String {
 
 async fn empty_server() -> (Server, String) {
     let mut setup = None;
-    let server = serve(async |store| {
-        let auth = Auth::open(store, Origin::parse(ORIGIN).unwrap()).await.unwrap();
+    let server = serve(async |vaults| {
+        let auth = Auth::open(vaults, Origin::parse(ORIGIN).unwrap()).await.unwrap();
         setup = auth.setup_code.clone();
         Access::SignedIn(Arc::new(auth))
     })
@@ -132,11 +132,13 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
     let (server, mut owner, ..) = server_with_account().await;
     let id = Uuid::now_v7();
     let paths = [
-        ("GET", "/api/v1/trash".to_owned()),
-        ("GET", "/api/v1/revisions/1".into()),
-        ("GET", format!("/api/v1/docs/{id}/revisions")),
-        ("GET", "/api/v1/files/x.png".into()),
-        ("PUT", format!("/api/v1/uploads/{id}?path=x.png&size=2&at=0")),
+        ("GET", server.at("trash")),
+        ("GET", server.at("revisions/1")),
+        ("GET", server.at(&format!("docs/{id}/revisions"))),
+        ("GET", server.at("files/x.png")),
+        ("PUT", server.at(&format!("uploads/{id}?path=x.png&size=2&at=0"))),
+        ("POST", "/api/v1/vaults".into()),
+        ("POST", server.at("").trim_end_matches('/').into()),
         ("GET", "/api/v1/account".into()),
         ("POST", "/api/v1/logout".into()),
         ("POST", "/api/v1/account/devices/end".into()),
@@ -154,9 +156,17 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
     let open =
         ["session", "wiped", "setup/begin", "setup", "login", "login/passkey/begin", "login/passkey"].map(|p| format!("/api/v1/{p}"));
     for route in source.split(".route(\"").skip(1).map(|r| r.split('"').next().unwrap()) {
-        let form = |path: &str| path.split('?').next().unwrap().replace(&id.to_string(), "{id}").replace("revisions/1", "revisions/{rev}").replace("x.png", "{*path}");
+        let form = |path: &str| {
+            path.split('?')
+                .next()
+                .unwrap()
+                .replace(&id.to_string(), "{id}")
+                .replace("revisions/1", "revisions/{rev}")
+                .replace("x.png", "{*path}")
+                .replace(&server.vault.to_string(), "{vault}")
+        };
         let listed = paths.iter().any(|(_, p)| form(p) == route);
-        assert!(listed || route == "/api/v1/sync" || open.contains(&route.to_owned()), "{route} is not tested");
+        assert!(listed || route.ends_with("/sync") || open.contains(&route.to_owned()), "{route} is not tested");
     }
     let name = owner.cookie.split_once('=').unwrap().0.to_owned();
     for cookie in [String::new(), format!("{name}="), format!("{name}={}", "0".repeat(64)), "vault=1".into()] {
@@ -165,12 +175,15 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
             assert_eq!(stranger.request(method, path, "{}").await.0, 401, "{method} {path}");
         }
         assert!(stranger.socket().await.is_none());
-        assert_eq!(stranger.state().await, "out");
+        let named = Device::connect_to(server.port, &server.at("sync"), "localhost:1", ORIGIN, &stranger.cookie).await;
+        assert!(named.is_err());
+        let session = stranger.get("/api/v1/session").await.1;
+        assert_eq!((&session["state"], &session["vaults"]), (&json!("out"), &Value::Null), "not even which vaults there are");
         // The website itself has to open, or it could not show the login.
         assert_eq!(stranger.get("/").await.0, 200);
         assert_eq!(stranger.get("/api/v1/health").await.0, 200);
     }
-    assert_eq!(owner.get("/api/v1/trash").await, (200, json!([])));
+    assert_eq!(owner.get(&server.at("trash")).await, (200, json!([])));
     assert_eq!(owner.state().await, "in");
     assert!(owner.device().await.1["user"].is_string());
 }
@@ -191,8 +204,8 @@ async fn a_foreign_website_cannot_use_the_session() {
         assert!(head.contains(part), "{head}");
     }
     // With HTTPS the browser gives it to nobody else and never sends it without encryption.
-    let server = serve(async |store| {
-        Access::SignedIn(Arc::new(Auth::open(store, Origin::parse("https://notizen.example").unwrap()).await.unwrap()))
+    let server = serve(async |vaults| {
+        Access::SignedIn(Arc::new(Auth::open(vaults, Origin::parse("https://notizen.example").unwrap()).await.unwrap()))
     })
     .await;
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
@@ -350,8 +363,8 @@ async fn an_upload_that_was_begun_ends_with_the_session() {
     for _ in 0..2 {
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
         let head = format!(
-            "PUT /api/v1/uploads/{}?path=x.png&size=2&at=0 HTTP/1.1\r\nHost: localhost:1\r\nOrigin: {ORIGIN}\r\nCookie: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
-            Uuid::now_v7(),
+            "PUT {}?path=x.png&size=2&at=0 HTTP/1.1\r\nHost: localhost:1\r\nOrigin: {ORIGIN}\r\nCookie: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            server.at(&format!("uploads/{}", Uuid::now_v7())),
             owner.cookie
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -450,6 +463,38 @@ async fn a_new_password_ends_all_other_devices() {
     assert_eq!(other.sign_in("ein anderes Passwort", &code(&new, 1)).await.0, 200);
 }
 
+#[tokio::test]
+async fn a_device_that_is_signed_out_is_cut_off_in_every_vault() {
+    let (server, mut owner, secret, _) = server_with_account().await;
+    let (status, new) = owner.post("/api/v1/vaults", json!({ "name": "Wissen" })).await;
+    assert_eq!(status, 200, "{new}");
+    let second = format!("/api/v1/vaults/{}", new["id"].as_str().unwrap());
+    let names = owner.get("/api/v1/session").await.1["vaults"].as_array().unwrap().len();
+    assert_eq!(names, 2);
+    let mut lost = Browser::new(server.port);
+    lost.sign_in(PASSWORD, &code(&secret, 1)).await;
+    let mut windows = Vec::new();
+    for path in [server.at("sync"), format!("{second}/sync")] {
+        let mut window = Device::connect_to(server.port, &path, "localhost:1", ORIGIN, &lost.cookie).await.unwrap();
+        window.json(json!({ "t": "hello", "proto": 1 })).await;
+        assert_eq!(window.next().await.json()["t"], "welcome");
+        windows.push(window);
+    }
+    let account = owner.get("/api/v1/account").await.1;
+    let other = account["devices"].as_array().unwrap().iter().find(|d| d["own"] == false).unwrap().clone();
+    assert_eq!(other["online"], true);
+    assert_eq!(owner.post("/api/v1/account/devices/end", json!({ "id": other["id"] })).await.0, 200);
+    for (n, mut window) in windows.into_iter().enumerate() {
+        window.json(json!({ "t": "create", "id": Uuid::now_v7(), "path": "Gestohlen.md" })).await;
+        assert!(window.try_next().await.is_none(), "{n}");
+    }
+    let mut desk = Device::connect_to(server.port, &format!("{second}/sync"), "localhost:1", ORIGIN, &owner.cookie).await.unwrap();
+    desk.json(json!({ "t": "hello", "proto": 1 })).await;
+    assert_eq!(desk.next().await.json()["docs"], json!([]));
+    assert_eq!(lost.post("/api/v1/vaults", json!({ "name": "Mehr" })).await.0, 401);
+    assert_eq!(owner.get("/api/v1/account").await.1["devices"].as_array().unwrap().iter().filter(|d| d["online"] == true).count(), 1);
+}
+
 /// With the real program, because only then the database can be changed in between.
 #[tokio::test]
 async fn sessions_end_changes_need_a_fresh_login_and_the_folder_opens_the_way_back() {
@@ -460,7 +505,7 @@ async fn sessions_end_changes_need_a_fresh_login_and_the_folder_opens_the_way_ba
     fs::write(dir.path().join("notes/Tee.md"), "eins\n").unwrap();
     let args = ["--notes", "notes", "--origin", ORIGIN];
     let change = |sql: &str| {
-        let db = Connection::open(dir.path().join("state/vault.db")).unwrap();
+        let db = Connection::open(dir.path().join("state/accounts.db")).unwrap();
         db.execute_batch(sql).unwrap();
     };
     let (server, port, lines) = start_and_read(dir.path(), &args, 2);

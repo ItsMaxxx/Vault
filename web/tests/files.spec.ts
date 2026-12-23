@@ -60,7 +60,7 @@ test('pictures are shown everywhere, in the size that is written, and nothing is
 test('a picture has its room before it is loaded', async ({ page, server }) => {
   let release = () => {}
   const held = new Promise<void>(ok => { release = ok })
-  await page.route('**/api/v1/files/**', async r => { await held; await r.continue() })
+  await page.route('**/api/v1/vaults/*/files/**', async r => { await held; await r.continue() })
   await show(page, server, `![[${PICTURE}]]\n\nunten`)
   const below = page.locator('.cm-line', { hasText: 'unten' })
   await expect(picture(page)).toHaveCount(1)
@@ -251,7 +251,7 @@ test('a large file continues where the line broke', async ({ page, server }) => 
   test.slow()
   const sent: number[] = []
   let broken = false
-  await page.route('**/api/v1/uploads/**', async r => {
+  await page.route('**/api/v1/vaults/*/uploads/**', async r => {
     const at = Number(new URL(r.request().url()).searchParams.get('at'))
     sent.push(at)
     if (at && !broken) { broken = true; return r.abort() }
@@ -320,7 +320,7 @@ test('what an embed shows opens above it, and a picture can be added in the shee
 
 test('without a connection a picture is loaded as soon as there is one', async ({ page, server }) => {
   let down = true
-  await page.route('**/api/v1/files/**', r => down ? r.abort() : r.continue())
+  await page.route('**/api/v1/vaults/*/files/**', r => down ? r.abort() : r.continue())
   const line = await wire(page)
   await show(page, server, `![[${PICTURE}]]`)
   await expect(page.locator('.picture-message')).toContainText('nicht auf diesem Gerät')

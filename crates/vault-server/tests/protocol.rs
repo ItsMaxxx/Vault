@@ -178,9 +178,9 @@ async fn renaming_adapts_links_everywhere() {
     a.write("Zwei.md", "[[Tee]] [[Grüner Tee]] [x](Grüner%20Tee.md)").await;
     let answer = a.ask(json!({ "t": "rename", "id": tea, "path": "Tee.md" })).await;
     assert_eq!((&answer["links"], &answer["notes"]), (&json!(4), &json!(2)));
-    let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{list}/revisions")).await).unwrap();
+    let history: Value = serde_json::from_str(&get(&server, &server.at(&format!("docs/{list}/revisions"))).await).unwrap();
     assert_eq!((&history[1]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));
-    assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[1]["id"])).await, "Heute [[Tee]] 🍵");
+    assert_eq!(get(&server, &server.at(&format!("revisions/{}", history[1]["id"]))).await, "Heute [[Tee]] 🍵");
 
     assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
 }
@@ -295,22 +295,22 @@ async fn deleted_notes_and_old_texts_come_back() {
     let (mut a, mut b) = (server.device().await, server.device().await);
     let (id, note) = a.write("Tee.md", "alt").await;
     assert_eq!(a.ask(json!({ "t": "delete", "id": id })).await["t"], "gone");
-    let trash: Value = serde_json::from_str(&get(&server, "/api/v1/trash").await).unwrap();
+    let trash: Value = serde_json::from_str(&get(&server, &server.at("trash")).await).unwrap();
     assert_eq!((&trash[0]["id"], &trash[0]["path"]), (&json!(id), &json!("Tee.md")));
     assert_eq!(a.ask(json!({ "t": "restore", "id": id })).await["path"], "Tee.md");
-    assert_eq!(get(&server, "/api/v1/trash").await, "[]");
+    assert_eq!(get(&server, &server.at("trash")).await, "[]");
 
     a.send(PUSH, id, 2, &note.edit("neu")).await;
     a.next().await;
     b.rest().await;
-    let path = format!("/api/v1/docs/{id}/revisions");
+    let path = server.at(&format!("docs/{id}/revisions"));
     let history: Value = serde_json::from_str(&get(&server, &path).await).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 1);
     a.json(json!({ "t": "revert", "id": id, "rev": history[0]["id"], "re": 1 })).await;
     assert_eq!(a.next().await.frame(UPDATE), b.next().await.frame(UPDATE));
     assert_eq!(b.pull(id).await.1, "alt");
     let history: Value = serde_json::from_str(&get(&server, &path).await).unwrap();
-    assert_eq!(get(&server, &format!("/api/v1/revisions/{}", history[0]["id"])).await, "neu");
+    assert_eq!(get(&server, &server.at(&format!("revisions/{}", history[0]["id"]))).await, "neu");
 
     let (other, _) = a.create("Anders.md").await;
     let answer = a.ask(json!({ "t": "revert", "id": other, "rev": history[0]["id"] })).await;
@@ -325,7 +325,7 @@ async fn every_request_gets_its_number_back_exactly_once() {
     a.create("Kaffee.md").await;
     a.ask(json!({ "t": "delete", "id": id })).await;
     a.ask(json!({ "t": "restore", "id": id })).await;
-    let history: Value = serde_json::from_str(&get(&server, &format!("/api/v1/docs/{id}/revisions")).await).unwrap();
+    let history: Value = serde_json::from_str(&get(&server, &server.at(&format!("docs/{id}/revisions"))).await).unwrap();
     let rev = &history[0]["id"];
     b.rest().await;
     // Also when nothing changes: the note already has this name, this text, is there or is gone.
@@ -486,9 +486,10 @@ async fn foreign_websites_are_refused() {
         ("127.0.0.1.evil.example", 403, 403),
         ("", 403, 403),
     ] {
-        for path in ["/", "/api/v1/session", "/api/v1/trash"] {
-            assert_eq!(http(port, host, path).await.0, strict_status, "{host}");
-            assert_eq!(http(lan.port, host, path).await.0, lan_status, "{host}");
+        for path in ["/", "/api/v1/session", "trash"] {
+            let at = |server: &Server| if path == "trash" { server.at(path) } else { path.into() };
+            assert_eq!(http(port, host, &at(&strict)).await.0, strict_status, "{host}");
+            assert_eq!(http(lan.port, host, &at(&lan)).await.0, lan_status, "{host}");
         }
     }
     let own = format!("localhost:{port}");
@@ -522,7 +523,7 @@ async fn the_website_is_served_with_its_headers() {
         ("/../vault.db", 404, "no-cache"),
         ("/%2e%2e/vault.db", 404, "no-cache"),
         ("/..%5cvault.db", 404, "no-cache"),
-        ("/api/v1/revisions/1", 404, "no-store"),
+        (&server.at("revisions/1"), 404, "no-store"),
     ] {
         let (got, head, _) = http(server.port, "localhost", path).await;
         assert_eq!(got, status, "{path}");

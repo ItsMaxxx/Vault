@@ -1,17 +1,16 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, process, thread};
+use std::{env, fs, process};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
-use vault_server::attachments::Attachments;
+use vault_server::accounts::{self, Accounts};
 use vault_server::auth::{Auth, Origin};
-use vault_server::{folder::Folder, http, http::Access, store::Handle};
+use vault_server::{http, http::Access, store::Handle, vaults::Vaults};
 
-const USAGE: &str =
-    "vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] (--notes <Ordner> [--container] | --demo)";
+const USAGE: &str = "vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] [--vaults <Ordner>] (--notes <Ordner> [--container] | --demo)";
 
 /// Whoever can put this file beside the database gets a new setup code. Windows hides the ending.
 const RESET: [&str; 2] = ["anmeldung-zuruecksetzen", "anmeldung-zuruecksetzen.txt"];
@@ -45,19 +44,23 @@ struct Args {
     port: u16,
     /// Without a folder: the example notes.
     notes: Option<PathBuf>,
+    /// Where the folders of further vaults go. Otherwise into the one for `--state`.
+    vaults: Option<PathBuf>,
     container: bool,
     /// With an address of its own, Vault asks everybody to sign in.
     origin: Option<Origin>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
-    let (mut state, mut web, mut notes, mut origin, mut port, mut container, mut demo) = (None, None, None, None, 8080, false, false);
+    let (mut state, mut web, mut notes, mut vaults, mut origin) = (None, None, None, None, None);
+    let (mut port, mut container, mut demo) = (8080, false, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("Nach {arg} fehlt etwas."));
         match arg.as_str() {
             "--state" => state = Some(value()?.into()),
             "--web" => web = Some(value()?.into()),
             "--notes" => notes = Some(value()?.into()),
+            "--vaults" => vaults = Some(value()?.into()),
             "--port" => port = value()?.parse().context("--port braucht eine Zahl bis 65535.")?,
             "--origin" => origin = Some(Origin::parse(&value()?)?),
             "--container" => container = true,
@@ -65,10 +68,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
             _ => bail!("Unbekannt: {arg}"),
         }
     }
-    if demo == notes.is_some() || demo && container {
-        bail!("Entweder --notes <Ordner> oder --demo. --container geht nur mit --notes.")
+    if demo == notes.is_some() || demo && (container || vaults.is_some()) {
+        bail!("Entweder --notes <Ordner> oder --demo. --container und --vaults gehen nur mit --notes.")
     }
-    Ok(Args { state: state.context("--state fehlt.")?, web: web.context("--web fehlt.")?, port, notes, container, origin })
+    Ok(Args { state: state.context("--state fehlt.")?, web: web.context("--web fehlt.")?, port, notes, vaults, container, origin })
 }
 
 fn main() {
@@ -115,30 +118,30 @@ fn run(args: Args) -> Result<()> {
         }
         store.wait(move |s| s.delivered_examples(&names))?;
     }
+    // After the database of the first vault: the account may still lie in there.
+    let accounts = Accounts::open(&state.join(accounts::FILE))?;
     if args.origin.is_some() {
         for file in RESET.map(|name| state.join(name)).iter().filter(|file| file.exists()) {
             // First the file: it must not take away the login again at every start.
             fs::remove_file(file).with_context(|| format!("Diese Datei lässt sich nicht löschen: {}", file.display()))?;
-            store.wait(|s| s.reset_login())?;
+            accounts.wait(|a| a.reset_login())?;
             println!("Die Anmeldung wurde zurückgesetzt. Die Notizen sind unverändert.");
         }
-    } else if demo && !store.wait(|s| s.needs_setup())? {
+    } else if demo && !accounts.wait(|a| a.needs_setup())? {
         // Without --origin the whole network may read and change them.
         bail!("Diese Beispielnotizen haben eine Anmeldung. Sie lassen sich nur mit --origin öffnen.")
     }
-    if let Some(folder) = Attachments::configured_folder(&notes) {
-        store.wait(move |s| {
-            s.set_attachment_folder(folder);
-            Ok(())
-        })?;
+    let folders = args.vaults.unwrap_or_else(|| state.join("vaults"));
+    if std::path::absolute(&folders)?.starts_with(std::path::absolute(&notes)?) {
+        bail!("Der Ordner für --vaults darf nicht im Notizordner liegen: Die Notizen aller Vaults stünden dann auch im ersten.")
     }
-    let folder = Folder::open(&notes, Box::new(store.clone())).context("Der Notizordner lässt sich nicht lesen")?;
-    let attachments = Attachments::new(notes, store.clone(), folder.placing());
-    let (stop_folder, stopped) = mpsc::channel();
+    let vaults = Vaults::new(accounts, &state, folders, demo);
+    vaults.open_first(store, notes, if demo { "Beispielnotizen" } else { "Notizen" })?;
+    vaults.open_others()?;
 
     let runtime = tokio::runtime::Runtime::new()?;
     let access = match args.origin {
-        Some(origin) => Access::SignedIn(Arc::new(runtime.block_on(Auth::open(store.clone(), origin))?)),
+        Some(origin) => Access::SignedIn(Arc::new(runtime.block_on(Auth::open(vaults.clone(), origin))?)),
         None if demo => Access::Network,
         None => Access::Computer,
     };
@@ -154,17 +157,15 @@ fn run(args: Args) -> Result<()> {
         println!("Anmeldung: {}", auth.origin.text);
     }
 
-    let folder = thread::spawn(move || folder.run(stopped));
     runtime.block_on(async {
         tokio::select! {
-            ended = http::serve(listener, store, attachments, &args.web, access) => ended,
+            ended = http::serve(listener, vaults.clone(), &args.web, access) => ended,
             _ = stop_signal() => Ok(()),
         }
     })?;
-    // Devices are cut off first, so that the last round of the folder sees everything they were told is saved.
+    // Devices are cut off first, so that the last round of the folders sees everything they were told is saved.
     runtime.shutdown_timeout(Duration::from_secs(1));
-    drop(stop_folder);
-    let _ = folder.join();
+    vaults.stop();
     Ok(())
 }
 
@@ -210,6 +211,7 @@ mod tests {
             "--state s --web w --demo",
             "--state s --web w --notes n --port 0",
             "--state s --web w --notes n --container",
+            "--state s --web w --notes n --vaults v",
             "--state s --web w --demo --origin http://localhost:1",
             "--state s --web w --notes n --container --origin https://a.example",
         ] {
@@ -219,6 +221,7 @@ mod tests {
             "--state s --web w",
             "--state s --web w --demo --notes n",
             "--state s --web w --demo --container",
+            "--state s --web w --demo --vaults v",
             "--state s --notes n",
             "--state s --web w --demo --port x",
             "--state s --web w --demo --prot 1",

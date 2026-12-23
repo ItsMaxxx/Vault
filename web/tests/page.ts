@@ -63,7 +63,7 @@ export async function wire(page: Page) {
     async cut() { line.connected = false; await line.socket?.close(); await expect(status(page)).toContainText('Keine Verbindung') },
     async join() { line.connected = true; await wake(page) }
   }
-  await page.routeWebSocket(/\/api\/v1\/sync/, async ws => {
+  await page.routeWebSocket(/\/api\/v1\/vaults\/[^/]+\/sync$/, async ws => {
     if (!line.connected) return ws.close()
     line.socket = ws
     const server = ws.connectToServer()

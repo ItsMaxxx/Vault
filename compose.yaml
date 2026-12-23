@@ -2,11 +2,14 @@
 services:
   vault:
     build: .
+    command: [--vaults, /vaults]
     ports:
       # Ohne --origin gibt es keine Anmeldung: nur dieser Computer darf hinein.
       - 127.0.0.1:8421:8080
     volumes:
       - ${VAULT_NOTES:?Der Ordner mit den Notizen fehlt}:/notes
+      # Hier bekommt jeder weitere Vault seinen Ordner.
+      - ${VAULT_VAULTS:-./daten/vaults}:/vaults
       # Nie ein Windows-Ordner: Darin kann die Datenbank kaputtgehen.
       - state:/state
     restart: unless-stopped

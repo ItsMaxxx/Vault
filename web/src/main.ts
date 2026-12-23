@@ -15,11 +15,14 @@ import { byTitle } from './search'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
-import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
+import { create, leftovers, named, Note, notes, onNames, onVault, onVaults, ready, request, start, startAgain, sync, textOf, unsentCount } from './sync'
 import { $, askName, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
 import { lookForUpdate } from './update'
+import { elsewhere, lookElsewhere } from './others'
+import { place } from './place'
+import { vaultName } from './vaults'
 import './viewer'
 
 const modeSelect = $<HTMLSelectElement>('mode')
@@ -41,10 +44,10 @@ async function ask(...what: Parameters<typeof request>) {
 const countLater = EditorView.updateListener.of(u => { if (u.docChanged || u.selectionSet) wordsLater() })
 let page: { view: EditorView; note: Note } | undefined
 let openedIn = 0
-const current = () => notes.get(location.hash.slice(1).split(':')[0])
+const current = () => notes.get(place().note)
 function goal(): string | number | undefined {
   try {
-    const to = decodeURIComponent(/:(.*)/.exec(location.hash)?.[1] ?? '')
+    const to = decodeURIComponent(place().goal)
     return to[0] === '#' ? to.slice(1) : /^\d+$/.test(to) ? Number(to) : undefined
   } catch {}
 }
@@ -121,8 +124,8 @@ history.scrollRestoration = 'manual'
 function showPage(rebuild = false) {
   const note = current()
   sync.open = note?.id ?? ''
-  document.title = note ? `${baseName(note.path)} – Vault` : 'Vault'
-  $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
+  document.title = [note && baseName(note.path), vaultName() || 'Vault'].filter(Boolean).join(' – ')
+  $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', [vaultName(), folderOf(note.path)].filter(Boolean).join(' · '))] : [vaultName() || 'Vault'])
   $('tools').hidden = !note
   $('attach').hidden = $('properties').hidden = !note?.loaded || isBase(note.path)
   if (page && page.note === note && !rebuild) {
@@ -135,7 +138,7 @@ function showPage(rebuild = false) {
   $('editor').replaceChildren()
   if (!note?.loaded) {
     pageShown(undefined)
-    $('editor').append(el('p', 'muted', !location.hash ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
+    $('editor').append(el('p', 'muted', !place().note ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
       : note || !ready() ? sync.state === 'signedout' ? 'Wird geladen, sobald du angemeldet bist …' : sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
   }
@@ -157,7 +160,10 @@ function showPage(rebuild = false) {
 }
 modeSelect.value = storage(() => localStorage.getItem('mode')) ?? 'auto'
 modeSelect.onchange = () => { storage(() => localStorage.setItem('mode', modeSelect.value)); showPage(true) }
-addEventListener('hashchange', () => { document.body.classList.toggle('list', !location.hash); showPage() })
+addEventListener('hashchange', () => {
+  // Also the back button, or a link that somebody has pasted.
+  if (ready() && named() && named() !== sync.vault) return void startAgain()
+  document.body.classList.toggle('list', !place().note); showPage() })
 // A short note is a small target. Below it there is nothing else to tap.
 $('editor').onclick = e => { if (page && e.target === $('editor') && !isBase(page.note.path)) focusText(page.view, true) }
 
@@ -215,6 +221,7 @@ attachButton($('attach'), () => page?.view)
 attachButton($('sheet-attach'), () => sheetOpen?.view)
 $('properties').onclick = () => { if (page) askProperty($('properties'), page.view) }
 
+onVaults.add(() => showPage())
 onNames.add(() => {
   showList()
   showPage()
@@ -261,7 +268,7 @@ async function restore(id: string) {
 
 async function get(url: string): Promise<Response | undefined> {
   if (!online()) return
-  const r = await fetch(`/api/v1/${url}`).catch(() => undefined)
+  const r = await fetch(`/api/v1/vaults/${sync.vault}/${url}`).catch(() => undefined)
   if (r?.status === 401) return void explain('signedout')
   if (!r?.ok) return void explain(r ? 'unknown' : 'offline')
   return r
@@ -330,9 +337,13 @@ function showStatus() {
     storing ? 'Speichert …' : '',
     local,
     attached ? `${count(attached, 'Anhang', 'Anhänge')} nur auf diesem Gerät` : '',
+    ...sync.vaults.filter(v => elsewhere.has(v.id)).map(v => {
+      const { notes, files } = elsewhere.get(v.id)!
+      return `„${v.name}“: ${count(notes + files, 'Änderung', 'Änderungen')} nur auf diesem Gerät`
+    }),
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
     sync.state === 'online' && !missing && keepsAll() && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
-    sync.state === 'online' && !storing && !unsent && !attached && !missing && !bad ? 'Alles auf dem Server' : '',
+    sync.state === 'online' && !storing && !unsent && !attached && !missing && !bad && !elsewhere.size ? 'Alles auf dem Server' : '',
     sync.problems.length ? count(sync.problems.length, 'Hinweis zum Ordner', 'Hinweise zum Ordner') : '',
     import.meta.env.MODE === 'test' ? `geöffnet in ${openedIn} ms` : ''
   ].filter(Boolean).join(' · ')
@@ -347,6 +358,13 @@ sync.onStatus = () => {
   if (shownState !== sync.state) { shownState = sync.state; showPage(); followLogin() }
 }
 setInterval(showStatus, 1000)
+// Something new can only come from another window, and that one sends it itself unless it is closed.
+let looked = 0
+setInterval(() => {
+  if (!elsewhere.size && Date.now() - looked < 60_000) return
+  looked = Date.now()
+  void lookElsewhere()
+}, 5000)
 
 sync.onSignin = name => toast(`Neu angemeldet: ${name}. Warst du das nicht? Dann ändere unter „Konto“ sofort dein Passwort.`)
 $('signin').onclick = signIn
@@ -358,6 +376,7 @@ status.onclick = () => {
     ...sync.state === 'signedout' ? [el('p', '', 'Du kannst weiterlesen und weiterschreiben. Gesendet und geholt wird wieder, sobald du dich anmeldest.')] : [],
     ...sync.state === 'reset' ? [el('p', '', 'Auf dem Server liegt ein älterer Stand als auf diesem Gerät. Hier wird nichts verworfen, aber auch nichts mehr gesendet oder geholt.')] : [],
     ...refused.map(n => el('p', '', `Zu groß oder beschädigt, wird nicht gesendet: ${stem(n.path)}`)),
+    ...elsewhere.size ? [el('p', '', 'Änderungen in einem anderen Vault werden gesendet, sobald es eine Verbindung gibt. Anhänge und was der Server nicht annimmt, brauchen dich dort: Öffne dafür den Vault.')] : [],
     ...attachmentInfo(),
     ...sync.problems.length ? [el('h2', '', 'Hinweise zum Ordner'), ...sync.problems.map(p => el('p', '', p))] : [],
     ...old.flatMap(o => [
@@ -409,9 +428,17 @@ function attachmentInfo(): HTMLElement[] {
   ]
 }
 
-document.body.classList.toggle('list', !location.hash)
+document.body.classList.toggle('list', !place().note)
 showPage()
-start().then(async () => { old = await leftovers(); oldFiles = await leftFiles(); showStatus() })
-  .catch(error => { console.error(error); sync.broken = true; showStatus() })
+/** Which vaults there still are is known for certain only once the server has said it. */
+async function lookBack() {
+  if (!ready()) return
+  await lookElsewhere()
+  old = await leftovers()
+  oldFiles = await leftFiles()
+  showStatus()
+}
+for (const known of [onVault, onVaults]) known.add(() => { lookBack().catch(console.warn) })
+start().catch(error => { console.error(error); sync.broken = true; showStatus() })
 
 if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded } })

@@ -12,6 +12,7 @@
 </head>
 <body>
 <nav id="list" aria-label="Notizen">
+  <button id="vault-open" class="plain" title="Vault wechseln, anlegen oder umbenennen" aria-haspopup="dialog" hidden><span class="dot"></span><span id="vault-name"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
   <div class="bar">
     <input id="filter" type="search" placeholder="Suchen" aria-label="Notizen und Text suchen" autocomplete="off" enterkeyhint="search">
     <button id="new">Neu</button>
@@ -62,7 +63,7 @@
   <form method="dialog">
     <div class="bar"><strong id="name-title"></strong><button id="name-close" type="button">Abbrechen</button></div>
     <label>Name<input id="name-input" required maxlength="190" autocomplete="off"></label>
-    <p class="muted">Mit „Ordner/“ davor liegt die Notiz in einem Ordner.</p>
+    <p id="name-hint" class="muted"></p>
     <p id="name-problem" class="error" role="alert" hidden></p>
     <button id="name-ok" class="main" value="ok"></button>
   </form>

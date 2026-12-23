@@ -15,14 +15,18 @@ Festlegung für den Server, den Markdown-Ordner und die Website. Gilt, bis hier 
 ```
 crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds. Ohne Ein-/Ausgabe.
 crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenführen
-                       store.rs   Datenbank und alle Regeln; läuft in genau einem Thread
-                       store/accounts.rs  Konten, Geräte, wer was geschrieben hat
+                       store.rs   Datenbank eines Vaults und alle Regeln; läuft in genau einem Thread
+                       store/authorship.rs  wer was geschrieben hat
+                       vaults.rs  alle Vaults dieses Servers: öffnen, anlegen, umbenennen, finden
+                       accounts.rs  Konten, Geräte und die Liste der Vaults, in einer eigenen Datenbank
                        http.rs    Website ausliefern, WebSocket, Verlauf, wer überhaupt hineindarf
                        auth.rs    Anmeldung, siehe anmeldung.md
                        folder.rs  Markdown-Ordner; kennt die Datenbank nur über den Trait FolderStore
                        attachments.rs  Anhänge herausgeben und neue ablegen
 web/                   Website; darin src/
                        sync.ts       Abgleich und Speicherung im Browser
+                       vaults.ts     Vault wechseln, anlegen, umbenennen; place.ts liest die Adresse,
+                                     own.ts Einstellungen je Vault, others.ts sendet, was in anderen Vaults wartet
                        links.ts      findet Links, nach denselben Regeln wie vault-md
                        markdown.ts   Grammatik: Markdown mit den Zusätzen von Obsidian
                        preview.ts    zeigt Links, Tabellen, Checkboxen und Formeln statt ihres Textes
@@ -45,7 +49,48 @@ web/                   Website; darin src/
                                      library.ts die Notizen und Anhänge, wie eine Base sie sieht, base-view.ts die Anzeige
 ```
 
-Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die Datenbank liegt immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
+Daten zur Laufzeit:
+
+```
+<notes>/                 Notizen des ersten Vaults
+<vaults>/<Name>/         Notizen jedes weiteren Vaults, ohne `--vaults` in <state>/vaults/<Name>/
+<state>/vault.db         Datenbank des ersten Vaults
+<state>/vaults-db/<id>.db  Datenbank jedes weiteren Vaults
+<state>/accounts.db      Konto, Geräte und die Liste der Vaults
+```
+
+Ins Backup gehört alles davon. Ohne `accounts.db` kennt der Server nur noch den ersten Vault, und die Anmeldung ist weg. Die Datenbanken liegen immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
+
+## Mehrere Vaults
+
+Ein Server kann mehrere Vaults haben, zum Beispiel einen für private Notizen und einen für eine Wissensdatenbank. Jeder hat einen eigenen Ordner, eine eigene Datenbank und eigene Threads; nichts führt von einem in den anderen. Suche, Links, Tags, Bases, Papierkorb und Verlauf gelten immer nur für den geöffneten. Konto und Geräte gelten für alle zusammen.
+
+**Server**
+
+- Der erste Vault ist der von `--notes` oder `--demo`. Weitere legt die Website an. Sie haben eine feste Kennung (UUID) und eine Nummer, von der die Farbe abhängt.
+- **Anlegen:** Der Name wird auch der Name des Ordners. Gibt es in `<vaults>` schon einen Ordner mit diesem Namen, der zu keinem Vault gehört, übernimmt der neue Vault ihn mit allem, was darin ist. So kommt ein vorhandener Ordner hinein. Gehört er schon zu einem, heißt der neue Ordner `Name 2`.
+- **Umbenennen** ändert nur die Anzeige, nie den Ordner. Zwei Vaults dürfen nicht gleich heißen. Höchstens 60 Zeichen und 50 Vaults.
+- `Vaults::find` ist der einzige Weg von außen zu einem Vault. Solange es nur einen Nutzer gibt, gehören ihm alle. Später wird genau dort geprüft, wer Mitglied ist; wer es nicht ist, bekommt dieselbe Antwort wie bei einem Vault, den es nicht gibt (404 `unknown_vault`).
+- Ein abgemeldetes Gerät verliert die Verbindung in allen Vaults.
+- `<vaults>` darf nicht im Ordner von `--notes` liegen, sonst stünden alle Notizen auch im ersten Vault.
+- Löschen lässt sich ein Vault noch nicht.
+
+| Weg | Inhalt |
+|---|---|
+| `POST /api/v1/vaults` | `{name}` → `{id}` |
+| `POST /api/v1/vaults/{vault}` | `{name}`: umbenennen |
+| `/api/v1/vaults/{vault}/…` | alles, was zu einem Vault gehört, siehe „Abgleich“ |
+
+Fehler: `name_invalid`, `name_taken`, `too_many`. Nach jeder Änderung bekommen alle Fenster `{"t":"vaults","list":[{"id","name","number"}]}`; die Liste steht auch in `session`.
+
+**Website**
+
+- Ein Fenster zeigt genau einen Vault. Wechseln heißt immer: Die Seite lädt neu. So kann im Speicher nichts von einem in den anderen geraten.
+- Die Adresse nennt den Vault: `#<Vault>/<Notiz>:<Stelle>`. Eine Adresse ohne Vault stammt aus der Zeit davor und meint den ersten. Ohne Adresse öffnet sich der zuletzt benutzte.
+- Ab dem zweiten Vault steht sein Name neben dem Titel, und oben ist eine Linie in seiner Farbe.
+- Jeder Vault hat auf dem Gerät eigene Datenbanken und eigene Einstellungen: zuletzt geöffnete Notizen, Arten von Eigenschaften, „Alle Anhänge behalten“. Ein Vault kommt erst auf das Gerät, wenn er dort zum ersten Mal geöffnet wird. Ohne Verbindung lässt sich deshalb nur zu einem wechseln, der schon einmal offen war, und nur mit HTTPS oder `localhost`, weil die Seite dabei neu lädt.
+- **Was in einem anderen Vault wartet,** geht nicht vergessen. Text und neue Notizen sendet `others.ts` über eine eigene Verbindung, ohne dass jemand den Vault öffnet. Es ändert auf dem Gerät nur, was der Server bestätigt hat. Anhänge und was der Server nicht annimmt, warten, bis der Vault geöffnet wird; die Anzeige oben und die Liste der Vaults sagen das, und das Abmelden warnt davor.
+- Kennt der Server den Vault aus der Adresse nicht, öffnet sich der erste. Was auf dem Gerät zu einem Vault gehört, den der Server nicht mehr kennt, bietet die Website als „früherer Vault“ zum Herunterladen an.
 
 ## Datei und Text
 
@@ -63,6 +108,8 @@ Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die D
 
 SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zweiter Server auf derselben Datenbank startet nicht.
 
+Jeder Vault hat eine eigene Datenbank mit diesem Aufbau:
+
 - `meta(key, value)`: `schema`, `vault` (UUID, neu bei neuer Datenbank), `seq`, `demo` (ob sie Beispielnotizen enthält; der Server startet nur in derselben Art wieder).
 - `docs`: `id` (UUIDv7, 16 Byte), `path`, `path_key` (eindeutig unter nicht gelöschten), `bom`, `crlf`, `state` (ganzer Yjs-Zustand), `seq`, `created_at`, `edited_at`, `deleted_at`, `unsaved_since` (seit wann eine Änderung noch in keiner Fassung steht),
   `created_at` und `edited_at` kommen beim Einlesen einer neuen Datei von der Datei selbst. Ist sie jünger als ihre letzte Änderung (eine Kopie), gilt diese für beides.
@@ -70,9 +117,11 @@ SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zw
   `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang).
 - `revisions(id, doc_id, created_at, kind, path, text)`: Verlauf als Klartext.
 - `kept(name, doc_id, path, hash, state)`: ersetzte Dateien, in die noch jemand schreiben könnte (siehe „Aufheben“).
-- `users`, `recovery_codes`, `passkeys`, `devices`, `authorship`: siehe [anmeldung.md](anmeldung.md).
+- `authorship`: siehe [anmeldung.md](anmeldung.md).
 
-Ändert sich der Aufbau (`schema`, jetzt 2), stellt der Server eine ältere Datenbank beim Start um. Vorher legt er eine Kopie `vault-schema-<alt>.db` daneben. Ein älterer Server öffnet die neue nicht mehr.
+In `accounts.db` stehen `users`, `recovery_codes`, `passkeys`, `devices` (siehe [anmeldung.md](anmeldung.md)) und `vaults(number, id, name, folder)`.
+
+Ändert sich der Aufbau (`schema`, jetzt 3), stellt der Server eine ältere Datenbank beim Start um. Vorher legt er eine Kopie `vault-schema-<alt>.db` daneben. Beim Schritt von 2 auf 3 zieht das Konto nach `accounts.db` um; angemeldete Geräte bleiben angemeldet. Ein älterer Server öffnet die neue nicht mehr.
 
 `seq` ist ein Zähler für die ganze Datenbank. Jede wirksame Änderung an einer Notiz (Text, Pfad, Löschen, Wiederherstellen) erhöht ihn, und die Notiz bekommt den neuen Wert.
 
@@ -84,7 +133,7 @@ Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederh
 
 ## Abgleich
 
-Ein WebSocket pro Fenster: `/api/v1/sync`, Unterprotokoll `vault-sync.v1`. Steuerung als JSON-Text, Notizinhalte binär. Jede Verbindung bekommt alle Notizen; Rechte könnten später genau an dieser Stelle filtern.
+Ein WebSocket pro Fenster: `/api/v1/vaults/{vault}/sync`, Unterprotokoll `vault-sync.v1`. Steuerung als JSON-Text, Notizinhalte binär. Jede Verbindung bekommt alle Notizen ihres Vaults. `/api/v1/sync` führt zum ersten Vault, damit auch eine Website von früher noch sendet, was sie hat.
 
 Binär: `Art (1 Byte) | Notiz-ID (16) | Zahl (8, big endian) | Nutzlast`
 
@@ -139,20 +188,22 @@ Regeln des Servers:
 - PUSH auf eine unbekannte ID: `refused` mit `unknown`. Das Gerät sendet `create` und danach den ganzen Zustand.
 - Läuft die Warteschlange einer Verbindung voll, wird sie geschlossen.
 
-HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
+- `{"t":"vaults","list"}`: siehe „Mehrere Vaults“.
 
-- `GET /api/v1/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
-- `GET /api/v1/revisions/{rev}`: der Text, sonst 404
-- `GET /api/v1/trash`: `[{"id","path","at"}]`
-- `GET /api/v1/files/{Pfad}` und `PUT /api/v1/uploads/{id}`: siehe „Anhänge“
-- `GET /api/v1/health`: 200, wenn die Datenbank antwortet, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
+HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api/v1/vaults/{vault}`:
+
+- `GET …/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
+- `GET …/revisions/{rev}`: der Text, sonst 404
+- `GET …/trash`: `[{"id","path","at"}]`
+- `GET …/files/{Pfad}` und `PUT …/uploads/{id}`: siehe „Anhänge“
+- `GET /api/v1/health`: 200, wenn alle Datenbanken antworten, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
 - `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.
 - Antworten unter `/api/` darf der Browser nie behalten (`no-store`).
 - sonst die Website, Unbekanntes ergibt 404. Dateien unter `/assets/` darf der Browser für immer behalten, alles andere fragt er jedes Mal neu an. Die Dateien der Website gehen mit gzip hinaus, wenn der Browser das kann.
 
 ## Gerät
 
-IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew, created, edited}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde und welche Nummer dieses Gerät hat.
+IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew, created, edited}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` stehen nur der zuletzt benutzte Vault, die Liste der Vaults und die Nummer dieses Geräts.
 
 Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Einträge, noch keine Yjs-Dokumente). Danach zählt für das Fenster nur, was es selbst im Speicher hat; andere Fenster teilen sich mit ihm die IndexedDB, aber nicht den Speicher.
 
@@ -182,7 +233,7 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 
 **Editor.** Änderungen werden auf ganze Zeichen erweitert, bevor sie das Yjs-Dokument erreichen. Tauscht die Tastatur ein Emoji gegen ein ähnliches, meldet CodeMirror nur die halbe Änderung, und Yjs macht daraus zwei Ersatzzeichen. Die Schnittstelle `EditContext` bleibt abgeschaltet: Mit ihr verdoppelt Chrome unter Android Buchstaben, wenn sich die Notiz während eines Wortes anderswo ändert. Ohne sie geschieht das noch, wenn die Änderung dieselbe Zeile trifft. Deshalb zeigt ein Editor Änderungen von woanders in der Zeile, in der gerade ein Wort entsteht, erst nach dem Wort; ebenso kurz alle, solange CodeMirror den letzten Buchstaben oder Enter noch nicht gelesen hat. Das betrifft nur die Anzeige dieses einen Editors: Yjs-Dokument, IndexedDB und Server haben sie sofort, eigene Änderungen gehen sofort hinaus und werden auf den Stand mit dem Zurückgehaltenen umgerechnet. Bleibt ein Wort lange offen, zeigt seine Zeile so lange den alten Stand. Unter Android lässt CodeMirror die Schreibmarke des Browsers nach jeder Bewegung eine Sekunde lang in Ruhe; wer in dieser Zeit tippt und damit die Zeile neu zeichnet, schriebe an falscher Stelle weiter. Deshalb setzt Vault sie nach jeder Änderung sofort, und auch wenn ein Knopf oder eine Taste etwas auswählt (`keepCursor`). Der Editor eines Abschnitts beginnt mit der Schreibmarke an dessen Ende, nie im verborgenen Teil. Brauchen Embeds sehr großer Notizen zu lange, kommen die übrigen etwas später, damit die Seite nicht einfriert.
 
-**Bedienung.** Es gibt nur ein Blatt. Ein Embed in einem Blatt ersetzt dessen Inhalt, „Fertig“ führt zurück zum äußeren. Liste, Blatt und Dialoge haben je einen Eintrag im Verlauf des Browsers: Die Zurück-Taste schließt zuerst sie und führt dann zur vorigen Notiz an die Stelle, an der man war. Die Adresse nennt die Notiz und, wenn ein Link dorthin führte, die Stelle darin (`#<id>:#Überschrift`), deshalb führt Zurück auch nach einem Sprung in derselben Notiz an den alten Ort. Diese Stellen merkt sich der Tab (`sessionStorage`), die Wahl für Embeds der Browser (`localStorage`). Was man gerade liest, bleibt stehen, wenn darüber etwas höher oder niedriger wird, egal wo die Schreibmarke ist. Darum kümmert sich CodeMirror, auch dort, wo es das von sich aus nicht tut (`keepPlace`).
+**Bedienung.** Es gibt nur ein Blatt. Ein Embed in einem Blatt ersetzt dessen Inhalt, „Fertig“ führt zurück zum äußeren. Liste, Blatt und Dialoge haben je einen Eintrag im Verlauf des Browsers: Die Zurück-Taste schließt zuerst sie und führt dann zur vorigen Notiz an die Stelle, an der man war. Die Adresse nennt die Notiz und, wenn ein Link dorthin führte, die Stelle darin (`#<Vault>/<Notiz>:#Überschrift`), deshalb führt Zurück auch nach einem Sprung in derselben Notiz an den alten Ort. Diese Stellen merkt sich der Tab (`sessionStorage`), die Wahl für Embeds der Browser (`localStorage`). Was man gerade liest, bleibt stehen, wenn darüber etwas höher oder niedriger wird, egal wo die Schreibmarke ist. Darum kümmert sich CodeMirror, auch dort, wo es das von sich aus nicht tut (`keepPlace`).
 
 **Lesen.** Der Editor zeigt eine Notiz so, wie sie gemeint ist: Zeichen wie `**` und `[[` sind ausgeblendet, Tabellen, Checkboxen und Formeln gezeichnet. Wo die Schreibmarke steht, erscheint der Text selbst. Das ändert nie etwas an der Notiz; nur ein Klick auf eine Checkbox tauscht das eine Zeichen in der Klammer. Während die Maustaste gedrückt ist, bleibt die Anzeige, wie sie ist, sonst rutschte der Text unter dem Zeiger weg. Gezeichnet wird nur mit Elementen und Text, nie als HTML aus der Notiz; von HTML-Tags wirken `<br>` und einfache wie `<u>`. Formeln zeichnet MathJax, das erst mit der ersten Formel geladen wird und auch ohne Verbindung da ist. Eigene Befehle (`\newcommand`, `\def`) gelten in der ganzen Notiz und nur dort. Links in Formeln werden entfernt, und eine Formel, die sich zu riesiger Größe entfaltet, wird abgelehnt.
 
@@ -252,9 +303,9 @@ Anhänge sind alle Dateien im Ordner außer Notizen, versteckten Dateien, Punkto
 - Neue Anhänge kommen in den Ordner, der in `.obsidian/app.json` steht (`attachmentFolderPath`), sonst nach `Anhänge`. Beginnt er mit `./`, liegt er neben der Notiz.
 - Ein neuer Name ist im ganzen Vault eindeutig, sonst könnte ein kurzer Link die falsche Datei meinen. Ist er vergeben, bekommt die Datei den Zusatz ` 1`. Liegt unter dem Namen schon derselbe Inhalt, gilt diese Datei; so schadet es nicht, wenn etwas zweimal gesendet wird.
 
-`GET /api/v1/files/{Pfad}` liefert den Inhalt, auch Teile (`Range`).
+`GET /api/v1/vaults/{vault}/files/{Pfad}` liefert den Inhalt, auch Teile (`Range`).
 
-`PUT /api/v1/uploads/{id}?path=&size=&at=` nimmt ein Stück ab der Stelle `at`, höchstens 4 MiB, zusammen höchstens 100 MiB. `id` ist eine UUID, die das Gerät wählt. Antwort ist `{"have":n}` (dort geht es weiter, auch wenn `at` nicht passte) oder, wenn alles da ist, der Eintrag der Liste, vielleicht mit anderem Pfad. Stücke liegen in `<notes>/.vault/uploads` und werden nach 7 Tagen ohne Fortschritt weggeräumt. Die Datei erscheint erst vollständig unter ihrem Namen.
+`PUT /api/v1/vaults/{vault}/uploads/{id}?path=&size=&at=` nimmt ein Stück ab der Stelle `at`, höchstens 4 MiB, zusammen höchstens 100 MiB. `id` ist eine UUID, die das Gerät wählt. Antwort ist `{"have":n}` (dort geht es weiter, auch wenn `at` nicht passte) oder, wenn alles da ist, der Eintrag der Liste, vielleicht mit anderem Pfad. Stücke liegen in `<notes>/.vault/uploads` und werden nach 7 Tagen ohne Fortschritt weggeräumt. Die Datei erscheint erst vollständig unter ihrem Namen.
 
 Auf dem Gerät gehört zu jeder Datenbank mit Notizen eine zweite, `files-…`: `kept {path, v, blob, at}` (Inhalte), `waiting` (noch nicht auf dem Server) und `meta` (Liste und Ordner, für die Arbeit ohne Netz).
 
@@ -315,7 +366,9 @@ Immer:
 
 ## Starten
 
-`vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] (--notes <Ordner> [--container] | --demo)`
+`vault-server --state <Ordner> --web <Ordner> [--port <n>] [--origin <Adresse>] [--vaults <Ordner>] (--notes <Ordner> [--container] | --demo)`
+
+In `--vaults` liegen die Ordner weiterer Vaults, sonst in `<state>/vaults`. Es geht nur zusammen mit `--notes`.
 
 Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst; die Notizen werden beim ersten Mal aus `web/demo` angelegt (im Programm enthalten). Kommt mit einer neueren Fassung ein Beispiel dazu, wird es einmal nachgereicht. So zeigt `--demo` nie eigene Notizen, auch wenn derselbe `--state` vorher mit `--notes` benutzt wurde. Standard-Port ist 8080, Port 0 wählt einen freien. Wenn der Server bereit ist, schreibt er `Vault: http://127.0.0.1:<port>` in die Ausgabe, mit `--origin` danach `Einrichtungscode: <Code>` (nur solange nötig) und als Letztes `Anmeldung: <Adresse>`. Strg+C, SIGTERM und unter Windows das Schließen des Fensters beenden ihn sauber.
 
@@ -323,7 +376,7 @@ Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst;
 
 `Anmeldung testen.cmd` startet Beispielnotizen mit Anmeldung (nur dieser PC, `http://localhost:8422`, Daten in `daten/anmeldung`) und öffnet beim ersten Mal gleich die Einrichtung.
 
-`compose.yaml` veröffentlicht nur `127.0.0.1:8421`. Der Notizordner wird eingebunden (`VAULT_NOTES`), die Datenbank liegt in einem Volume.
+`compose.yaml` veröffentlicht nur `127.0.0.1:8421`. Der Notizordner (`VAULT_NOTES`) und der Ordner für weitere Vaults (`VAULT_VAULTS`, sonst `daten/vaults`) werden eingebunden, die Datenbanken liegen in einem Volume.
 
 ## Tests
 
@@ -331,4 +384,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Vaults löschen, ihre Farbe wählen, Notizen von einem in einen anderen verschieben, Mitglieder je Vault, Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.

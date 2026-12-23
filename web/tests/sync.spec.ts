@@ -689,9 +689,9 @@ test('an opened note is fetched before all others', async ({ page, server }) => 
   line.fromPage = m => { if (is(PULL)(m)) pulls.push((m as Buffer).subarray(1, 17).toString('hex')); return true }
   await page.goto(server.url)
   await expect.poll(() => waiting.length).toBe(20)
-  const ids = await page.locator('#entries a').evaluateAll(all => all.map(a => (a as HTMLAnchorElement).hash.slice(1)))
+  const ids = await page.locator('#entries a').evaluateAll(all => all.map(a => (a as HTMLAnchorElement).hash.split('/')[1]))
   const last = ids.find(id => !pulls.includes(id.replaceAll('-', '')))!
-  await page.locator(`#entries a[href="#${last}"]`).click()
+  await page.locator(`#entries a[href$="/${last}"]`).click()
   await expect(page.locator('#editor')).toHaveText('Wird geladen …')
   line.socket!.send(waiting.shift()!)
   await expect.poll(() => pulls.length).toBe(21)

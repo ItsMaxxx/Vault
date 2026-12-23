@@ -10,11 +10,14 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
+use vault_server::accounts::{Accounts, FILE};
+use vault_server::vaults::{Vault, Vaults};
 use vault_server::{attachments::Attachments, crdt::Note, folder::Times, http, http::Access, store::Handle};
 
 pub const PULL: u8 = 1;
@@ -31,6 +34,8 @@ pub const PIECE: usize = 16_000;
 pub struct Server {
     pub port: u16,
     pub store: Handle,
+    /// The number of its only vault.
+    pub vault: Uuid,
     dir: TempDir,
 }
 
@@ -38,7 +43,7 @@ pub async fn server(any_ip: bool) -> Server {
     serve(async |_| if any_ip { Access::Network } else { Access::Computer }).await
 }
 
-pub async fn serve(access: impl AsyncFnOnce(Handle) -> Access) -> Server {
+pub async fn serve(access: impl AsyncFnOnce(Vaults) -> Access) -> Server {
     // The database is still open when the test ends, so Windows leaves the folder behind.
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     fs::create_dir_all(dir.path().join("web/assets")).unwrap();
@@ -48,14 +53,24 @@ pub async fn serve(access: impl AsyncFnOnce(Handle) -> Access) -> Server {
     let store = Handle::open(&dir.path().join("vault.db")).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (web, handle) = (dir.path().join("web"), store.clone());
-    let access = access(store.clone()).await;
+    let web = dir.path().join("web");
+    let vault = store.ask(|s| s.vault_id()).await.unwrap();
+    let vaults = Vaults::new(Accounts::open(&dir.path().join(FILE)).unwrap(), dir.path(), dir.path().join("vaults"), false);
+    // Without anything that looks through its folder.
     let attachments = Attachments::new(dir.path().join("notes"), store.clone(), Default::default());
-    tokio::spawn(async move { http::serve(listener, handle, attachments, &web, access).await });
-    Server { port, store, dir }
+    vaults.accounts().ask(move |a| a.first_vault(vault, "Notizen")).await.unwrap();
+    vaults.add(Vault { id: vault, store: store.clone(), attachments });
+    let access = access(vaults.clone()).await;
+    tokio::spawn(async move { http::serve(listener, vaults, &web, access).await });
+    Server { port, store, vault, dir }
 }
 
 impl Server {
+    /// The address of something in the vault.
+    pub fn at(&self, path: &str) -> String {
+        format!("/api/v1/vaults/{}/{path}", self.vault)
+    }
+
     pub async fn device(&self) -> Device {
         self.device_and_welcome().await.0
     }
@@ -63,6 +78,26 @@ impl Server {
     pub async fn device_and_welcome(&self) -> (Device, Value) {
         Device::hello(self.port).await
     }
+}
+
+/// Asks for JSON the way a page of the website would.
+pub async fn ask_json(port: u16, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let body = body.to_string();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head[9..12].parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// All vaults of a server without a login.
+pub async fn vaults(port: u16) -> Vec<Value> {
+    ask_json(port, "GET", "/api/v1/session", Value::Null).await.1["vaults"].as_array().unwrap().clone()
 }
 
 /// The real program. Ends with the test. Its output stays open, or it would end as soon as it has something to say.
@@ -158,7 +193,27 @@ impl Device {
     }
 
     pub async fn connect_with(port: u16, host: &str, origin: &str, cookie: &str) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
-        let mut request = format!("ws://127.0.0.1:{port}/api/v1/sync").into_client_request()?;
+        // The address from before there were several vaults leads to the first one.
+        Device::connect_to(port, "/api/v1/sync", host, origin, cookie).await
+    }
+
+    /// The device and the welcome it got from this vault.
+    pub async fn hello_to(port: u16, vault: &str) -> Option<(Device, Value)> {
+        let (path, host) = (format!("/api/v1/vaults/{vault}/sync"), format!("127.0.0.1:{port}"));
+        let mut device = Device::connect_to(port, &path, &host, &format!("http://{host}"), "").await.ok()?;
+        device.json(json!({ "t": "hello", "proto": 1 })).await;
+        let welcome = device.next().await.json();
+        Some((device, welcome))
+    }
+
+    pub async fn connect_to(
+        port: u16,
+        path: &str,
+        host: &str,
+        origin: &str,
+        cookie: &str,
+    ) -> Result<Device, tokio_tungstenite::tungstenite::Error> {
+        let mut request = format!("ws://127.0.0.1:{port}{path}").into_client_request()?;
         request.headers_mut().insert("host", host.parse().unwrap());
         if !origin.is_empty() {
             request.headers_mut().insert("origin", origin.parse().unwrap());

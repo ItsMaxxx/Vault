@@ -129,14 +129,16 @@ export function showInfo(title: string, ...body: (string | Node)[]) {
 }
 $('info-close').onclick = () => drop(info)
 
-/** Asks for the name of a note. Empty if somebody changed their mind. `problem` says what is wrong with a name, then the window stays. */
-export function askName(title: string, ok: string, value: string, problem?: (name: string) => string | undefined): Promise<string> {
+/** Asks for a name, usually of a note. Empty if somebody changed their mind. `problem` says what is wrong with a name, then the window stays. */
+export function askName(title: string, ok: string, value: string, problem?: (name: string) => string | undefined,
+  hint = 'Mit „Ordner/“ davor liegt die Notiz in einem Ordner.'): Promise<string> {
   const dialog = $<HTMLDialogElement>('name')
   const input = $<HTMLInputElement>('name-input')
   const wrong = $('name-problem')
   const name = () => stem(input.value.trim())
   $('name-title').textContent = title
   $('name-ok').textContent = ok
+  $('name-hint').textContent = hint
   input.value = value
   wrong.hidden = true
   dialog.returnValue = ''

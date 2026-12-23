@@ -1,5 +1,6 @@
 import * as Y from 'yjs'
 import type { FileInfo } from './files'
+import { place } from './place'
 
 // Rules: docs/speichern-und-abgleich.md, "Gerät" and "Abgleich".
 
@@ -28,9 +29,9 @@ export interface Note {
   text?: Y.Text
 }
 /** The times are missing in what an older website has stored. */
-interface Row { id: string; path: string; seq: number | null; isNew: boolean; created?: number; edited?: number }
+export interface Row { id: string; path: string; seq: number | null; isNew: boolean; created?: number; edited?: number }
 /** `path` is there while pending: the row of the note may already be gone. */
-interface Entry extends Written { key: number; doc: string; path: string; data: Uint8Array<ArrayBuffer>; pending: 0 | 1 }
+export interface Entry extends Written { key: number; doc: string; path: string; data: Uint8Array<ArrayBuffer>; pending: 0 | 1 }
 /** When something was written and whether without a connection. Missing in what an older website has stored. */
 interface Written { at?: number; offline?: boolean }
 /** An own change. Without a key it is only in memory. */
@@ -40,6 +41,7 @@ interface Listed { id: string; path: string; seq: number; created: number; edite
 const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, UPDATE = 19, RESYNC = 20, PART = 21
 /** A PUSH that begins with when it was written and whether without a connection. */
 const WRITTEN = 3
+export const KIND = { ack: ACK, resync: RESYNC }
 /** After this long without a letter the next one is noted with a time of its own. */
 const PAUSE = 5 * 60_000
 /** Longer contents are sent in pieces, so that a slow line shows signs of life in between. */
@@ -53,7 +55,17 @@ export const notes = new Map<string, Note>()
 export const onNames = new Set<() => void>()
 /** Called after the text of a note has changed, here or elsewhere. */
 export const onText = new Set<(note: Note) => void>()
+/** Called when the list of vaults or the name of one has changed. */
+export const onVaults = new Set<() => void>()
+/** Called once the vault of this window is known, also without a connection. `vault` is what its databases are named after. */
+export const onVault = new Set<(vault: string) => void | Promise<void>>()
+/** The number never changes. The first one has 1. */
+export interface VaultInfo { id: string; name: string; number: number }
 export const sync = {
+  /** The one this window shows. */
+  vault: '',
+  /** All of this server, the first one first. */
+  vaults: [] as VaultInfo[],
   /** Signed out and setup: the server is there, but wants to know who we are. */
   state: 'connecting' as 'connecting' | 'online' | 'offline' | 'signedout' | 'setup' | 'reset',
   /** The server has accounts. */
@@ -67,8 +79,6 @@ export const sync = {
   /** Another device has signed in. */
   onSignin: (_name: string) => {},
   // What concerns attachments is in files.ts.
-  /** The vault is known, also without a connection. */
-  onVault: async (_vault: string) => {},
   /** News of the files. `all` means that there are no others. Comes with every connection, even if there is nothing new. */
   onFiles: (_news: { all?: boolean; set: FileInfo[]; gone: string[]; folder?: string }) => {},
   /** The device has no more room. */
@@ -77,6 +87,13 @@ export const sync = {
 
 /** With accounts: vault and user. What one user has not sent yet must never go out in the name of another. */
 let vault: string | undefined
+/** What follows the number of a vault in the names of databases. The same for all vaults of this server. */
+export const userPart = () => vault?.slice(36) ?? ''
+/** The vault that the address names. */
+export function named(): string | undefined {
+  const { vault, note } = place()
+  return vault || (note ? sync.vaults[0]?.id : undefined)
+}
 let db: IDBDatabase | undefined
 export const ready = () => vault !== undefined
 
@@ -148,7 +165,7 @@ export function openDb(name: string, create: (db: IDBDatabase) => void): Promise
     return db
   })
 }
-const openVault = (id: string) => openDb(`vault-${id}`, db => {
+export const openVault = (id: string) => openDb(`vault-${id}`, db => {
   db.createObjectStore('docs', { keyPath: 'id' })
   const updates = db.createObjectStore('updates', { keyPath: 'key', autoIncrement: true })
   updates.createIndex('doc', 'doc')
@@ -183,14 +200,15 @@ function broken(error: unknown) {
   sync.onStatus()
 }
 
-async function remember(id: string, key: 'vault' | 'device' = 'vault') {
+type MetaKey = 'vault' | 'device' | 'vaults'
+async function remember(value: unknown, key: MetaKey = 'vault') {
   const meta = await openMeta()
-  await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').put(id, key))
+  await result(meta.transaction('meta', 'readwrite', { durability: 'strict' }).objectStore('meta').put(value, key))
   meta.close()
 }
-async function recall(key: 'vault' | 'device') {
+async function recall<T = string>(key: MetaKey) {
   const meta = await openMeta()
-  const value = await result<string | undefined>(meta.transaction('meta').objectStore('meta').get(key))
+  const value = await result<T | undefined>(meta.transaction('meta').objectStore('meta').get(key))
   meta.close()
   return value
 }
@@ -203,8 +221,18 @@ async function connectDb() {
   }
 }
 
+/** All vaults of the server, also for the next time without a connection. */
+function setVaults(list: VaultInfo[]) {
+  if (JSON.stringify(list) === JSON.stringify(sync.vaults)) return
+  sync.vaults = list
+  remember(list, 'vaults').catch(console.warn)
+  for (const f of onVaults) f()
+}
+
 async function load(id: string) {
   vault = id
+  sync.vault = id.slice(0, 36)
+  for (const f of onVaults) f()
   await connectDb()
   const tx = db!.transaction(['docs', 'updates'])
   const [rows, entries] = await Promise.all([
@@ -220,7 +248,7 @@ async function load(id: string) {
     if (list.length > 50) save(w => compact(w, doc))
   }
   adopt(entries.filter(e => e.pending))
-  await sync.onVault(id)
+  for (const f of onVault) await f(id)
   namesChanged()
 }
 
@@ -399,18 +427,32 @@ let parts: Uint8Array[] = []
 
 const send = (m: object) => ws?.send(JSON.stringify(m))
 
-function sendBinary(kind: number, id: string, n: number, payload: Uint8Array) {
+/** A message in as many pieces as it needs. */
+export function frames(kind: number, id: string, payload: Uint8Array, n: number): Uint8Array<ArrayBuffer>[] {
   const frame = (kind: number, n: number, data: Uint8Array) => {
     const out = new Uint8Array(25 + data.length)
     out[0] = kind
     out.set(uuidBytes(id), 1)
     new DataView(out.buffer).setBigUint64(17, BigInt(n))
     out.set(data, 25)
-    ws?.send(out)
+    return out
   }
+  const all = []
   let at = 0
-  for (; payload.length - at > PIECE; at += PIECE) frame(PART, 0, payload.subarray(at, at + PIECE))
-  frame(kind, n, payload.subarray(at))
+  for (; payload.length - at > PIECE; at += PIECE) all.push(frame(PART, 0, payload.subarray(at, at + PIECE)))
+  return [...all, frame(kind, n, payload.subarray(at))]
+}
+function sendBinary(kind: number, id: string, n: number, payload: Uint8Array) {
+  for (const frame of frames(kind, id, payload, n)) ws?.send(frame)
+}
+/** An edit with the time at which it was written. An old website has not stored that. */
+export function edited({ doc, data, at, offline }: Pick<Entry, 'doc' | 'data' | 'at' | 'offline'>): [kind: number, id: string, payload: Uint8Array] {
+  if (at === undefined) return [PUSH, doc, data]
+  const payload = new Uint8Array(9 + data.length)
+  new DataView(payload.buffer).setBigInt64(0, BigInt(at))
+  payload[8] = Number(offline)
+  payload.set(data, 9)
+  return [WRITTEN, doc, payload]
 }
 
 function push(id: string, data: Uint8Array[], edits: Edit[], again = false) {
@@ -423,12 +465,8 @@ function pushWritten(id: string, edits: Edit[]) {
   const [{ at, offline }] = edits
   if (at === undefined) return push(id, edits.map(e => e.data), edits)
   inflight.set(++counter, { id, edits, again: false })
-  const data = merge(edits.map(e => e.data))
-  const payload = new Uint8Array(9 + data.length)
-  new DataView(payload.buffer).setBigInt64(0, BigInt(at))
-  payload[8] = Number(offline)
-  payload.set(data, 9)
-  sendBinary(WRITTEN, id, counter, payload)
+  const [kind, , payload] = edited({ doc: id, data: merge(edits.map(e => e.data)), at, offline })
+  sendBinary(kind, id, counter, payload)
 }
 
 /** Asks for the next notes, the open one first. */
@@ -471,10 +509,18 @@ function sendAll() {
   flush()
 }
 
+/** Everything typed until now is in IndexedDB: writes happen in their order. */
+const allStored = () => save(w => result(w.meta.count()))
+/** Starts this window again, with the vault that the address names. */
+export async function startAgain() {
+  if (db) await allStored()
+  location.reload()
+}
+
 /** Rename, delete, restore, revert. `refused` is '' or the reason why it did not happen. */
 export async function request(t: string, id: string, more: object = {}): Promise<Answer> {
   // What was typed before must arrive before. After a delete it would bring the note back.
-  await save(w => result(w.meta.count()))
+  await allStored()
   if (sync.state !== 'online') return { refused: 'offline' }
   flush()
   return new Promise(resolve => {
@@ -495,7 +541,7 @@ function expectAnswer() {
   deadline = window.setTimeout(() => drop(socket), 10_000)
 }
 
-interface Session { login: boolean; state?: 'setup' | 'out' | 'wipe' | 'in' }
+interface Session { vaults?: VaultInfo[] | null; login: boolean; state?: 'setup' | 'out' | 'wipe' | 'in' }
 /** The browser does not say why a WebSocket was refused, so this is asked before. Also makes the session last longer. */
 async function askSession(): Promise<Session | undefined> {
   try {
@@ -571,6 +617,8 @@ export function hold(on: boolean) {
   if (!on) wake()
 }
 
+export const socketTo = (id: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/vaults/${id}/sync`
+
 async function connect() {
   clearTimeout(retry)
   if (ws || starting || left || held || sync.state === 'reset') return
@@ -584,12 +632,21 @@ async function connect() {
     return tryAgain(!session ? 'offline' : session.state === 'setup' ? 'setup' : 'signedout')
   }
   sync.login = session.login
+  setVaults(session.vaults ?? [])
+  const id = sync.vault || named() || sync.vaults[0]?.id
+  if (!sync.vaults.some(v => v.id === id)) {
+    starting = false
+    if (!sync.vaults.length) return tryAgain('offline')
+    // The server has another database than before, or a link comes from another server. What was not sent is offered, see `leftovers`.
+    history.replaceState(history.state, '', `#${sync.vaults[0].id}/${place().note}`)
+    return startAgain()
+  }
   let high = seen
   // Before connecting, because another window may raise it before our welcome is handled.
   // If it cannot be read, what this window has seen must do.
   try { if (db) high = Math.max(high, await result<number | undefined>(db.transaction('meta').objectStore('meta').get('seq')) ?? 0) } catch {}
   starting = false
-  const socket = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/sync`, 'vault-sync.v1')
+  const socket = ws = new WebSocket(socketTo(id!), 'vault-sync.v1')
   socket.binaryType = 'arraybuffer'
   socket.onopen = () => send({ t: 'hello', proto: 1 })
   socket.onclose = () => drop(socket)
@@ -632,11 +689,11 @@ function wake() {
 
 async function welcome(m: { vault: string; user?: string; seq: number; docs: Listed[]; problems: string[]; files: FileInfo[] | null; attachments: string }, high: number, socket: WebSocket) {
   const own = m.user ? `${m.vault}-${m.user}` : m.vault
+  // Another user has signed in.
   if (vault && own !== vault) {
     await remember(own)
-    await save(w => result(w.meta.count()))
     drop(socket)
-    return location.reload()
+    return startAgain()
   }
   if (!vault) {
     await remember(own).catch(broken)
@@ -768,6 +825,7 @@ async function control(m: any) {
   } else if (m.t === 'problems') sync.problems = m.list
   else if (m.t === 'files') sync.onFiles(m)
   else if (m.t === 'signin') sync.onSignin(m.name)
+  else if (m.t === 'vaults') setVaults(m.list)
   answers.get(m.re)?.({ refused: m.t === 'refused' ? m.reason : '', links: m.links, notes: m.notes })
   answers.delete(m.re)
   sync.onStatus()
@@ -847,10 +905,26 @@ export async function start() {
     if (unsent().some(edit => edit.key === undefined) || [...notes.values()].some(n => n.storing)) e.preventDefault()
   })
   try {
+    sync.vaults = await recall<VaultInfo[]>('vaults') ?? []
     const last = await recall('vault')
-    if (last) await load(last)
+    const wanted = named() ?? last?.slice(0, 36)
+    const own = `${wanted}${last?.slice(36) ?? ''}`
+    // One that was never open here is not shown as an empty one, but once it has come.
+    if (last && (own === last || (await indexedDB.databases()).some(d => d.name === `vault-${own}`))) {
+      if (own !== last) await remember(own)
+      await load(own)
+    }
   } catch (error) { broken(error) }
   await connect()
+}
+
+/**
+ * Whether a database belongs to a vault of this server: then its edits are not left over, `others.ts` sends them. What was written before this
+ * server asked anybody to sign in belongs to no user, and nothing sends it any more.
+ */
+export function belongs(database: string) {
+  const [, id, user] = /^(?:vault|files)-(.{36})(.*)$/.exec(database) ?? []
+  return (id === sync.vault || sync.vaults.some(v => v.id === id)) && Boolean(user || !userPart())
 }
 
 /** Edits that never reached a server which has been replaced since then. Those of another user of this server are only counted, never shown. */
@@ -858,9 +932,7 @@ export async function leftovers(everybody = false) {
   const found: { db: string; notes: { path: string; text: string }[] }[] = []
   for (const { name } of await indexedDB.databases()) {
     if (!vault || !name?.startsWith('vault-') || name === 'vault-meta' || name === `vault-${vault}`) continue
-    // The number of a vault has 36 characters.
-    const [other, user] = [name.slice(6, 42), name.slice(43)]
-    if (!everybody && user && other === vault.slice(0, 36) && user !== vault.slice(37)) continue
+    if (!everybody && belongs(name)) continue
     const old = await openVault(name.slice(6))
     const tx = old.transaction(['docs', 'updates'])
     const [rows, entries] = await Promise.all([

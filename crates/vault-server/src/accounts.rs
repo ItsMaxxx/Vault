@@ -1,26 +1,34 @@
-//! Accounts, devices and who wrote what: docs/anmeldung.md. Runs in the store thread like everything else in the store.
+//! The database of the server itself: accounts, devices and which vaults there are. Rules: docs/anmeldung.md.
 
-use anyhow::Result;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::extract::ws::Message;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::WeakSender;
 use uuid::Uuid;
 
-use super::{MINUTE, Store, now};
-use crate::crdt::Inserted;
 use crate::folder::Hash;
+use crate::store::{MINUTE, connect, now};
 
+/// Lies beside the database of the first vault.
+pub const FILE: &str = "accounts.db";
 /// A device that has not been used for this long has to sign in again.
 const SESSION: i64 = 90 * 24 * 60 * MINUTE;
 /// For this long after signing in, a device may change how one signs in.
 const CONFIRMED: i64 = 10 * MINUTE;
 
-/// Schema 2. Devices are never deleted, because `authorship` names them.
+/// Devices are never deleted, because `authorship` in the vaults names them.
 /// `users.email` stays empty as long as there is only one user.
 /// `devices.state`: `active`, `ended` (from another device, its copy of the notes is still there), `leaving` (has signed itself out and has
 /// to delete its copy), `out` (has done so), `wipe` (has to delete its copy as soon as it asks), `wiped`.
-/// `authorship`: the letters `start..until` of the Yjs client `client` in a note.
-pub(super) const TABLES: &str = "
+/// `vaults.folder`: its name among the folders of the vaults. The first one has none, `--notes` says where it is.
+/// The first five tables are as they were in the database of the only vault, see `take_over`.
+const TABLES: &str = "
 CREATE TABLE users(
     id BLOB PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT, totp BLOB, totp_step INTEGER NOT NULL, created_at INTEGER NOT NULL
 ) STRICT;
@@ -33,13 +41,100 @@ CREATE TABLE devices(
     id BLOB PRIMARY KEY, user_id BLOB NOT NULL REFERENCES users(id), name TEXT NOT NULL, token BLOB NOT NULL UNIQUE, state TEXT NOT NULL,
     created_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, confirmed_at INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE authorship(
-    id INTEGER PRIMARY KEY, doc_id BLOB NOT NULL REFERENCES docs(id), client INTEGER NOT NULL, start INTEGER NOT NULL, until INTEGER NOT NULL,
-    source TEXT NOT NULL, user_id BLOB, device_id BLOB, written_at INTEGER NOT NULL, received_at INTEGER NOT NULL, offline INTEGER
-) STRICT;
-CREATE INDEX authorship_doc ON authorship(doc_id, client, until);
-UPDATE meta SET value = 2 WHERE key = 'schema';
+CREATE TABLE vaults(number INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, name TEXT NOT NULL, folder TEXT) STRICT;
+CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
+INSERT INTO meta VALUES ('schema', 1);
 ";
+
+fn open(file: &Path, server: Uuid) -> Result<Connection> {
+    let mut db = connect(file)?;
+    let tx = db.transaction()?;
+    if !tx.table_exists(None, "meta")? {
+        tx.execute_batch(TABLES)?;
+        tx.execute("INSERT INTO meta VALUES ('server', ?)", [server])?;
+    }
+    let schema: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0))?;
+    ensure!(schema == 1, "Die Datenbank mit dem Konto gehört zu einer anderen Version von Vault.");
+    tx.commit()?;
+    Ok(db)
+}
+
+/// Before there were several vaults, the account lay in the database of the only one. Afterwards it is safely here as well, so it may be
+/// deleted there. Doing it twice changes nothing: an attempt may have been cut off in between.
+pub(crate) fn take_over(old: &Connection, file: &Path, vault: Uuid) -> Result<()> {
+    // Its number, because the cookies of all devices are named after it.
+    drop(open(file, vault)?);
+    old.execute("ATTACH ? AS accounts", [file.to_str().context("the path is not Unicode")?])?;
+    old.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT OR IGNORE INTO accounts.users SELECT * FROM main.users;
+         INSERT OR IGNORE INTO accounts.recovery_codes SELECT * FROM main.recovery_codes;
+         INSERT OR IGNORE INTO accounts.passkeys SELECT * FROM main.passkeys;
+         INSERT OR IGNORE INTO accounts.devices SELECT * FROM main.devices;
+         COMMIT;
+         DETACH accounts;",
+    )?;
+    Ok(())
+}
+
+/// Cheap to clone. Unlike the notes it is asked seldom, so there is no thread of its own.
+#[derive(Clone)]
+pub struct Accounts(Arc<Mutex<Book>>);
+
+impl Accounts {
+    pub fn open(file: &Path) -> Result<Accounts> {
+        Ok(Accounts(Arc::new(Mutex::new(Book { db: open(file, Uuid::now_v7())?, windows: HashMap::new(), notices: Vec::new() }))))
+    }
+
+    /// One transaction. The answer comes after the commit. Once begun it is finished, even if nobody waits for the answer any more.
+    pub async fn ask<T: Send + 'static>(&self, f: impl FnOnce(&mut Book) -> Result<T> + Send + 'static) -> Result<T> {
+        let accounts = self.clone();
+        tokio::task::spawn_blocking(move || accounts.wait(f)).await?
+    }
+
+    /// `ask` for threads outside the async runtime.
+    pub fn wait<T>(&self, f: impl FnOnce(&mut Book) -> Result<T>) -> Result<T> {
+        let mut book = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        book.db.execute_batch("BEGIN IMMEDIATE")?;
+        let result = catch_unwind(AssertUnwindSafe(|| f(&mut book))).unwrap_or_else(|_| Err(anyhow!("a job panicked")));
+        let result = result.and_then(|answer| book.db.execute_batch("COMMIT").map(|()| answer).map_err(Into::into));
+        let notices = std::mem::take(&mut book.notices);
+        if result.is_err() {
+            let _ = book.db.execute_batch("ROLLBACK");
+            return result;
+        }
+        for (window, message) in notices {
+            // One whose queue is full starts again soon, and the notice is only a hint.
+            let _ = window.upgrade().map(|w| w.try_send(message));
+        }
+        result
+    }
+}
+
+/// An open window of the website, in any vault. The vault has the queue and may close it at any time.
+struct Window {
+    who: Who,
+    queue: WeakSender<Message>,
+}
+
+impl Window {
+    fn open(&self) -> bool {
+        self.queue.upgrade().is_some_and(|q| !q.is_closed())
+    }
+}
+
+pub struct Book {
+    db: Connection,
+    windows: HashMap<u64, Window>,
+    /// Go out after the commit.
+    notices: Vec<(WeakSender<Message>, Message)>,
+}
+
+/// A vault as the server finds it again.
+pub struct Registered {
+    pub id: Uuid,
+    pub folder: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Who {
@@ -84,25 +179,45 @@ pub struct Setup {
     pub recovery: Vec<Hash>,
 }
 
-/// Who an insertion comes from.
-#[derive(Clone, Copy)]
-pub(super) struct Author {
-    /// `device`, `folder` or `server` (adapted links, restored texts).
-    pub source: &'static str,
-    pub who: Option<Who>,
-    /// When it was written and whether without a connection, according to the device. `None`: not known.
-    pub written: Option<(i64, bool)>,
-}
-
-impl Author {
-    pub const FOLDER: Author = Author { source: "folder", who: None, written: None };
-
-    pub fn server(who: Option<Who>) -> Author {
-        Author { source: "server", who, written: None }
+impl Book {
+    /// Tells the cookies of several servers on one computer apart.
+    pub fn server(&self) -> Result<Uuid> {
+        Ok(self.db.query_row("SELECT value FROM meta WHERE key = 'server'", [], |r| r.get(0))?)
     }
-}
 
-impl Store {
+    // ---- vaults
+
+    /// The one that `--notes` or `--demo` names. It keeps its name, also with another database.
+    pub fn first_vault(&self, id: Uuid, name: &str) -> Result<()> {
+        let first = "INSERT INTO vaults VALUES (1, ?, ?, NULL) ON CONFLICT(number) DO UPDATE SET id = excluded.id";
+        self.db.execute(first, params![id, name])?;
+        Ok(())
+    }
+
+    pub fn add_vault(&self, id: Uuid, name: &str, folder: &str) -> Result<()> {
+        self.db.execute("INSERT INTO vaults(id, name, folder) VALUES (?, ?, ?)", params![id, name, folder])?;
+        Ok(())
+    }
+
+    pub fn rename_vault(&self, id: Uuid, name: &str) -> Result<()> {
+        self.db.execute("UPDATE vaults SET name = ? WHERE id = ?", params![name, id])?;
+        Ok(())
+    }
+
+    pub fn registered(&self) -> Result<Vec<Registered>> {
+        let mut query = self.db.prepare("SELECT id, folder FROM vaults ORDER BY number")?;
+        let all = query.query_map([], |r| Ok(Registered { id: r.get(0)?, folder: r.get(1)? }))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// As the website gets it. The number never changes and gives a vault its colour.
+    pub fn vaults(&self) -> Result<Vec<Value>> {
+        let mut query = self.db.prepare("SELECT id, name, number FROM vaults ORDER BY number")?;
+        let all = query
+            .query_map([], |r| Ok(json!({ "id": r.get::<_, Uuid>(0)?, "name": r.get::<_, String>(1)?, "number": r.get::<_, i64>(2)? })))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- sessions
 
     pub fn needs_setup(&self) -> Result<bool> {
@@ -116,7 +231,6 @@ impl Store {
             "UPDATE users SET password = NULL, totp = NULL; DELETE FROM passkeys; DELETE FROM recovery_codes;
              UPDATE devices SET state = 'ended' WHERE state = 'active'",
         )?;
-        self.conns.retain(|_, c| c.who.is_none());
         Ok(())
     }
 
@@ -154,16 +268,20 @@ impl Store {
         Ok(())
     }
 
+    /// A window is connected to a vault. Fails if its device has been signed out since it was let in. The vault must know the window already:
+    /// whoever signs out a device first notes it here and then has the vaults close its windows, so it cannot slip through in between.
+    pub fn enter(&mut self, window: u64, who: Who, queue: WeakSender<Message>) -> Result<()> {
+        ensure!(self.active(who)?, "a device was signed out");
+        self.windows.retain(|_, w| w.open());
+        self.windows.insert(window, Window { who, queue });
+        Ok(())
+    }
+
     /// A device that stays connected never asks for its session.
     pub fn touch(&self, now: i64) -> Result<()> {
-        for conn in self.conns.values() {
-            if let Some(who) = conn.who {
-                self.db.prepare_cached("UPDATE devices SET seen_at = ?1 WHERE id = ?2 AND seen_at < ?1 - ?3")?.execute(params![
-                    now,
-                    who.device,
-                    60 * MINUTE
-                ])?;
-            }
+        for window in self.windows.values().filter(|w| w.open()) {
+            let mut seen = self.db.prepare_cached("UPDATE devices SET seen_at = ?1 WHERE id = ?2 AND seen_at < ?1 - ?3")?;
+            seen.execute(params![now, window.who.device, 60 * MINUTE])?;
         }
         Ok(())
     }
@@ -207,8 +325,7 @@ impl Store {
                     params![device, user, browser.name, browser.new, now],
                 )?;
                 let notice = Message::text(json!({ "t": "signin", "name": browser.name }).to_string());
-                self.outbox
-                    .extend(self.conns.iter().filter(|(_, c)| c.who.is_some_and(|w| w.user == user)).map(|(c, _)| (*c, notice.clone())));
+                self.notices.extend(self.windows.values().filter(|w| w.who.user == user).map(|w| (w.queue.clone(), notice.clone())));
                 device
             }
         };
@@ -242,7 +359,7 @@ impl Store {
             let (id, state, seen): (Uuid, String, i64) = (r.get(0)?, r.get(2)?, r.get(4)?);
             let state = if state == "active" && seen <= now() - SESSION { "ended".into() } else { state };
             Ok(json!({ "id": id, "name": r.get::<_, String>(1)?, "state": state, "own": id == who.device,
-                "at": r.get::<_, i64>(3)?, "seen": seen, "online": self.conns.values().any(|c| c.who.is_some_and(|w| w.device == id)) }))
+                "at": r.get::<_, i64>(3)?, "seen": seen, "online": self.windows.values().any(|w| w.who.device == id && w.open()) }))
         })?;
         let devices: Value = devices.collect::<rusqlite::Result<_>>()?;
         let mut query = self.db.prepare("SELECT id, name, created_at, used_at, rp_id FROM passkeys WHERE user_id = ? ORDER BY id")?;
@@ -259,14 +376,13 @@ impl Store {
         Ok(self.db.query_row("SELECT confirmed_at > ? FROM devices WHERE id = ?", params![now() - CONFIRMED, who.device], |r| r.get(0))?)
     }
 
-    /// All other devices have to sign in again.
+    /// All other devices have to sign in again. The caller closes their windows.
     pub fn set_password(&mut self, who: Who, hash: &str) -> Result<()> {
         self.db.execute("UPDATE users SET password = ? WHERE id = ?", params![hash, who.user])?;
         self.db.execute(
             "UPDATE devices SET state = 'ended' WHERE user_id = ? AND id != ? AND state = 'active'",
             params![who.user, who.device],
         )?;
-        self.conns.retain(|_, c| c.who.is_none_or(|w| w.user != who.user || w.device == who.device));
         Ok(())
     }
 
@@ -284,14 +400,10 @@ impl Store {
         Ok(())
     }
 
-    /// Ends a device at once. Returns whether there is one.
+    /// Returns whether there is such a device. The caller closes its windows.
     pub fn end_device(&mut self, user: Uuid, device: Uuid, state: &str) -> Result<bool> {
         let end = "UPDATE devices SET state = ? WHERE id = ? AND user_id = ? AND state IN ('active', 'ended')";
-        let ended = self.db.execute(end, params![state, device, user])? == 1;
-        if ended {
-            self.conns.retain(|_, c| c.who.is_none_or(|w| w.device != device));
-        }
-        Ok(ended)
+        Ok(self.db.execute(end, params![state, device, user])? == 1)
     }
 
     // ---- passkeys
@@ -320,41 +432,58 @@ impl Store {
         let used = "UPDATE passkeys SET used_at = ?, data = ? WHERE credential = ? AND user_id = ?";
         if self.db.execute(used, params![now(), data, credential, user])? == 1 { self.sign_in(user, browser).map(Some) } else { Ok(None) }
     }
+}
 
-    // ---- who wrote what
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
 
-    /// Somebody who keeps typing extends the last entry. What was written without a connection arrives all at once, so there its own time counts.
-    pub(super) fn record(&self, doc: Uuid, inserted: &[Inserted], author: Author) -> Result<()> {
-        let now = now();
-        let (device, user) = (author.who.map(|w| w.device), author.who.map(|w| w.user));
-        let offline = author.written.map(|w| w.1);
-        // The clock of a device may be wrong, but nothing was written in the future.
-        let at = author.written.map_or(now, |w| w.0.clamp(0, now));
-        for i in inserted {
-            let extended = self
-                .db
-                .prepare_cached(
-                    "UPDATE authorship SET until = ?1, received_at = ?2 WHERE doc_id = ?3 AND client = ?4 AND until = ?5 AND source = ?6
-                     AND user_id IS ?7 AND device_id IS ?8 AND offline IS ?9 AND received_at > ?2 - ?10
-                     AND (offline IS NOT 1 OR written_at > ?11 - ?10)",
-                )?
-                .execute(params![i.until, now, doc, i.client, i.start, author.source, user, device, offline, 5 * MINUTE, at])?;
-            if extended == 0 {
-                self.db
-                    .prepare_cached(
-                        "INSERT INTO authorship(doc_id, client, start, until, source, user_id, device_id, written_at, received_at, offline)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    )?
-                    .execute(params![doc, i.client, i.start, i.until, author.source, user, device, at, now, offline])?;
-            }
-        }
-        Ok(())
+    fn browser(name: &str, n: u8) -> Browser {
+        Browser { name: name.into(), old: None, new: [n; 32] }
     }
 
-    #[cfg(test)]
-    pub(super) fn authorship(&self, doc: Uuid) -> Vec<(String, Option<Uuid>, i64, Option<bool>)> {
-        let mut query =
-            self.db.prepare("SELECT source, device_id, until - start, offline FROM authorship WHERE doc_id = ? ORDER BY id").unwrap();
-        query.query_map([doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    #[test]
+    fn only_a_device_that_is_signed_in_can_enter_and_stays_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(&dir.path().join(FILE)).unwrap();
+        let setup = Setup { password: "x".into(), totp: vec![1], step: 0, recovery: vec![] };
+        let first = accounts.wait(|a| a.set_up(&setup, &browser("PC", 1))).unwrap().unwrap();
+        let (desk, mut messages) = mpsc::channel(9);
+        accounts.wait(|a| a.enter(1, first, desk.downgrade())).unwrap();
+        let second = accounts.wait(|a| a.sign_in_with(first.user, &Second::Totp(1), &browser("Handy", 2))).unwrap().unwrap();
+        assert!(messages.try_recv().is_ok(), "the desk is told about the new device");
+        let (phone, _messages) = mpsc::channel(9);
+        accounts.wait(|a| a.enter(2, second, phone.downgrade())).unwrap();
+
+        accounts.wait(|a| Ok(a.db.execute("UPDATE devices SET seen_at = 1", [])?)).unwrap();
+        // Closed by its vault.
+        drop(phone);
+        accounts.wait(|a| a.touch(now())).unwrap();
+        let seen = |who: Who| {
+            accounts
+                .wait(|a| Ok(a.db.query_row("SELECT seen_at FROM devices WHERE id = ?", [who.device], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        assert!(seen(first) > now() - MINUTE);
+        assert_eq!(seen(second), 1);
+
+        assert!(accounts.wait(|a| a.end_device(first.user, second.device, "ended")).unwrap());
+        let (late, _messages) = mpsc::channel(9);
+        assert!(accounts.wait(|a| a.enter(3, second, late.downgrade())).is_err());
+    }
+
+    #[test]
+    fn what_fails_changes_nothing_and_does_not_disturb_what_comes_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(&dir.path().join(FILE)).unwrap();
+        let id = Uuid::now_v7();
+        assert!(accounts.wait(|a| a.add_vault(id, "Eins", "Eins").and_then(|()| Err::<(), _>(anyhow!("no")))).is_err());
+        std::panic::set_hook(Box::new(|_| {}));
+        assert!(accounts.wait(|a| -> Result<()> { a.add_vault(id, "Eins", "Eins").map(|()| panic!()) }).is_err());
+        let _ = std::panic::take_hook();
+        assert!(accounts.wait(|a| a.vaults()).unwrap().is_empty());
+        accounts.wait(|a| a.add_vault(id, "Eins", "Eins")).unwrap();
+        assert_eq!(accounts.wait(|a| a.vaults()).unwrap(), [json!({ "id": id, "name": "Eins", "number": 1 })]);
     }
 }

@@ -1,5 +1,5 @@
 import type * as Y from 'yjs'
-import { Note, notes, onNames, textOf } from './sync'
+import { Note, notes, onNames, sync, textOf } from './sync'
 
 /** Names are equal if they differ only in case or in how accents are composed. */
 export const nameKey = (s: string) => s.normalize('NFC').toLowerCase()
@@ -10,11 +10,8 @@ export const isBase = (path: string) => /\.base$/i.test(path)
 export const pathOf = (name: string) => isBase(name) ? name.replace(/\.base$/i, '.base') : `${stem(name)}.md`
 export const baseName = (path: string) => stem(path).split('/').pop()!
 export const folderOf = (path: string) => path.split('/').slice(0, -1).join(' / ')
-/**
- * The address names the open note and, after a colon, the place in it that a link leads to: `#<id>:#Heading` or `#<id>:<position>`.
- * So the back button, a reload and another tab know it as well.
- */
-export const address = (id: string, to?: string | number) => `#${id}${to === undefined || to === '' ? '' : `:${typeof to === 'number' ? to : encodeURIComponent(`#${to}`)}`}`
+/** What `place` reads. */
+export const address = (id: string, to?: string | number) => `#${sync.vault}/${id}${to === undefined || to === '' ? '' : `:${typeof to === 'number' ? to : encodeURIComponent(`#${to}`)}`}`
 
 let byName: Map<string, Note[]> | undefined
 /** What was asked for before. Large pages ask for the same names again and again. */

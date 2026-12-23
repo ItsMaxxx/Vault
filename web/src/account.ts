@@ -1,4 +1,5 @@
 import { leftFiles, waitingCount } from './files'
+import { lookElsewhere, unsentElsewhere } from './others'
 import { forgetDevice, hold, leftovers, notes, ready, signedIn, sync, unsentCount } from './sync'
 import { $, button, date, drop, el, explain, info, layers, lift, online, openDialog, showInfo, toast, uncover } from './ui'
 
@@ -411,7 +412,8 @@ async function newApp() {
 
 async function signOut() {
   if (!online()) return
-  const unsent = unsentCount() + [...notes.values()].filter(n => n.isNew || n.refused || n.storing).length + (await leftovers(true)).length + waitingCount() + (await leftFiles()).length
+  await lookElsewhere()
+  const unsent = unsentElsewhere() + unsentCount() + [...notes.values()].filter(n => n.isNew || n.refused || n.storing).length + (await leftovers(true)).length + waitingCount() + (await leftFiles(true)).length
   if (!confirm(unsent ? 'Auf diesem Gerät liegen Änderungen, die noch nicht auf dem Server sind. Beim Abmelden gehen sie verloren. Trotzdem abmelden?'
     : 'Abmelden und die Notizen von diesem Gerät entfernen? Auf dem Server bleiben sie.')) return
   try {

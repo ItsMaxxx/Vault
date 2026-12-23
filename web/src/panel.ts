@@ -9,6 +9,8 @@ import { addProperty, asTags, Change, convert, isListKey, isTagKey, Kind, Proper
 import { element, hasLinks, linkAttributes, renderWords } from './render'
 import { fitsName } from './search'
 import { visibleRange } from './section'
+import { ownSetting, setOwn } from './own'
+import { onVault } from './sync'
 import { button, count, el, storage, toast } from './ui'
 import { host, measure } from './views'
 
@@ -19,7 +21,8 @@ const NAMES: Record<Kind, string> = { text: 'Text', list: 'Liste', number: 'Zahl
 const SIGNS: Record<Kind, string> = { text: '≡', list: '•', number: '#', checkbox: '✓', date: '▦', datetime: '◷', raw: '…' }
 
 /** What was chosen for an empty property. Its text cannot say it. */
-const chosen: Record<string, Kind> = (() => { try { return JSON.parse(storage(() => localStorage.getItem('kinds')) ?? '{}') } catch { return {} } })()
+const chosen: Record<string, Kind> = {}
+onVault.add(() => { try { Object.assign(chosen, JSON.parse(ownSetting('kinds') ?? '{}')) } catch {} })
 function kindOf(p: Property): Kind {
   if (p.kind !== 'raw' && isListKey(p.key)) return 'list'
   const key = p.key.toLowerCase()
@@ -406,7 +409,7 @@ class Panel {
     if (value === undefined) return toast(`Aus „${valuesOf(row.p).map(shownValue).join(', ') || '…'}“ lässt sich nicht ${kind === 'number' ? 'eine Zahl' : kind === 'checkbox' ? 'ein Häkchen' : 'ein Datum'} machen.`)
     if (value === null || Array.isArray(value) && !value.length) {
       chosen[row.p.key.toLowerCase()] = kind
-      storage(() => localStorage.setItem('kinds', JSON.stringify(chosen)))
+      setOwn('kinds', JSON.stringify(chosen))
     }
     const changes = setKind(this.text, row.p, kind, value)
     this.write(changes)

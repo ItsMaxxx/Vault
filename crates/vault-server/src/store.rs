@@ -1,6 +1,6 @@
-//! The database and all rules: docs/speichern-und-abgleich.md. One thread owns the database, everything else sends it jobs.
+//! The database of a vault and all rules: docs/speichern-und-abgleich.md. One thread owns the database, everything else sends it jobs.
 
-pub mod accounts;
+mod authorship;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,9 +18,10 @@ use vault_md::file::TextFile;
 use vault_md::links::{self, Names, links, rename_links};
 use vault_md::path::{check_path, free_path, path_key, split_note};
 
+use crate::accounts::{self, Who};
 use crate::crdt::{Applied, Note, check};
 use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, Times, WriteJob};
-use accounts::{Author, Who};
+use authorship::Author;
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
 const BATCH: usize = 64;
@@ -28,7 +29,7 @@ const BATCH: usize = 64;
 const CACHED: usize = 50;
 pub const MAX_UPDATE: usize = 16_000_000;
 const MAX_TEXT: usize = 8_000_000;
-const MINUTE: i64 = 60_000;
+pub(crate) const MINUTE: i64 = 60_000;
 
 const PULL: u8 = 1;
 const PUSH: u8 = 2;
@@ -43,7 +44,7 @@ pub const PART: u8 = 21;
 /// Kind, note and number in front of every payload.
 pub const HEAD: usize = 25;
 
-/// Schema 1. What came later is in `upgrade`.
+/// Schema 1. Schema 2 added `authorship` and the account, which schema 3 moved into a database of its own.
 const TABLES: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
 -- The large columns are last, so that lists do not have to read past them.
@@ -65,6 +66,8 @@ CREATE TABLE kept(
 ) STRICT;
 INSERT INTO meta VALUES ('schema', 1), ('seq', 0);
 ";
+
+const SCHEMA: i64 = 3;
 
 /// Why a request was refused, if it was.
 type Refused = Option<&'static str>;
@@ -96,7 +99,12 @@ pub struct Handle(mpsc::Sender<Job>);
 
 impl Handle {
     pub fn open(database: &Path) -> Result<Handle> {
-        let mut store = Store::open(database)?;
+        Handle::open_new(database, Uuid::now_v7())
+    }
+
+    /// `id` is the number of the vault if there is no database yet.
+    pub fn open_new(database: &Path, id: Uuid) -> Result<Handle> {
+        let mut store = Store::open(database, id)?;
         let (jobs, waiting) = mpsc::channel(BATCH);
         std::thread::Builder::new().name("store".into()).spawn(move || store.run(waiting))?;
         Ok(Handle(jobs))
@@ -173,25 +181,34 @@ struct Row {
 }
 
 impl Store {
-    fn open(database: &Path) -> Result<Store> {
-        let mut db = Connection::open(database)?;
-        // A second server on the same database would fail here instead of working on the same folder.
-        db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        db.pragma_update(None, "journal_mode", "WAL").context("Die Datenbank lässt sich nicht öffnen. Läuft Vault schon?")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+    fn open(database: &Path, id: Uuid) -> Result<Store> {
+        let mut db = connect(database)?;
         let schema = |db: &Connection| db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get::<_, i64>(0));
-        if db.table_exists(None, "meta")? && schema(&db)? == 1 {
-            back_up(&db, &database.with_file_name("vault-schema-1.db")).context("Die Sicherungskopie der Datenbank ist nicht gelungen")?;
+        if db.table_exists(None, "meta")? {
+            let old = schema(&db)?;
+            if old < SCHEMA {
+                let name = database.file_stem().and_then(|n| n.to_str()).context("the path is not Unicode")?;
+                let copy = database.with_file_name(format!("{name}-schema-{old}.db"));
+                back_up(&db, &copy).context("Die Sicherungskopie der Datenbank ist nicht gelungen")?;
+            }
+            if old == 2 {
+                let vault = db.query_row("SELECT value FROM meta WHERE key = 'vault'", [], |r| r.get(0))?;
+                accounts::take_over(&db, &database.with_file_name(accounts::FILE), vault)
+                    .context("Das Konto lässt sich nicht übernehmen")?;
+            }
         }
         let tx = db.transaction()?;
         if !tx.table_exists(None, "meta")? {
             tx.execute_batch(TABLES)?;
-            tx.execute("INSERT INTO meta VALUES ('vault', ?)", [Uuid::now_v7()])?;
+            tx.execute("INSERT INTO meta VALUES ('vault', ?)", [id])?;
         }
-        if schema(&tx)? == 1 {
-            tx.execute_batch(accounts::TABLES)?;
+        match schema(&tx)? {
+            1 => tx.execute_batch(authorship::TABLES)?,
+            2 => tx.execute_batch("DROP TABLE recovery_codes; DROP TABLE passkeys; DROP TABLE devices; DROP TABLE users;")?,
+            SCHEMA => {}
+            _ => bail!("Die Datenbank gehört zu einer anderen Version von Vault."),
         }
-        ensure!(schema(&tx)? == 2, "Die Datenbank gehört zu einer anderen Version von Vault.");
+        tx.execute("UPDATE meta SET value = ? WHERE key = 'schema'", [SCHEMA])?;
         tx.commit()?;
         Ok(Store {
             db,
@@ -472,10 +489,6 @@ impl Store {
 
     /// List and subscription in one step, so that nothing is lost in between.
     pub fn connect(&mut self, conn: u64, queue: mpsc::Sender<Message>, who: Option<Who>) -> Result<()> {
-        if let Some(who) = who {
-            // It was allowed in before, but that may have changed since then.
-            ensure!(self.active(who)?, "a device was signed out");
-        }
         let vault = self.vault_id()?;
         let seq: i64 = self.db.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
         let mut query = self.db.prepare(&format!("SELECT {LISTED} FROM docs WHERE deleted_at IS NULL"))?;
@@ -490,6 +503,16 @@ impl Store {
         self.conns.insert(conn, Conn { queue, who });
         self.send_json(conn, welcome);
         Ok(())
+    }
+
+    /// Closes the windows of all devices that may not stay. What waits from them is not done any more.
+    pub fn close(&mut self, stays: impl Fn(Who) -> bool) {
+        self.conns.retain(|_, c| c.who.is_none_or(&stays));
+    }
+
+    /// Tells every window something that is not about a note.
+    pub fn tell_all(&mut self, message: &Value) {
+        self.broadcast(None, Message::text(message.to_string()));
     }
 
     pub fn receive(&mut self, conn: u64, message: &[u8]) -> Result<()> {
@@ -1056,6 +1079,16 @@ impl FolderStore for Handle {
     }
 }
 
+/// Opens a database that belongs to this server alone.
+pub(crate) fn connect(file: &Path) -> Result<Connection> {
+    let db = Connection::open(file)?;
+    // A second server on the same database would fail here instead of working on the same folder.
+    db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    db.pragma_update(None, "journal_mode", "WAL").context("Die Datenbank lässt sich nicht öffnen. Läuft Vault schon?")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(db)
+}
+
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -1107,6 +1140,10 @@ mod tests {
         [&[PUSH], &id.as_bytes()[..], &7i64.to_be_bytes(), update].concat()
     }
 
+    fn open(database: &Path) -> Store {
+        Store::open(database, Uuid::now_v7()).unwrap()
+    }
+
     /// Runs the jobs in one transaction.
     fn together(store: &mut Store, jobs: Vec<Job>) {
         let (sender, waiting) = mpsc::channel(BATCH);
@@ -1126,7 +1163,7 @@ mod tests {
     fn a_failed_commit_confirms_nothing_and_closes_all_connections() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("vault.db");
-        let mut store = Store::open(&file).unwrap();
+        let mut store = open(&file);
         let id = Uuid::now_v7();
         store.create(1, id, "Tee.md").unwrap();
         let (mut a, mut b) = (device(&mut store, 1, 9), device(&mut store, 2, 9));
@@ -1154,7 +1191,7 @@ mod tests {
     fn a_failed_job_leaves_nothing_and_the_others_are_saved() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("vault.db");
-        let mut store = Store::open(&file).unwrap();
+        let mut store = open(&file);
         let (good, bad) = (Uuid::now_v7(), Uuid::now_v7());
         let mut a = device(&mut store, 1, 9);
         let note = Note::default();
@@ -1175,7 +1212,7 @@ mod tests {
     #[test]
     fn a_device_that_does_not_keep_up_is_cut_off() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
         let (mut slow, mut fast) = (device(&mut store, 1, 2), device(&mut store, 2, 9));
         together(&mut store, (0..4).map(|n| job(move |s| s.create(2, Uuid::now_v7(), &format!("{n}.md"))).0).collect());
         assert!(slow.try_recv().is_ok() && slow.try_recv().is_ok() && slow.try_recv().is_err());
@@ -1185,7 +1222,7 @@ mod tests {
     #[test]
     fn a_new_example_note_is_delivered_once() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
         let all = ["Koffein.md", "Neu.md"];
         // As long as nobody says that it is there.
         assert_eq!(store.new_examples(&all).unwrap(), ["Neu.md"]);
@@ -1199,7 +1236,7 @@ mod tests {
     fn a_database_with_own_notes_is_never_opened_as_example() {
         let dir = tempfile::tempdir().unwrap();
         for (file, demo) in [("a.db", false), ("b.db", true)] {
-            let mut store = Store::open(&dir.path().join(file)).unwrap();
+            let mut store = open(&dir.path().join(file));
             assert!(store.open_as(demo).is_ok() && store.open_as(!demo).is_err() && store.open_as(demo).is_ok());
         }
     }
@@ -1208,15 +1245,15 @@ mod tests {
     fn a_second_server_cannot_use_the_same_database() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("vault.db");
-        drop(Store::open(&file).unwrap());
-        let _first = Store::open(&file).unwrap();
-        assert!(Store::open(&file).is_err());
+        drop(open(&file));
+        let _first = open(&file);
+        assert!(Store::open(&file, Uuid::now_v7()).is_err());
     }
 
     #[test]
     fn the_history_keeps_a_text_after_a_pause_or_half_an_hour() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
         let (id, note) = (Uuid::now_v7(), Note::default());
         store.create(1, id, "Tee.md").unwrap();
         let count = |s: &Store| s.revisions(id).unwrap().as_array().unwrap().len();
@@ -1253,8 +1290,8 @@ mod tests {
         std::fs::write(dir.path().join("vault-schema-1.unfertig"), "halb").unwrap();
         let copy = dir.path().join("vault-schema-1.db");
         for _ in 0..2 {
-            let store = Store::open(&file).unwrap();
-            assert!(store.at_path("Tee.md").unwrap().is_some() && store.needs_setup().unwrap());
+            let store = open(&file);
+            assert!(store.at_path("Tee.md").unwrap().is_some());
         }
         let copy = Connection::open(copy).unwrap();
         let old: (i64, String) = copy
@@ -1263,18 +1300,16 @@ mod tests {
         assert_eq!(old, (1, "Tee.md".into()));
         // A new one needs none.
         let new = tempfile::tempdir().unwrap();
-        drop(Store::open(&new.path().join("vault.db")).unwrap());
+        drop(open(&new.path().join("vault.db")));
         assert!(!new.path().join("vault-schema-1.db").exists());
     }
 
     /// Two devices of one user, connected as 1 and 2.
-    fn with_two_devices() -> (tempfile::TempDir, Store, accounts::Who, accounts::Who) {
+    fn with_two_devices() -> (tempfile::TempDir, Store, Who, Who) {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("vault.db")).unwrap();
-        let browser = |name: &str, n: u8| accounts::Browser { name: name.into(), old: None, new: [n; 32] };
-        let setup = accounts::Setup { password: "x".into(), totp: vec![1], step: 0, recovery: vec![] };
-        let first = store.set_up(&setup, &browser("PC", 1)).unwrap().unwrap();
-        let second = store.sign_in_with(first.user, &accounts::Second::Totp(1), &browser("Handy", 2)).unwrap().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let user = Uuid::now_v7();
+        let [first, second] = [(); 2].map(|()| Who { user, device: Uuid::now_v7() });
         for (conn, who) in [(1, first), (2, second)] {
             store.connect(conn, mpsc::channel(99).0, Some(who)).unwrap();
         }
@@ -1333,13 +1368,16 @@ mod tests {
 
     #[test]
     fn nothing_that_waits_is_done_for_a_device_that_was_signed_out() {
-        let (_dir, store, first, second) = with_two_devices();
+        let (_dir, store, _, second) = with_two_devices();
         let (jobs, waiting) = mpsc::channel(9);
         let (handle, mut store) = (Handle(jobs), store);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // All of it waits already when the store begins.
         runtime.block_on(async {
-            let end = handle.ask(move |s| s.end_device(first.user, second.device, "ended"));
+            let end = handle.ask(move |s| {
+                s.close(|who| who != second);
+                Ok(())
+            });
             let sign_out = tokio::time::timeout(std::time::Duration::from_millis(50), end);
             assert!(sign_out.await.is_err(), "nobody works yet");
             handle.tell(2, |s| s.create(2, Uuid::now_v7(), "Gestohlen.md")).await.unwrap();
@@ -1347,17 +1385,51 @@ mod tests {
         drop(handle);
         store.run(waiting);
         assert!(store.at_path("Gestohlen.md").unwrap().is_none());
-        // It was let in just before, but says hello only now.
-        assert!(store.connect(3, mpsc::channel(9).0, Some(second)).is_err());
-        assert!(!store.conns.contains_key(&3));
     }
 
     #[test]
-    fn a_device_that_stays_connected_is_in_use() {
-        let (_dir, store, first, _) = with_two_devices();
-        store.db.execute("UPDATE devices SET seen_at = 1", []).unwrap();
-        store.touch(now()).unwrap();
-        let seen: i64 = store.db.query_row("SELECT seen_at FROM devices WHERE id = ?", [first.device], |r| r.get(0)).unwrap();
-        assert!(seen > now() - MINUTE);
+    fn the_account_moves_out_of_the_database_of_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.db");
+        let (vault, user, device) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let old = Connection::open(&file).unwrap();
+        old.execute_batch(TABLES).unwrap();
+        old.execute_batch(authorship::TABLES).unwrap();
+        old.execute_batch(
+            "CREATE TABLE users(id BLOB PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT, totp BLOB, totp_step INTEGER NOT NULL, created_at INTEGER NOT NULL) STRICT;
+             CREATE TABLE recovery_codes(hash BLOB PRIMARY KEY, user_id BLOB NOT NULL REFERENCES users(id)) STRICT;
+             CREATE TABLE passkeys(id INTEGER PRIMARY KEY, credential BLOB NOT NULL UNIQUE, user_id BLOB NOT NULL REFERENCES users(id), rp_id TEXT NOT NULL,
+                 name TEXT NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER, data TEXT NOT NULL) STRICT;
+             CREATE TABLE devices(id BLOB PRIMARY KEY, user_id BLOB NOT NULL REFERENCES users(id), name TEXT NOT NULL, token BLOB NOT NULL UNIQUE,
+                 state TEXT NOT NULL, created_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, confirmed_at INTEGER NOT NULL) STRICT;
+             UPDATE meta SET value = 2 WHERE key = 'schema';",
+        )
+        .unwrap();
+        old.execute("INSERT INTO meta VALUES ('vault', ?)", [vault]).unwrap();
+        old.execute("INSERT INTO users VALUES (?, '', 'geheim', x'01', 5, 1)", [user]).unwrap();
+        old.execute("INSERT INTO recovery_codes VALUES (x'02', ?)", [user]).unwrap();
+        old.execute("INSERT INTO passkeys VALUES (3, x'03', ?, 'localhost', 'Bitwarden', 1, NULL, '')", [user]).unwrap();
+        old.execute("INSERT INTO devices VALUES (?, ?, 'PC', zeroblob(32), 'active', 1, ?, 1)", params![device, user, now()]).unwrap();
+        // As if it had been cut off after the account was copied.
+        accounts::take_over(&old, &dir.path().join(accounts::FILE), vault).unwrap();
+        drop(old);
+
+        let store = open(&file);
+        assert!(!store.db.table_exists(None, "users").unwrap() && !store.db.table_exists(None, "devices").unwrap());
+        assert_eq!(store.vault_id().unwrap(), vault);
+        let accounts = accounts::Accounts::open(&dir.path().join(accounts::FILE)).unwrap();
+        accounts
+            .wait(|a| {
+                assert_eq!(a.server()?, vault, "or every device would have to sign in again");
+                let who = Who { user, device };
+                assert_eq!(a.authorize(&[0; 32])?, Some(who));
+                assert_eq!(a.login()?.map(|l| (l.user, l.password, l.totp)), Some((user, "geheim".into(), vec![1])));
+                let account = a.account(who, "localhost")?;
+                assert_eq!((&account["recovery"], &account["passkeys"][0]["name"]), (&json!(1), &json!("Bitwarden")));
+                Ok(())
+            })
+            .unwrap();
+        let copy = Connection::open(dir.path().join("vault-schema-2.db")).unwrap();
+        assert_eq!(copy.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 }

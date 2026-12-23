@@ -32,12 +32,17 @@ fn encoded(path: &str) -> String {
     path.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// Where everything of the only vault is.
+async fn first(port: u16) -> String {
+    format!("/api/v1/vaults/{}", vaults(port).await[0]["id"].as_str().unwrap())
+}
+
 async fn get(port: u16, path: &str) -> (u16, String, Vec<u8>) {
-    request(port, "GET", &format!("/api/v1/files/{}", encoded(path)), "", b"").await
+    request(port, "GET", &format!("{}/files/{}", first(port).await, encoded(path)), "", b"").await
 }
 
 async fn put(port: u16, id: Uuid, path: &str, size: usize, at: usize, piece: &[u8]) -> (u16, Value) {
-    let url = format!("/api/v1/uploads/{id}?path={}&size={size}&at={at}", encoded(path));
+    let url = format!("{}/uploads/{id}?path={}&size={size}&at={at}", first(port).await, encoded(path));
     let (status, _, body) = request(port, "PUT", &url, &format!("Origin: http://localhost:{port}\r\n"), piece).await;
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
@@ -82,7 +87,7 @@ async fn attachments_are_listed_and_sent_but_nothing_else_is() {
     let (status, head, body) = get(port, "Bilder/ü x.png").await;
     assert_eq!((status, &body[..]), (200, PNG));
     assert!(head.contains("content-type: image/png") && head.contains("cache-control: no-store"), "{head}");
-    let (status, _, body) = request(port, "GET", "/api/v1/files/b.html", "Range: bytes=1-3\r\n", b"").await;
+    let (status, _, body) = request(port, "GET", &format!("{}/files/b.html", first(port).await), "Range: bytes=1-3\r\n", b"").await;
     assert_eq!((status, &body[..]), (206, &b"scr"[..]));
     // Opened by itself it can do nothing in the name of this website.
     let (_, head, _) = get(port, "b.html").await;
@@ -91,7 +96,7 @@ async fn attachments_are_listed_and_sent_but_nothing_else_is() {
     for path in ["a.md", "../geheim.txt", ".vault/id", ".obsidian/app.json", "Bilder", "", "Bilder/../b.html", "B.html"] {
         assert_ne!(get(port, path).await.0, 200, "{path}");
     }
-    assert_ne!(request(port, "GET", "/api/v1/files/../../../geheim.txt", "", b"").await.0, 200);
+    assert_ne!(request(port, "GET", &format!("{}/files/../../../geheim.txt", first(port).await), "", b"").await.0, 200);
 }
 
 #[tokio::test]
@@ -154,7 +159,7 @@ async fn an_upload_is_refused_from_elsewhere_too_large_or_without_the_folder() {
     let dir = vault(&[("a.md", b"a")]);
     let (_server, port) = start(dir.path(), &["--notes", "notes"]);
     let _ = files(port).await;
-    let url = format!("/api/v1/uploads/{}?path=x.txt&size=1&at=0", Uuid::now_v7());
+    let url = format!("{}/uploads/{}?path=x.txt&size=1&at=0", first(port).await, Uuid::now_v7());
     for origin in ["", "Origin: https://fremd.example\r\n", "Origin: null\r\n"] {
         assert_eq!(request(port, "PUT", &url, origin, b"x").await.0, 403, "{origin}");
     }
