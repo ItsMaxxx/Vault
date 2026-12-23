@@ -4,13 +4,19 @@ import * as Y from 'yjs'
 // What the editor and everything drawn inside of it share.
 
 export type Mode = 'inline' | 'sheet'
-/** Where a link leads: to a note, to a heading in it, or into the web. */
-export interface Target { name: string; anchor: string; url?: string }
+/** Where a link leads: to a note, to a heading in it, into the web, or to all notes with a tag. */
+export interface Target { name: string; anchor: string; url?: string; tag?: string }
+/** A place in a note that was searched for. */
+export interface Hit { from: number; to: number }
 export const settings = {
   mode: 'inline' as Mode,
   openSheet: (_target: string) => {},
   /** `view` is the editor the link is in, `aside` asks for another tab. */
   openLink: (_target: Target, _view: EditorView, _aside: boolean) => {},
+  /** Opens a note, at a heading or a place in it. What was found there is marked for a moment. */
+  openNote: async (_id: string, _to?: string | number, _hits?: Hit[]) => {},
+  /** Makes a note, or opens the one that has this name already. */
+  addNote: async (_name: string) => {},
   /** Shows an attachment. `edit` leads to the place in the note where it is embedded. */
   openFile: (_target: Target, _edit?: () => void) => {},
   tooLarge: () => {}

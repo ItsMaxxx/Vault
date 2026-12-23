@@ -39,6 +39,10 @@ const press = (page: Page, name: string) => dialog(page).getByRole('button', { n
 /** Goes through the setup like the owner, up to the codes on paper. */
 async function setUp(page: Page, server: Server) {
   await page.goto(`${server.url}/#setup=${server.setupCode}`)
+  await expect(dialog(page)).toBeVisible()
+  // Nothing opens below the dialog that cannot be closed.
+  await page.keyboard.press('Control+o')
+  await expect(page.locator('#quick')).toBeHidden()
   await dialog(page).getByLabel('Passwort (').fill(password)
   await press(page, 'Weiter')
   const app = await scan(page)

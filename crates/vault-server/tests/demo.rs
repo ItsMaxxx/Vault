@@ -22,6 +22,14 @@ async fn the_demo_shows_only_the_example_notes() {
     names.sort();
     assert_eq!(
         names,
-        ["Adenosin.md", "Bilder und Anhänge.md", "Koffein und Schlaf.md", "Koffein.md", "Links und Lesen.md", "Schlafdruck.md"]
+        [
+            "Adenosin.md",
+            "Bilder und Anhänge.md",
+            "Koffein und Schlaf.md",
+            "Koffein.md",
+            "Links und Lesen.md",
+            "Schlafdruck.md",
+            "Suche und Tags.md"
+        ]
     );
 }

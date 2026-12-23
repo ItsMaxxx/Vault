@@ -5,6 +5,7 @@ import { noteTarget, wikiParts } from './links'
 import { formula } from './math'
 import { findNote } from './notes'
 import { isPicture, picture, pictureSize } from './pictures'
+import { tagName } from './tags'
 import { Target } from './views'
 
 // Draws Markdown as elements. Everything goes through `createElement` and text, never as HTML, so a note cannot bring its own.
@@ -20,14 +21,15 @@ export function webAddress(url: string): string | null {
 }
 
 /** What a link element needs so that a click on it finds its way, see `linkAt`. Null if it leads nowhere. */
-export function linkAttributes({ name, anchor, url }: Target): Record<string, string> {
+export function linkAttributes({ name, anchor, url, tag }: Target): Record<string, string> {
+  if (tag) return { class: 'link tag', role: 'link', 'data-tag': tag }
   if (url) return { class: 'link web', role: 'link', 'data-url': url, title: url }
   const missing = name && !findNote(name) && !(isFile(name) && (!listed || findFile(name)))
   return { class: missing ? 'link missing' : 'link', role: 'link', 'data-name': name, 'data-anchor': anchor }
 }
 export function targetOf(element: HTMLElement): Target {
-  const { name = '', anchor = '', url } = element.dataset
-  return { name, anchor, url }
+  const { name = '', anchor = '', url, tag } = element.dataset
+  return { name, anchor, url, tag }
 }
 
 /** Where `[text](target)` leads. */
@@ -128,7 +130,8 @@ export function renderInline(parent: HTMLElement, doc: Text, node: SyntaxNode, f
       const e = element('span', url ? linkAttributes({ name: '', anchor: '', url }) : {})
       e.textContent = address
       out.append(e)
-    } else if (name === 'Math') {
+    } else if (name === 'Tag' && !insideLink(child)) out.append(element('span', linkAttributes({ name: '', anchor: '', tag: tagName(source) }), source))
+    else if (name === 'Math') {
       const size = source.startsWith('$$') ? 2 : 1
       out.append(formula(source.slice(size, -size), size === 2, changed, macros))
     } else if (name === 'Escape') out.append(source.slice(1))

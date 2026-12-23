@@ -1,3 +1,7 @@
+---
+tags:
+  - Anleitung
+---
 # Bilder und Anhänge
 Diese Notiz zeigt, was Vault mit Bildern und anderen Dateien macht. Tippe auf ein Bild, dann wird es groß.
 

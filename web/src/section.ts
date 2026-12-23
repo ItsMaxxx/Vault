@@ -53,6 +53,12 @@ export function findSection(doc: string, anchor: string): Range | null {
   return { from: lines[start].from, to: lines[end - 1].to }
 }
 
+/** Notes in notes in notes, but not without end. */
+export const MAX_DEPTH = 3
+const EMBED = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/
+/** The note or section that a line embeds, or a file. */
+export const embedIn = (line: string): string | undefined => EMBED.exec(line)?.[1].trim()
+
 export const visibleRange = StateField.define<Range & { anchor?: string }>({
   create: s => ({ from: 0, to: s.doc.length }),
   update(range, tr) {

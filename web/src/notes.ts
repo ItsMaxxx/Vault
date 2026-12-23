@@ -5,6 +5,12 @@ import { Note, notes, onNames, textOf } from './sync'
 export const nameKey = (s: string) => s.normalize('NFC').toLowerCase()
 export const stem = (path: string) => path.replace(/\.md$/i, '')
 export const baseName = (path: string) => stem(path).split('/').pop()!
+export const folderOf = (path: string) => path.split('/').slice(0, -1).join(' / ')
+/**
+ * The address names the open note and, after a colon, the place in it that a link leads to: `#<id>:#Heading` or `#<id>:<position>`.
+ * So the back button, a reload and another tab know it as well.
+ */
+export const address = (id: string, to?: string | number) => `#${id}${to === undefined || to === '' ? '' : `:${typeof to === 'number' ? to : encodeURIComponent(`#${to}`)}`}`
 
 let byName: Map<string, Note[]> | undefined
 /** What was asked for before. Large pages ask for the same names again and again. */

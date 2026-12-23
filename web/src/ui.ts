@@ -16,6 +16,11 @@ export function button(text: string, onclick: () => void) {
   b.onclick = onclick
   return b
 }
+export const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+/** The browser may forbid websites to store anything. Then only this window knows it. */
+export function storage<T>(use: () => T): T | undefined {
+  try { return use() } catch {}
+}
 export const date = (ms: number) => new Date(ms).toLocaleString('de', { dateStyle: 'medium', timeStyle: 'short' })
 
 // --- Messages
@@ -69,6 +74,8 @@ addEventListener('popstate', () => {
 if (history.state) history.go(-history.state)
 
 const dialogs = [...document.querySelectorAll('dialog')]
+/** Also one that is not in `layers`, because it cannot be closed: the login. */
+export const dialogOpen = () => dialogs.some(d => d.open)
 /** What had the focus before a dialog opened. */
 const focused = new Map<HTMLDialogElement, Element | null>()
 

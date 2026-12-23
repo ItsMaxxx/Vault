@@ -1,30 +1,26 @@
 import { EditorView } from '@codemirror/view'
 import { attachButton } from './attach'
-import { allRead, linksTo, onLinks } from './backlinks'
 import { createEditor, destroyEditor } from './editor'
 import { download, fileName, files, keepsAll, keptStatus, leftFiles, setKeepsAll, waitingCount } from './files'
-import { allowedPath, baseName, findNote, getNote, nameKey, stem } from './notes'
+import { noteLink, pageShown, searchFor, showList } from './finder'
+import { allRead, linksTo, onIndex } from './index'
+import { address, allowedPath, baseName, findNote, folderOf, getNote, nameKey, stem } from './notes'
 import { focusAt } from './preview'
+import { remember } from './quick'
+import { showHits } from './reveal'
+import { byTitle } from './search'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
 import { create, leftovers, Note, notes, onNames, ready, request, start, sync, textOf, unsentCount } from './sync'
-import { $, button, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, toast, uncover } from './ui'
-import { live, settings } from './views'
+import { $, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, openDialog, storage, toast, uncover } from './ui'
+import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
 import './viewer'
 
 const modeSelect = $<HTMLSelectElement>('mode')
 const status = $('status')
 const sheet = $<HTMLDialogElement>('sheet')
-
-const folderOf = (path: string) => path.split('/').slice(0, -1).join(' / ')
-const byName = new Intl.Collator('de', { numeric: true })
-
-/** The browser may forbid websites to store anything. Then only this window knows it. */
-function storage<T>(use: () => T): T | undefined {
-  try { return use() } catch {}
-}
 
 /** Asks the server to do something, and says so if it takes a while or did not happen. */
 async function ask(...what: Parameters<typeof request>) {
@@ -40,11 +36,6 @@ async function ask(...what: Parameters<typeof request>) {
 
 let page: { view: EditorView; note: Note } | undefined
 let openedIn = 0
-/**
- * The address names the open note and, after a colon, the place in it that a link leads to: `#<id>:#Heading` or `#<id>:<position>`.
- * So the back button, a reload and another tab know it as well.
- */
-const address = (id: string, to?: string | number) => `#${id}${to === undefined || to === '' ? '' : `:${typeof to === 'number' ? to : encodeURIComponent(`#${to}`)}`}`
 const current = () => notes.get(location.hash.slice(1).split(':')[0])
 function goal(): string | number | undefined {
   try {
@@ -52,8 +43,11 @@ function goal(): string | number | undefined {
     return to[0] === '#' ? to.slice(1) : /^\d+$/.test(to) ? Number(to) : undefined
   } catch {}
 }
-async function go(id: string, to?: string | number) {
+/** What was searched for at the place where one is going. */
+let sought: Hit[] | undefined
+async function go(id: string, to?: string | number, hits?: Hit[]) {
   await uncover(0)
+  sought = hits
   document.body.classList.remove('list')
   const hash = address(id, to)
   // Whoever follows a link wants to see where it leads, not where they were the last time.
@@ -62,7 +56,9 @@ async function go(id: string, to?: string | number) {
   showPage()
 }
 
-settings.openLink = ({ name, anchor, url }, view, aside) => {
+settings.openNote = go
+settings.openLink = ({ name, anchor, url, tag }, view, aside) => {
+  if (tag) return void searchFor(`#${tag}`)
   if (url) return void open(url, '_blank', 'noopener,noreferrer')
   const text = live.get(view)
   const note = name ? findNote(name) : [...notes.values()].find(n => n.text === text)
@@ -91,7 +87,9 @@ addEventListener('scroll', () => {
 /** Shows the place where one was, or else the one the address names. */
 function arrive({ view }: { view: EditorView }) {
   shownHash = location.hash
-  const place = places[shownHash], to = goal()
+  const place = places[shownHash], to = goal(), hits = sought
+  sought = undefined
+  if (hits) return void showHits(view, hits)
   const show = (at: number, yMargin: number) => view.dispatch({ effects: EditorView.scrollIntoView(Math.min(at, view.state.doc.length), { y: 'start', yMargin }) })
   if (place && 'line' in place) show(place.line, -place.offset)
   else if (place) {
@@ -115,7 +113,6 @@ function showPage(rebuild = false) {
   $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
   $('tools').hidden = !note
   $('attach').hidden = !note?.loaded
-  for (const a of document.querySelectorAll<HTMLAnchorElement>('#entries a')) a.ariaCurrent = note && a.hash === address(note.id) ? 'page' : null
   if (page && page.note === note && !rebuild) {
     if (shownHash !== location.hash) arrive(page)
     return
@@ -125,6 +122,7 @@ function showPage(rebuild = false) {
   page = undefined
   $('editor').replaceChildren()
   if (!note?.loaded) {
+    pageShown(undefined)
     $('editor').append(el('p', 'muted', !location.hash ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
       : note || !ready() ? sync.state === 'signedout' ? 'Wird geladen, sobald du angemeldet bist …' : sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
@@ -134,6 +132,8 @@ function showPage(rebuild = false) {
   settings.mode = modeSelect.value === 'auto' ? (phone ? 'sheet' : 'inline') : modeSelect.value as 'inline' | 'sheet'
   const begin = performance.now()
   page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id }) }
+  pageShown(page)
+  remember(note.id)
   showBacklinks()
   arrive(page)
   requestAnimationFrame(() => setTimeout(() => { openedIn = Math.round(performance.now() - begin); showStatus() }))
@@ -149,7 +149,7 @@ let shownLinks = ''
 function showBacklinks() {
   const section = $('backlinks')
   if (!page) return
-  const found = linksTo(page.note).sort((a, b) => byName.compare(baseName(a.from.path), baseName(b.from.path)))
+  const found = linksTo(page.note).sort((a, b) => byTitle(a.from, b.from))
   section.hidden = !found.length && !allRead()
   // It is often asked and seldom changes. Whoever is about to tap must not lose it.
   const now = JSON.stringify([page.note.id, found.map(({ from, places }) => [from.id, from.path, places])])
@@ -157,21 +157,10 @@ function showBacklinks() {
   shownLinks = now
   $('backlinks-title').textContent = found.length ? `Verlinkt von (${found.length})` : 'Noch keine andere Notiz verlinkt hierher.'
   $('backlinks-list').replaceChildren(...found.map(({ from, places }) => el('div', 'source',
-    noteLink(from, undefined, el('span', '', baseName(from.path)), el('span', 'muted', folderOf(from.path))),
-    ...places.map(p => noteLink(from, p.from, p.embed ? 'eingebettet' : p.line)))))
+    noteLink(from, undefined, () => go(from.id), el('span', '', baseName(from.path)), el('span', 'muted', folderOf(from.path))),
+    ...places.map(p => noteLink(from, p.from, () => go(from.id, p.from), p.embed ? 'eingebettet' : p.line)))))
 }
-onLinks.add(showBacklinks)
-/** A link that a click with Ctrl opens in another tab, like any other. */
-function noteLink(note: Note, at: number | undefined, ...content: (string | Node)[]) {
-  const a = el('a', '', ...content)
-  a.href = address(note.id, at)
-  a.onclick = e => {
-    if (e.ctrlKey || e.metaKey || e.shiftKey) return
-    e.preventDefault()
-    go(note.id, at)
-  }
-  return a
-}
+onIndex.add(showBacklinks)
 
 /** Shows one embed at a time. An embed inside of it takes its place until it is closed. */
 let sheetOpen: { view: EditorView; note: Note } | undefined
@@ -204,29 +193,6 @@ $('sheet-close').onclick = () => uncover(layers.length - 1)
 attachButton($('attach'), () => page?.view)
 attachButton($('sheet-attach'), () => sheetOpen?.view)
 
-// --- List
-
-let shown = ''
-function showList() {
-  const words = nameKey($<HTMLInputElement>('filter').value).split(/\s+/)
-  const found = [...notes.values()].filter(n => words.every(w => nameKey(stem(n.path)).includes(w)))
-    .sort((a, b) => byName.compare(baseName(a.path), baseName(b.path)) || byName.compare(a.path, b.path))
-  const now = found.map(n => n.id + n.path).join('\n')
-  if (now === shown && now) return
-  shown = now
-  $('entries').replaceChildren(...found.map(n => noteLink(n, undefined, el('span', '', baseName(n.path)), el('span', 'muted', folderOf(n.path)))))
-  if (!found.length) $('entries').append(el('p', 'muted', notes.size ? 'Nichts gefunden.' : 'Noch keine Notizen.'))
-}
-$('filter').oninput = () => { showList(); showPage() }
-$('menu').onclick = () => {
-  $<HTMLInputElement>('filter').value = ''
-  showList()
-  showPage()
-  document.body.classList.add('list')
-  cover({ close: () => document.body.classList.remove('list') })
-}
-$('list-close').onclick = () => { document.body.classList.remove('list'); uncover(0) }
-
 onNames.add(() => {
   showList()
   showPage()
@@ -258,7 +224,9 @@ $('name-close').onclick = () => drop($<HTMLDialogElement>('name'))
 $('new').onclick = async () => {
   if (!ready()) return toast('Beim allerersten Mal braucht Vault eine Verbindung zum Server.')
   const name = await askName('Neue Notiz', 'Anlegen', '')
-  if (!name) return
+  if (name) await settings.addNote(name)
+}
+settings.addNote = async name => {
   const same = [...notes.values()].find(n => nameKey(n.path) === nameKey(`${name}.md`))
   if (same) toast('Diese Notiz gibt es schon.')
   await go((same ?? create(`${name}.md`)).id)
@@ -326,7 +294,6 @@ $('history-open').onclick = async () => {
   showInfo(`Verlauf: ${baseName(note.path)}`, ...list.length ? [versions, text, back] : [el('p', 'muted', 'Es gibt noch keine Fassung.')])
 }
 
-const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `${n} ${many}`
 let old: Awaited<ReturnType<typeof leftovers>> = []
 let oldFiles: Awaited<ReturnType<typeof leftFiles>> = []
 const megabytes = (bytes: number) => bytes && bytes < 1e5 ? 'unter 0,1 MB' : `${(bytes / 1e6).toLocaleString('de', { maximumFractionDigits: bytes < 1e7 ? 1 : 0 })} MB`

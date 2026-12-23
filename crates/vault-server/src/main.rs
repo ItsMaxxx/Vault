@@ -27,7 +27,8 @@ const DEMO: &[(&str, &[u8])] = demo![
     "Koffein und Schlaf.md",
     "Koffein.md",
     "Links und Lesen.md",
-    "Schlafdruck.md"
+    "Schlafdruck.md",
+    "Suche und Tags.md"
 ];
 
 struct Args {

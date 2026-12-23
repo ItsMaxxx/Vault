@@ -1,6 +1,8 @@
 ---
 Thema:
   - "[[Koffein und Schlaf]]"
+tags:
+  - Anleitung
 ---
 # Links und Lesen
 Diese Notiz zeigt, was Vault beim Lesen aufbereitet. Tippe in eine Stelle, dann steht dort der eigentliche Text und du kannst ihn ändern.

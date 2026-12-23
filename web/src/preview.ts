@@ -4,13 +4,14 @@ import { EditorSelection, EditorState, Extension, Prec, Range as Marked, Selecti
 import { Command, Decoration, DecorationSet, EditorView, keymap, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view'
 import { SyntaxNode, SyntaxNodeRef, Tree } from '@lezer/common'
 import { findFile } from './files'
-import { inSingleQuotes, MARKDOWN_BLOCK, wikiParts } from './links'
-import { obsidianMarkdown } from './markdown'
+import { inSingleQuotes, wikiParts } from './links'
+import { isColumn, obsidianMarkdown, walk } from './markdown'
 import { definitions, formula } from './math'
 import { isPicture, pictureHeight, pictureSize } from './pictures'
 import { BREAK, element, Embedded, embeddedFile, imageLabel, imageTarget, insideLink, linkAttributes, linkText, linkUrl, markdownTarget, PLAIN_TAGS, renderFile, renderTable, targetOf, webAddress, WRAPPERS } from './render'
 import { visibleRange } from './section'
-import { live, measure, settings } from './views'
+import { tagName } from './tags'
+import { live, measure, settings, Target } from './views'
 
 // Shows a note as it is meant to be read: marks are hidden, tables and formulas are drawn. Where the cursor is, the text itself
 // stands, so that everything can be edited. The text never changes by being shown.
@@ -74,7 +75,7 @@ const holdMouse = ViewPlugin.fromClass(class {
 
 function linkIn(event: Event): HTMLElement | null {
   const link = event.target instanceof Element ? event.target.closest<HTMLElement>('.link') : null
-  return link && (link.dataset.url ?? link.dataset.name) !== undefined ? link : null
+  return link && (link.dataset.url ?? link.dataset.name ?? link.dataset.tag) !== undefined ? link : null
 }
 /** In a link whose text is being edited a click only moves the cursor. */
 const follows = (link: HTMLElement, event: MouseEvent) => event.button < 2 && (event.ctrlKey || event.metaKey || event.button === 1 || !link.classList.contains('open'))
@@ -118,8 +119,9 @@ function followAtCursor(view: EditorView) {
   }
   return false
 }
-function targetOfNode(state: EditorState, node: SyntaxNode) {
+function targetOfNode(state: EditorState, node: SyntaxNode): Target | null {
   if (node.name === 'WikiLink') return partsOf(state, node)
+  if (node.name === 'Tag') return insideLink(node) ? null : { name: '', anchor: '', tag: tagName(state.sliceDoc(node.from, node.to)) }
   if (node.name === 'Link') {
     const url = linkUrl(node)
     return url ? markdownTarget(state.sliceDoc(url.from, url.to)) : null
@@ -132,26 +134,6 @@ function targetOfNode(state: EditorState, node: SyntaxNode) {
 
 /** The whole tree if it takes only a moment. Otherwise CodeMirror goes on in the background and says when there is more. */
 const treeOf = (state: EditorState): Tree => ensureSyntaxTree(state, state.doc.length, 50) ?? syntaxTree(state)
-
-/** Goes through the tree, also through the notes inside of columns. */
-function walk(tree: Tree, from: number, to: number, enter: (node: SyntaxNodeRef) => boolean | void, state: EditorState) {
-  const visit = (node: SyntaxNodeRef): boolean | void => {
-    if (node.to < from || node.from > to) return false
-    if (node.name === 'FencedCode' && isColumn(state, node)) {
-      enter(node)
-      const text = node.node.getChild('CodeText')
-      const inner = text && node.node.enter(text.from, 1)
-      if (inner?.type.isTop) inner.cursor().iterate(visit)
-      return false
-    }
-    return enter(node)
-  }
-  tree.iterate({ from, to, enter: visit })
-}
-function isColumn(state: EditorState, fence: SyntaxNodeRef) {
-  const info = fence.node.getChild('CodeInfo')
-  return info !== null && MARKDOWN_BLOCK.test(/^\S*/.exec(state.sliceDoc(info.from, info.to))![0])
-}
 
 /** The commands the formulas of a note define, for all of its formulas. */
 const macros = new WeakMap<Text, string>()
@@ -300,6 +282,7 @@ function decorate(view: EditorView): DecorationSet {
   const out: Marked<Decoration>[] = []
   const tree = treeOf(state)
   const blocks = state.field(drawn).set
+  const read = (from: number, to: number) => doc.sliceString(from, to)
   /** Tags such as `<u>` that are still open, per element they are in. */
   let tags: { name: string; from: number; to: number; parent: number }[] = []
   /** Where a table ends whose text is shown. Its rows stay one line each. */
@@ -333,7 +316,7 @@ function decorate(view: EditorView): DecorationSet {
         const marks = ref.node.firstChild && [ref.node.firstChild, ref.node.lastChild!]
         if (name === 'InlineCode' || name === 'Highlight') out.push(Decoration.mark({ class: name === 'InlineCode' ? 'code' : 'marked' }).range(from, to))
         if (marks && !touched(state, from, to)) for (const mark of marks) if (mark.name.endsWith('Mark')) conceal(mark.from, mark.to)
-      } else if (name === 'FencedCode' && !isColumn(state, ref)) lines(from, to, 'code-line', screen)
+      } else if (name === 'FencedCode' && !isColumn(ref, read)) lines(from, to, 'code-line', screen)
       else if (name === 'FrontMatter') lines(from, to, 'front', screen)
       else if (name === 'HorizontalRule') {
         const row = doc.lineAt(from)
@@ -396,6 +379,9 @@ function decorate(view: EditorView): DecorationSet {
         const attributes = linkAttributes(target)
         out.push(Decoration.mark({ attributes: { ...attributes, class: attributes.class + (open ? ' open' : '') } }).range(from, to))
         if (!open) { conceal(marks[0].from, marks[0].to); conceal(marks[1].from, to) }
+      } else if (name === 'Tag') {
+        const target = targetOfNode(state, ref.node)
+        if (target) out.push(Decoration.mark({ attributes: { ...linkAttributes(target), class: touched(state, from, to) ? 'link tag open' : 'link tag' } }).range(from, to))
       } else if (name === 'URL') {
         const target = targetOfNode(state, ref.node)
         if (target) out.push(Decoration.mark({ attributes: { ...linkAttributes(target), class: touched(state, from, to) ? 'link web open' : 'link web' } }).range(from, to))
@@ -419,7 +405,7 @@ function decorate(view: EditorView): DecorationSet {
           if (!touched(state, begin.from, to)) { conceal(begin.from, begin.to); conceal(from, to) }
         }
       }
-    }, state)
+    }, read)
   }
   return Decoration.set(out, true)
 }
@@ -613,7 +599,7 @@ function drawBlocks(state: EditorState, was?: DecorationSet): Drawn {
     const widget = new (node.name === 'Table' ? TableBlock : FormulaBlock)(doc, node.node, first.from, last.to, macrosOf(state, tree))
     out.push(Decoration.replace({ widget, block: true }).range(first.from, last.to))
     return false
-  }, state)
+  }, (from, to) => doc.sliceString(from, to))
   let set = Decoration.set(out, true)
   // What the tree does not reach yet stays as it was.
   if (was && tree.length < doc.length) {
@@ -669,6 +655,18 @@ function blockBeside(state: EditorState, edge: number, dir: -1 | 1) {
   if (beside >= 0 && beside <= state.doc.length) {
     state.field(drawn).set.between(beside, beside, (from, to) => { if (from < to && (dir > 0 ? from : to) === beside) found = { from, to } })
   }
+  return found
+}
+
+/** The cell of a drawn table that shows this place of the note. */
+export function cellAt(view: EditorView, pos: number): HTMLElement | undefined {
+  let found: HTMLElement | undefined
+  view.state.field(drawn).set.between(pos, pos, (from, _, { spec: { widget } }) => {
+    if (!(widget instanceof TableBlock)) return
+    const dom = [...view.contentDOM.querySelectorAll<HTMLElement>('.table')].find(d => d.closest('.cm-content') === view.contentDOM && view.posAtDOM(d) === from)
+    const at = pos - from - (widget.node.from - widget.from)
+    found = [...dom?.querySelectorAll<HTMLElement>('[data-at]') ?? []].findLast(cell => Number(cell.dataset.at) <= at)
+  })
   return found
 }
 

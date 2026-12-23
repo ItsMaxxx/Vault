@@ -1,0 +1,258 @@
+import { EditorView } from '@codemirror/view'
+import { embedAt } from './editor'
+import { allTags, known, linksTo, onIndex, plain, TagCount } from './index'
+import { address, baseName, folderOf, nameKey } from './notes'
+import { byTitle, hitsIn, hitsInName, hitsInPart, parse, Part, partsOf, search } from './search'
+import { showHits, until } from './reveal'
+import { Note, notes } from './sync'
+import { $, button, count, cover, el, layers, uncover } from './ui'
+import { Hit, live, settings } from './views'
+
+// The list beside the page: all notes, all tags, or what was found.
+
+const field = $<HTMLInputElement>('filter')
+const entries = $('entries')
+/** Search only what is on the page. */
+const only = $<HTMLInputElement>('only')
+/** The width at which the list lies above the page, see style.css. */
+const narrow = matchMedia('(max-width: 800px)')
+
+/** So many notes at once, and so many places in each of them. */
+const NOTES = 50, PLACES = 3
+let limit = NOTES
+/** Notes of which all places are shown. */
+const opened = new Set<string>()
+let tagsShown = false
+/** What was searched for before the list was opened anew. */
+let last = ''
+let page: { view: EditorView; note: Note } | undefined
+
+/** A link that a click with Ctrl opens in another tab, like any other. */
+export function noteLink(note: Note, at: number | undefined, run: () => void, ...content: (string | Node)[]) {
+  const a = el('a', '', ...content)
+  a.href = address(note.id, at)
+  a.onclick = e => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return
+    e.preventDefault()
+    run()
+  }
+  return a
+}
+function titleLink(note: Note, title: (string | Node)[], below: string, run = () => { settings.openNote(note.id) }) {
+  const a = noteLink(note, undefined, run, el('span', '', ...title), el('span', 'muted', below))
+  a.classList.add('note')
+  return a
+}
+
+/** Nothing is drawn again as long as it looks the same: whoever is about to tap must not lose it. */
+let shown = ''
+function draw(what: unknown, nodes: () => (string | Node)[]) {
+  const now = JSON.stringify(what)
+  if (now === shown) return
+  shown = now
+  entries.replaceChildren(...nodes())
+}
+
+export function showList() {
+  drawList()
+  for (const a of entries.querySelectorAll<HTMLAnchorElement>('a.note')) a.ariaCurrent = page && a.hash === address(page.note.id) ? 'page' : null
+}
+function drawList() {
+  const input = field.value.trim()
+  $('scope').hidden = !page || !input && !only.checked
+  $('tags-open').ariaPressed = String(tagsShown && !input)
+  if (input && only.checked && page) showPageHits(page.note, input)
+  else if (input) showFound(input)
+  else if (tagsShown) showTags()
+  else {
+    const all = [...notes.values()].sort(byTitle)
+    draw(['all', last, all.map(n => [n.id, n.path])], () => [
+      ...last ? [button(`Letzte Suche: ${last}`, () => searchFor(last))] : [],
+      ...all.map(note => titleLink(note, [baseName(note.path)], folderOf(note.path))),
+      ...all.length ? [] : [el('p', 'muted', 'Noch keine Notizen.')]
+    ])
+  }
+}
+
+function showTags() {
+  const all = allTags()
+  draw(['tags', all], () => all.length ? all.map(tagButton) : [el('p', 'muted', 'Noch keine Tags. Ein Tag schreibst du mit # davor, zum Beispiel #Idee.')])
+}
+function tagButton({ name, count }: TagCount) {
+  const depth = name.split('/').length - 1
+  const b = el('button', 'tag-row', el('span', '', `#${name}`), el('span', 'muted', String(count)))
+  b.style.paddingLeft = `${.5 + depth}rem`
+  b.onclick = () => searchFor(`#${name}`)
+  return b
+}
+
+const OPEN = '\ue000', CLOSE = '\ue001'
+/** The line around a place without the marks of Markdown. What was found in it is marked. */
+function snippet(text: string, hits: Hit[]): (string | Node)[] {
+  const start = text.lastIndexOf('\n', hits[0].from - 1) + 1
+  const newline = text.indexOf('\n', hits[0].from)
+  const end = newline < 0 ? text.length : newline
+  let from = Math.max(start, hits[0].from - 60), to = Math.min(end, Math.max(hits[0].from + 160, hits[0].to))
+  // Not between the halves of an emoji.
+  if (/[\udc00-\udfff]/.test(text[from] ?? '')) from++
+  if (/[\udc00-\udfff]/.test(text[to] ?? '')) to++
+  const inside = hits.filter(h => h.from >= from && h.to <= to)
+  let marked = '', at = from
+  const add = (end: number) => { marked += text.slice(at, end).replace(/[\ue000\ue001]/g, ' '); at = end }
+  for (const h of inside) { add(h.from); marked += OPEN; add(h.to); marked += CLOSE }
+  add(to)
+  const clean = plain(marked)
+  // What was found may be in what is left out, for example in the target of a link.
+  const whole = clean.split(OPEN).length === inside.length + 1 && clean.split(CLOSE).length === inside.length + 1
+  return [from > start ? '…' : '', ...(whole ? clean : marked).split(OPEN).flatMap((part, i) => {
+    const [found, rest] = i ? part.split(CLOSE) : ['', part]
+    return found ? [el('mark', '', found), rest] : [rest]
+  }), to < end ? '…' : ''].filter(Boolean)
+}
+/** All hits in one line are one entry. */
+function byLine(text: string, hits: Hit[]): Hit[][] {
+  const out: Hit[][] = []
+  let end = -1
+  for (const hit of hits) {
+    if (hit.from <= end) { out.at(-1)!.push(hit); continue }
+    out.push([hit])
+    const newline = text.indexOf('\n', hit.from)
+    end = newline < 0 ? text.length : newline
+  }
+  return out
+}
+function inName(name: string, hits: Hit[]): (string | Node)[] {
+  let at = 0
+  const out: (string | Node)[] = []
+  for (const { from, to } of hits) { out.push(name.slice(at, from), el('mark', '', name.slice(from, to))); at = to }
+  return [...out, name.slice(at)].filter(Boolean)
+}
+/** The places in a note, at first only some of them. */
+function placesOf(key: string, note: Note, text: string, rows: Hit[][], run: (hits: Hit[]) => void) {
+  const all = opened.has(key)
+  return [
+    ...(all ? rows : rows.slice(0, PLACES)).map(hits => noteLink(note, hits[0].from, () => run(hits), ...snippet(text, hits))),
+    ...all || rows.length <= PLACES ? [] : [button(`${rows.length - PLACES} weitere`, () => { opened.add(key); showList() })]
+  ]
+}
+
+function showFound(input: string) {
+  const query = parse(input)
+  const found = query.length ? search(query) : []
+  // While a tag is being typed, those it may become.
+  const typed = nameKey(input.slice(1))
+  const tags = /^#[^\s#]+$/.test(input) ? allTags().filter(t => t.key.includes(typed) && t.key !== typed).slice(0, 8) : []
+  const rows = found.slice(0, limit).map(({ note }) => {
+    const { text } = known.get(note)!
+    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).map(l => baseName(l.from.path))
+    const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
+    return { note, text, below, lines: byLine(text, hitsIn(note, query)) }
+  })
+  const missing = [...notes.values()].filter(n => !known.has(n)).length
+  draw(['found', input, tags, found.length, missing, limit, rows.map(r => [r.note.id, r.note.path, r.below, opened.has(r.note.id), r.lines.map((h, i) => i < PLACES || opened.has(r.note.id) ? [h, snippetKey(r.text, h)] : 0)])], () => [
+    ...tags.map(tagButton),
+    el('p', 'muted', found.length ? count(found.length, 'Notiz', 'Notizen') : 'Nichts gefunden.'),
+    ...missing ? [el('p', 'muted', `Noch nicht durchsucht: ${count(missing, 'Notiz', 'Notizen')}`)] : [],
+    ...rows.map(({ note, text, below, lines }) => el('div', 'source',
+      titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id))),
+      ...placesOf(note.id, note, text, lines, hits => leave(() => settings.openNote(note.id, hits[0].from, hits))))),
+    ...found.length > limit ? [button('Mehr anzeigen', () => { limit += NOTES; showList() })] : []
+  ])
+}
+/** A line that has changed must be drawn again, even if the places in it are the same. */
+const snippetKey = (text: string, [{ from }]: Hit[]) => text.slice(Math.max(0, from - 60), from + 160)
+
+function showPageHits(note: Note, input: string) {
+  const parts = partsOf(note).map(part => ({ part, text: known.get(part.note)!.text, hits: hitsInPart(part, input) })).filter(p => p.hits.length)
+    .map(p => ({ ...p, key: `${p.part.note.id} ${p.part.from}`, lines: byLine(p.text, p.hits) }))
+  const sum = parts.reduce((n, p) => n + p.hits.length, 0)
+  draw(['page', input, note.id, sum, parts.map(({ part, text, key, lines }) => [key, part.note.path, part.steps, opened.has(key), lines.map((h, i) => i < PLACES || opened.has(key) ? [h, snippetKey(text, h)] : 0)])], () => [
+    el('p', 'muted', sum ? count(sum, 'Stelle', 'Stellen') : known.has(note) ? 'Nichts gefunden.' : 'Wird geladen …'),
+    ...parts.map(({ part, text, key, lines }) => el('div', 'source',
+      titleLink(part.note, [baseName(part.note.path)], part.steps.length ? 'eingebettet' : 'diese Seite', () => reveal(part, lines[0])),
+      ...placesOf(key, part.note, text, lines, hits => reveal(part, hits))))
+  ])
+}
+
+/** Goes to a place in the page, also inside of the notes embedded in it. */
+async function reveal(part: Part, hits: Hit[]) {
+  await uncover(0)
+  document.body.classList.remove('list')
+  let view = page?.view
+  for (const step of part.steps) {
+    if (!view || !live.has(view) || step > view.state.doc.length) break
+    const outer: EditorView = view
+    outer.dispatch({ effects: EditorView.scrollIntoView(step, { y: 'center' }) })
+    view = await until(() => live.has(outer) ? embedAt(outer, step) : undefined)
+  }
+  // Something has changed in between. Then the note itself has it.
+  if (!view || !live.has(view)) return settings.openNote(part.note.id, hits[0].from, hits)
+  await showHits(view, hits)
+}
+
+/** Something that was found is opened, so what was searched for is still of use. */
+function leave(open: () => void) {
+  last = field.value.trim()
+  open()
+}
+
+function openList() {
+  if (!narrow.matches || document.body.classList.contains('list')) return
+  document.body.classList.add('list')
+  cover({ close: () => document.body.classList.remove('list') })
+}
+/** Shows in the list what fits to this. Without a text it only gets ready for typing. */
+export async function searchFor(text: string, onPage = false) {
+  if (layers.some(l => l.dialog)) await uncover(0)
+  if (text) field.value = text
+  only.checked = onPage && page !== undefined
+  limit = NOTES
+  opened.clear()
+  openList()
+  showList()
+  if (text) entries.scrollTop = 0
+}
+/** What is marked is most likely what somebody wants to search for. */
+function selected() {
+  const text = getSelection()?.toString().trim() ?? ''
+  return text.length <= 100 && !text.includes('\n') ? text : ''
+}
+export async function startSearch(onPage: boolean) {
+  await searchFor(selected(), onPage)
+  field.focus()
+  field.select()
+}
+
+/** Called when another note is on the screen, or none. A search in a page ends with it. */
+export function pageShown(now: typeof page) {
+  const other = now?.note !== page?.note
+  page = now
+  if (other && only.checked) { only.checked = false; field.value = '' }
+  showList()
+}
+
+field.oninput = () => { limit = NOTES; opened.clear(); showList(); entries.scrollTop = 0 }
+field.onkeydown = e => {
+  if (e.key !== 'Enter' || e.isComposing || !field.value.trim()) return
+  // On a phone the keyboard makes room for what was found.
+  if (matchMedia('(pointer: coarse)').matches) field.blur()
+  else entries.querySelector('a')?.click()
+}
+only.onchange = () => { opened.clear(); showList() }
+$('menu').onclick = () => {
+  field.value = ''
+  only.checked = false
+  tagsShown = false
+  openList()
+  showList()
+}
+$('list-close').onclick = () => { document.body.classList.remove('list'); uncover(0) }
+$('tags-open').onclick = () => {
+  tagsShown = Boolean(field.value.trim()) || !tagsShown
+  field.value = ''
+  only.checked = false
+  showList()
+  entries.scrollTop = 0
+}
+onIndex.add(() => { if (field.value.trim() || tagsShown) showList() })
+export const hasPage = () => page !== undefined

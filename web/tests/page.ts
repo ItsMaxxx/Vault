@@ -49,7 +49,7 @@ export async function create(page: Page, name: string) {
 export async function openNote(page: Page, name: string) {
   if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
   await page.locator('#filter').fill(name)
-  await page.locator('#entries a').filter({ has: page.getByText(name, { exact: true }) }).click()
+  await page.locator('#entries a.note > span:first-child').filter({ hasText: new RegExp(`^${RegExp.escape(name)}$`) }).click()
   await expect(page.locator('#title')).toContainText(name)
 }
 

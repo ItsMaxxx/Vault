@@ -26,7 +26,11 @@ web/                   Website; darin src/
                        links.ts      findet Links, nach denselben Regeln wie vault-md
                        markdown.ts   Grammatik: Markdown mit den Zusätzen von Obsidian
                        preview.ts    zeigt Links, Tabellen, Checkboxen und Formeln statt ihres Textes
-                       backlinks.ts  welche Notizen wohin verlinken
+                       index.ts      Text, Links und Tags aller Notizen, für alles, was darin sucht
+                       tags.ts       was ein Tag ist, auch im Kopfbereich
+                       fold.ts       Vergleich ohne Groß/Klein und Akzente
+                       search.ts     Suche in Texten und Namen, finder.ts die Liste neben der Notiz,
+                                     quick.ts der Schnellöffner, reveal.ts zeigt eine Fundstelle
                        files.ts      Anhänge: Liste, Inhalte auf dem Gerät, Hochladen
                        attach.ts     Einfügen: Zwischenablage, Ziehen, Auswählen, Kamera
                        pictures.ts   Bilder in der Notiz
@@ -179,6 +183,19 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 
 **Verlinkt von.** Unter jeder Notiz steht, welche anderen hierher verlinken, mit der Zeile um den Link. Das berechnet jedes Gerät selbst aus den Notizen, die es hat, also auch ohne Verbindung.
 
+**Suchen.** Gesucht wird auf dem Gerät, denn es hat alle Notizen; der Server hat damit nichts zu tun, und ohne Verbindung geht dasselbe. Sollte ein Gerät einmal nicht mehr alle Notizen bekommen (Rechte, fremder Rechner), sucht es nur in denen, die es hat. Neues ist nach etwa einer halben Sekunde auffindbar, in sehr langen Notizen nach ein paar Sekunden. Fehlen noch Notizen, sagt die Liste, wie viele.
+
+- Mehrere Wörter müssen alle vorkommen, im Text, im Namen, im Ordner oder in einem weiteren Namen (`aliases` im Kopfbereich). `"…"` (auch „…“) hält Wörter zusammen, `-` schließt aus, `OR` trennt Möglichkeiten und bindet schwächer als das Leerzeichen. `tag:` oder `#`, `path:` (Ordner und Name) und `file:` (Name) schränken ein. Klammern, reguläre Ausdrücke, `section:`, `line:` und Eigenschaften gibt es nicht.
+- Groß und klein ist gleich, ß und ss auch. Ohne Akzente getippt findet ein Wort auch die Schreibung mit; mit Umlaut getippt findet es nur diese.
+- Durchsucht wird der Text, wie er in der Datei steht: `fett gedruckt` findet `**fett** gedruckt` nicht als zusammenhängende Wörter.
+- Zuerst kommt eine Notiz, die genau so heißt, dann eine mit genau so einem weiteren Namen, dann Teile von Namen, Treffer in Überschriften und im Text. Ein einzelner Buchstabe wird nur in Namen gesucht.
+- „Nur auf dieser Seite“ (Strg+F) sucht genau das, was im Feld steht, in der offenen Notiz und in allem, was sie einbettet, und führt zur Stelle in der Seite. Die Suche des Browsers kann das nicht, weil nur gezeichnet ist, was auf dem Bildschirm steht; ein zweites Strg+F im Feld öffnet sie trotzdem. Die Suche endet, wenn eine andere Notiz geöffnet wird.
+- Die Stelle wird 5 Sekunden lang hervorgehoben. Das ist nur Anzeige und ändert die Notiz nie.
+
+**Tags.** Ein Tag ist `#` und danach alles bis zu einem Leerzeichen oder Satzzeichen; `/`, `-` und `_` gehören dazu, und mindestens ein Zeichen darf keine Ziffer sein. Davor steht ein Leerzeichen oder nichts. In Code, Formeln, Adressen und dem Text eines Links ist es keiner. Dazu kommen `tags` und `tag` im Kopfbereich, als Liste oder in einer Zeile. Groß und klein ist gleich, `#Tee` findet auch `#Tee/Grün`. Was gezählt wird, ist genau das, was der Editor als Tag zeigt: Beides liest dieselbe Grammatik. Tags umbenennen geht nicht, Tags aus eingebetteten Notizen zählen nur für diese. Ausnahme gegenüber Obsidian: `%%Kommentare%%` kennt Vault noch nicht und zählt Tags darin mit.
+
+**Schnellöffner.** Strg+O oder die Lupe: ein paar Buchstaben eines Namens oder weiteren Namens, auch mit Lücken, solange sie Wortanfänge treffen. Ohne Eingabe stehen dort die zuletzt geöffneten; der Browser merkt sich dafür nur ihre Nummern (`localStorage`). Von hier aus lässt sich auch in allen Texten suchen, ein Anhang öffnen und eine Notiz anlegen (Umschalt+Enter).
+
 **Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
 
 **Dateien der Website.** Der Service Worker legt jede Fassung in einen eigenen Zwischenspeicher und prüft jede Datei gegen ihre Prüfsumme. Eine neue Fassung gilt ab dem nächsten Öffnen, nie halb. Was unter `/assets/` liegt, trägt eine Prüfsumme im Namen und wird aus der vorigen Fassung übernommen, statt es neu zu laden. Der Server beantwortet fehlende Dateien mit 404, nicht mit der Startseite.
@@ -274,4 +291,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.base`, `.canvas`, Gliederung, Suche im Text, Vorschläge beim Tippen von `[[`, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.base`, `.canvas`, Gliederung, Tags umbenennen, Suchen und Ersetzen, Vorschläge beim Tippen von `[[` und `#`, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.

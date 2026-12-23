@@ -13,12 +13,14 @@
 <body>
 <nav id="list" aria-label="Notizen">
   <div class="bar">
-    <input id="filter" type="search" placeholder="Notizen filtern" aria-label="Notizen filtern" autocomplete="off">
+    <input id="filter" type="search" placeholder="Suchen" aria-label="Notizen und Text suchen" autocomplete="off" enterkeyhint="search">
     <button id="new">Neu</button>
     <button id="list-close" class="phone" aria-label="Liste schließen">✕</button>
   </div>
+  <label id="scope" class="choice" hidden><input id="only" type="checkbox" class="task">Nur auf dieser Seite</label>
   <div id="entries"></div>
   <div class="foot">
+    <button id="tags-open" class="plain" aria-pressed="false">Tags</button>
     <button id="trash-open" class="plain">Papierkorb</button>
     <button id="account-open" class="plain" hidden>Konto</button>
   </div>
@@ -27,6 +29,7 @@
   <header id="bar">
     <button id="menu" class="phone" aria-label="Liste öffnen">☰</button>
     <h1 id="title"></h1>
+    <button id="quick-open" class="icon" aria-label="Notiz öffnen" title="Notiz öffnen (Strg+O)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button>
     <button id="attach" class="icon" aria-label="Bild oder Datei einfügen" title="Bild oder Datei einfügen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5 12 19.4a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.7"/></svg></button>
     <button id="status" class="plain" aria-live="polite"></button>
     <button id="signin" class="main" hidden>Anmelden</button>
@@ -58,6 +61,13 @@
     <p class="muted">Mit „Ordner/“ davor liegt die Notiz in einem Ordner.</p>
     <button id="name-ok" class="main" value="ok"></button>
   </form>
+</dialog>
+<dialog id="quick" aria-label="Notiz öffnen">
+  <form id="quick-form" class="bar">
+    <input id="quick-input" type="search" placeholder="Notiz öffnen" aria-label="Notiz öffnen" autocomplete="off" enterkeyhint="go" role="combobox" aria-expanded="true" aria-controls="quick-list">
+    <button id="quick-close" type="button">Schließen</button>
+  </form>
+  <div id="quick-list" role="listbox" aria-label="Notizen"></div>
 </dialog>
 <dialog id="viewer" aria-labelledby="viewer-title">
   <div class="bar"><span><strong id="viewer-title"></strong><span id="viewer-place" class="muted"></span></span><button id="viewer-close">Schließen</button><span id="viewer-tools" class="buttons"></span></div>

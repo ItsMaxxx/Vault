@@ -11,7 +11,8 @@ import { onFiles } from './files'
 import { findNote, getNote } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
 import { isFile } from './render'
-import { findSection, Range, sectionOnly, visibleRange } from './section'
+import { foundMarks } from './reveal'
+import { embedIn, findSection, MAX_DEPTH, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
 import { notes, onNames } from './sync'
 import { live, measure, settings } from './views'
@@ -26,9 +27,6 @@ onNames.add(() => {
   names = now
 })
 onFiles.add(refreshLinks)
-
-const MAX_DEPTH = 3
-const EMBED = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/
 
 const look = syntaxHighlighting(HighlightStyle.define([
   { tag: t.heading1, fontSize: '1.5em', fontWeight: '700' },
@@ -137,7 +135,7 @@ function embedDecorations(state: EditorState, page: string, trail: Y.Text[]): De
   let from = first.from
   for (const text of state.doc.iterLines(first.number, state.doc.lineAt(shown.to).number + 1)) {
     const to = from + text.length
-    const target = EMBED.exec(text)?.[1].trim()
+    const target = embedIn(text)
     // Pictures and other files are drawn by the preview.
     if (target && !isFile(target.split('#')[0])) {
       const count = seen.get(target) ?? 0
@@ -180,16 +178,19 @@ function enterEmbed(dir: -1 | 1) {
     if (!sel.empty || settings.mode === 'sheet') return false
     const here = view.state.doc.lineAt(sel.head)
     const n = dir > 0 ? here.number : here.number - 1
-    if (n < 1 || !EMBED.test(view.state.doc.line(n).text)) return false
-    const at = view.state.doc.line(n).to
-    for (const [inner] of live) {
-      const dom = inner.dom.parentElement
-      if (!dom?.classList.contains('embed') || dom.closest('.cm-editor') !== view.dom || view.posAtDOM(dom) !== at) continue
-      const range = inner.state.field(visibleRange, false) ?? { from: 0, to: inner.state.doc.length }
-      focusAt(inner, dir > 0 ? range.from : range.to)
-      return true
-    }
-    return false
+    if (n < 1 || !embedIn(view.state.doc.line(n).text)) return false
+    const inner = embedAt(view, view.state.doc.line(n).to)
+    if (!inner) return false
+    const range = inner.state.field(visibleRange, false) ?? { from: 0, to: inner.state.doc.length }
+    focusAt(inner, dir > 0 ? range.from : range.to)
+    return true
+  }
+}
+/** The editor of the embed whose line ends here, if it is drawn at the moment. */
+export function embedAt(view: EditorView, at: number): EditorView | undefined {
+  for (const [inner] of live) {
+    const dom = inner.dom.parentElement
+    if (dom?.classList.contains('embed') && dom.closest('.cm-editor') === view.dom && view.posAtDOM(dom) === at) return inner
   }
 }
 
@@ -237,6 +238,7 @@ export function createEditor(o: EditorOptions): EditorView {
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
         preview,
+        foundMarks,
         attachFiles,
         keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
         look,
