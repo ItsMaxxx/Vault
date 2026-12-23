@@ -1,0 +1,38 @@
+filters: file.inFolder("Getränke")
+formulas:
+  Einschätzung: if(Koffein > 50, "stark", if(Koffein > 0, "mittel", "ohne"))
+properties:
+  note.Koffein:
+    displayName: Koffein (mg)
+views:
+  - type: table
+    name: Alle
+    order:
+      - file.name
+      - Art
+      - Koffein
+      - formula.Einschätzung
+      - Wertung
+      - Probiert
+      - Zuhause
+    sort:
+      - property: Wertung
+        direction: DESC
+  - type: table
+    name: Nach Art
+    groupBy:
+      property: Art
+      direction: ASC
+    order:
+      - file.name
+      - Koffein
+      - Wertung
+  - type: cards
+    name: Karten
+    image: note.Bild
+    imageAspectRatio: 0.6
+    order:
+      - file.name
+      - Art
+      - Wertung
+      - Passt zu

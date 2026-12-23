@@ -3,15 +3,19 @@ import { cursorLineBoundaryBackward, cursorLineBoundaryForward, selectLineBounda
 import { EditorSelection, EditorState, Extension, Prec, Range as Marked, SelectionRange, StateEffect, StateField, Text } from '@codemirror/state'
 import { Command, Decoration, DecorationSet, EditorView, keymap, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view'
 import { SyntaxNode, SyntaxNodeRef, Tree } from '@lezer/common'
+import type * as Y from 'yjs'
+import { BaseBlock } from './base-view'
 import { findFile } from './files'
 import { inSingleQuotes, wikiParts } from './links'
 import { isColumn, obsidianMarkdown, walk } from './markdown'
 import { definitions, formula } from './math'
+import { enterPanel, PanelBlock } from './panel'
 import { isPicture, pictureHeight, pictureSize } from './pictures'
+import { readProperties } from './properties'
 import { BREAK, element, Embedded, embeddedFile, imageLabel, imageTarget, insideLink, linkAttributes, linkText, linkUrl, markdownTarget, PLAIN_TAGS, renderFile, renderTable, targetOf, webAddress, WRAPPERS } from './render'
 import { visibleRange } from './section'
 import { tagName } from './tags'
-import { live, measure, settings, Target } from './views'
+import { host, live, measure, settings, Target } from './views'
 
 // Shows a note as it is meant to be read: marks are hidden, tables and formulas are drawn. Where the cursor is, the text itself
 // stands, so that everything can be edited. The text never changes by being shown.
@@ -73,7 +77,7 @@ const holdMouse = ViewPlugin.fromClass(class {
 
 // --- Links
 
-function linkIn(event: Event): HTMLElement | null {
+export function linkIn(event: Event): HTMLElement | null {
   const link = event.target instanceof Element ? event.target.closest<HTMLElement>('.link') : null
   return link && (link.dataset.url ?? link.dataset.name ?? link.dataset.tag) !== undefined ? link : null
 }
@@ -91,7 +95,7 @@ const followLinks = EditorView.domEventHandlers({
   click: follow,
   auxclick: follow
 })
-function follow(event: MouseEvent, view: EditorView) {
+export function follow(event: MouseEvent, view: EditorView) {
   const link = linkIn(event)
   if (!link || !follows(link, event)) return false
   // An embed on a phone opens its sheet on every other tap.
@@ -316,8 +320,12 @@ function decorate(view: EditorView): DecorationSet {
         const marks = ref.node.firstChild && [ref.node.firstChild, ref.node.lastChild!]
         if (name === 'InlineCode' || name === 'Highlight') out.push(Decoration.mark({ class: name === 'InlineCode' ? 'code' : 'marked' }).range(from, to))
         if (marks && !touched(state, from, to)) for (const mark of marks) if (mark.name.endsWith('Mark')) conceal(mark.from, mark.to)
-      } else if (name === 'FencedCode' && !isColumn(ref, read)) lines(from, to, 'code-line', screen)
-      else if (name === 'FrontMatter') lines(from, to, 'front', screen)
+      } else if (name === 'FencedCode' && !isColumn(ref, read) || name === 'FrontMatter') {
+        let covered = false
+        blocks.between(from, to, (a, b) => { if (a < b) { covered = true; return false } })
+        if (covered) return false
+        lines(from, to, name === 'FrontMatter' ? 'front' : 'code-line', screen)
+      }
       else if (name === 'HorizontalRule') {
         const row = doc.lineAt(from)
         if (!touched(state, row.from, row.to)) { out.push(line('rule').range(row.from)); conceal(from, to) }
@@ -481,7 +489,7 @@ const edges = [['Home', 'Cmd-ArrowLeft', cursorLineBoundaryBackward, selectLineB
 /** Text marked in a drawn table is only there to be copied. For the editor its old cursor still counts, somewhere else in the note. */
 function markedInBlock(view: EditorView): boolean {
   const { anchorNode } = getSelection()!
-  const block = (anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement)?.closest('.table, .formula, .attachment')
+  const block = (anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement)?.closest('.table, .formula, .attachment, .properties, .base')
   return block?.closest('.cm-content') === view.contentDOM
 }
 /** Behind a formula at the end of a line, a phone would put the cursor at its start. */
@@ -503,6 +511,13 @@ const guardInput = Prec.highest(EditorView.domEventHandlers({
     // A key may come before the browser gets around to the end of the click.
     if (!['Control', 'Meta', 'Shift', 'Alt'].includes(event.key)) view.plugin(holdMouse)?.settle()
     return markedInBlock(view) && !((event.ctrlKey || event.metaKey) && event.key.length === 1) && !['Control', 'Meta', 'Shift', 'Alt', 'Escape'].includes(event.key) && !/^F\d/.test(event.key)
+  },
+  // Who comes with the Tab key has no cursor yet if the note begins with something drawn. The first letters would be lost.
+  focus(_, view) {
+    if (view.state.field(shown).held || getSelection()!.anchorNode && !markedInBlock(view)) return false
+    const at = view.domAtPos(view.state.selection.main.head)
+    getSelection()!.collapse(at.node, at.offset)
+    return false
   },
   // Composing over several differently formatted pieces doubles the first letter in Chrome. So what is selected goes before it begins.
   compositionstart(_, view) {
@@ -578,7 +593,27 @@ function drawBlocks(state: EditorState, was?: DecorationSet): Drawn {
   const { doc } = state
   const { from: start, to: stop } = state.field(visibleRange, false) ?? { from: 0, to: doc.length }
   const out: Marked<Decoration>[] = []
+  const { base, place } = state.facet(host)
+  if (base) return { set: wholeBase(state, base.view, base.self), tree }
+  let bases = 0
   walk(tree, start, stop, node => {
+    if (node.name === 'FrontMatter') {
+      const last = doc.lineAt(node.to)
+      const properties = !start && last.to <= stop && !touched(state, 0, last.to) && readProperties(doc.sliceString(0, Math.min(last.to + 1, doc.length)))
+      if (properties) out.push(Decoration.replace({ widget: new PanelBlock(properties, doc.sliceString(0, last.to), names), block: true }).range(0, last.to))
+      return false
+    }
+    if (node.name === 'FencedCode') {
+      const source = baseSource(doc, node.node)
+      const first = doc.lineAt(node.from), last = doc.lineAt(node.to)
+      if (source === undefined || first.from < start || last.to > stop || /[^\s>]/.test(doc.sliceString(first.from, node.from))) return false
+      const key = `${place}*${bases++}`
+      // While somebody is writing in it, what comes of it stands below.
+      const open = touched(state, first.from, last.to)
+      const widget = new BaseBlock(source, '', key, undefined, open ? -1 : first.to + 1 - first.from, doc.sliceString(first.from, node.from).includes('>'))
+      out.push(open ? Decoration.widget({ widget, block: true, side: 1 }).range(last.to) : Decoration.replace({ widget, block: true }).range(first.from, last.to))
+      return false
+    }
     if (node.name === 'WikiLink' || node.name === 'Image') {
       const what = embeddedFile(doc, node)
       const row = doc.lineAt(node.from)
@@ -609,8 +644,26 @@ function drawBlocks(state: EditorState, was?: DecorationSet): Drawn {
   }
   return { set, tree }
 }
+/** A note that is nothing but the definition of a base. Its text is shown to whoever wants to change it. */
+function wholeBase(state: EditorState, view: string, self?: Y.Text): DecorationSet {
+  const { doc } = state
+  const writing = state.field(shown).ranges.length > 0
+  const widget = new BaseBlock(doc.toString(), view, state.facet(host).place, self, writing ? -1 : 0, false)
+  return Decoration.set(writing || !doc.length ? Decoration.widget({ widget, block: true, side: 1 }).range(doc.length) : Decoration.replace({ widget, block: true }).range(0, doc.length))
+}
+/** What stands in a ```base block, without the marks of a quote around it. */
+function baseSource(doc: Text, fence: SyntaxNode): string | undefined {
+  const info = fence.getChild('CodeInfo')
+  // Without its end the rest of the note would belong to it.
+  if (!info || !/^base(?=\s|$)/.test(doc.sliceString(info.from, info.to)) || fence.getChildren('CodeMark').length < 2) return
+  const first = doc.lineAt(fence.from).number + 1, last = doc.lineAt(fence.to).number
+  const lines = []
+  for (let n = first; n < last; n++) lines.push(doc.line(n).text.replace(/^(?:[ \t]*>[ \t]?)+/, ''))
+  const indent = Math.min(...lines.filter(l => l.trim()).map(l => /^ */.exec(l)![0].length))
+  return lines.map(l => l.slice(Number.isFinite(indent) ? indent : 0)).join('\n')
+}
 /** Blocks that hold no others. In a paragraph there may be pictures. */
-const LEAF = /^(ATXHeading\d|SetextHeading\d|FrontMatter|HTMLBlock|CodeBlock|Task|HorizontalRule)$/
+const LEAF = /^(ATXHeading\d|SetextHeading\d|HTMLBlock|CodeBlock|Task|HorizontalRule)$/
 
 const drawn = StateField.define<Drawn>({
   create: state => drawBlocks(state),
@@ -644,6 +697,8 @@ function enterBlock(dir: -1 | 1, sideways: boolean) {
       const { head } = view.moveVertically(main, dir > 0)
       if (head !== main.head && head > row.from && head < row.to) return false
     }
+    // The fields of the properties, not their text.
+    if (dir < 0 && !block.from && enterPanel(view)) return true
     const at = dir > 0 ? block.from : sideways ? block.to : doc.lineAt(block.to).from
     view.dispatch({ selection: { anchor: at }, scrollIntoView: true, userEvent: 'select' })
     return true
@@ -658,14 +713,15 @@ function blockBeside(state: EditorState, edge: number, dir: -1 | 1) {
   return found
 }
 
-/** The cell of a drawn table that shows this place of the note. */
+/** The cell of a drawn table that shows this place of the note, or its row in the properties. */
 export function cellAt(view: EditorView, pos: number): HTMLElement | undefined {
   let found: HTMLElement | undefined
   view.state.field(drawn).set.between(pos, pos, (from, _, { spec: { widget } }) => {
-    if (!(widget instanceof TableBlock)) return
-    const dom = [...view.contentDOM.querySelectorAll<HTMLElement>('.table')].find(d => d.closest('.cm-content') === view.contentDOM && view.posAtDOM(d) === from)
-    const at = pos - from - (widget.node.from - widget.from)
-    found = [...dom?.querySelectorAll<HTMLElement>('[data-at]') ?? []].findLast(cell => Number(cell.dataset.at) <= at)
+    if (!(widget instanceof TableBlock || widget instanceof PanelBlock)) return
+    const dom = [...view.contentDOM.querySelectorAll<HTMLElement>('.table, .properties')].find(d => d.closest('.cm-content') === view.contentDOM && view.posAtDOM(d) === from)
+    const at = widget instanceof TableBlock ? pos - from - (widget.node.from - widget.from) : pos
+    const cells = [...dom?.querySelectorAll<HTMLElement>('[data-at]') ?? []]
+    found = dom?.classList.contains('closed') ? dom : cells.findLast(cell => Number(cell.dataset.at) <= at)
   })
   return found
 }
@@ -676,8 +732,9 @@ export function refreshLinks() {
   for (const [view] of live) view.dispatch({ effects: renamed.of(null) })
 }
 
-export const preview: Extension = [
-  obsidianMarkdown,
+export const preview = (base: boolean): Extension => [
+  // The definition of a base is no Markdown.
+  base ? [] : obsidianMarkdown,
   shown,
   drawn,
   followLinks,
@@ -686,6 +743,12 @@ export const preview: Extension = [
   guardInput,
   clickBehind,
   EditorView.focusChangeEffect.of((_, on) => focused.of(on)),
+  // Who presses a button in a drawn block that leads back into the text is faster than CodeMirror, which then says that the focus has gone.
+  EditorView.updateListener.of(({ view, focusChanged }) => {
+    if (focusChanged && view.hasFocus !== view.state.field(shown).focused) queueMicrotask(() => {
+      if (live.has(view) && view.hasFocus !== view.state.field(shown).focused) view.dispatch({ effects: focused.of(view.hasFocus) })
+    })
+  }),
   keymap.of([
     ...edges.flatMap(([key, mac, run, shift]) => [{ key, run: toEdge(run), shift: toEdge(shift) }, { mac, run: toEdge(run), shift: toEdge(shift) }]),
     { key: 'ArrowDown', run: enterBlock(1, false) }, { key: 'ArrowUp', run: enterBlock(-1, false) },

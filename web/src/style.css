@@ -196,6 +196,93 @@ pre { max-height: 38dvh; margin: .75rem 0; overflow-y: auto; white-space: pre-wr
 @media (pointer: coarse) { #format-toggle { display: none; } }
 @media (pointer: coarse) { .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { padding-block: .55rem; } }
 
+/* The properties at the top of a note. CodeMirror does not see a margin, and would take a click below it for another line. */
+.properties { padding: .1rem 0 1.3rem; background: linear-gradient(var(--line), var(--line)) 0 calc(100% - .8rem) / 100% 1px no-repeat; line-height: 1.45; }
+.properties.closed { padding-bottom: .9rem; }
+.properties.closed :is(.property-list, .property-add) { display: none; }
+.properties button { min-height: 2rem; padding: .15rem .4rem; border: 0; background: none; color: var(--muted); font-size: .9rem; text-align: left; }
+.properties button:not(:disabled):hover { background: light-dark(#f0f1f4, #2a2e33); }
+.property-arrow { display: inline-block; width: 1rem; }
+.property { display: grid; grid-template-columns: minmax(7rem, 11rem) minmax(0, 1fr); align-items: start; gap: 0 .5rem; border-radius: 6px; scroll-margin: 5rem; }
+.properties .property-name { display: flex; gap: .4rem; min-height: 2.2rem; align-items: center; color: inherit; overflow-wrap: anywhere; line-height: 1.25; }
+.properties .property-name:disabled { cursor: inherit; }
+.property-name > :last-child { min-width: 0; }
+.property-sign { flex: none; width: 1.2rem; color: var(--muted); text-align: center; }
+.property-value { min-height: 2.2rem; }
+.property :is(input:not(.task), textarea, .property-words, .property-raw), .property-text::after { width: 100%; min-height: 2.2rem; margin: 0; padding: .35rem .5rem; border: 1px solid transparent; border-radius: 6px; background: none; color: inherit; font: inherit; line-height: 1.45; }
+.property :is(input:not(.task), textarea):hover:not(:disabled), .property-text.linked:hover .property-words { border-color: var(--line); }
+.property :is(input:not(.task), textarea):focus { border-color: var(--accent); outline: none; }
+.property input[aria-invalid=true] { border-color: light-dark(#c22, #ff7b72); }
+.property ::placeholder { color: var(--muted); opacity: .7; }
+.property input:is([type=date], [type=datetime-local]) { width: auto; max-width: 100%; justify-self: start; }
+.property div:has(> .task) { display: flex; align-items: center; padding: 0 .55rem; }
+/* The copy of the text makes the field as high as it has to be. */
+.property-text { display: grid; }
+.property-text > *, .property-text::after { grid-area: 1 / 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.property-text::after { content: attr(data-text); visibility: hidden; pointer-events: none; }
+.property-text textarea { resize: none; overflow: hidden; }
+.property-text:not(.linked) .property-words, .property-text.linked textarea { display: none; }
+.property-words { cursor: text; }
+.property .property-raw { max-height: 9rem; overflow: auto; color: var(--muted); font-family: ui-monospace, monospace; font-size: .85rem; white-space: pre-wrap; cursor: text; }
+.property-chips { display: flex; flex-wrap: wrap; gap: .25rem; align-items: center; padding: .15rem .5rem; border: 1px solid transparent; border-radius: 6px; cursor: text; }
+.property-chips:focus-within { border-color: var(--accent); }
+.property .property-chips input, .property .property-chips input:is(:hover, :focus) { flex: 1 1 5rem; width: 5rem; min-height: 1.8rem; padding: .1rem 0; border-color: transparent; }
+.chip { display: inline-flex; align-items: center; max-width: 100%; border: 1px solid var(--line); border-radius: 1em; background: var(--side); }
+.chip-text { padding: .1rem .15rem .1rem .6rem; overflow-wrap: anywhere; }
+.chip > .chip-text:last-child { padding-right: .6rem; }
+.chip .link.tag { padding: 0; background: none; }
+.properties .chip button { flex: none; min-height: 1.6rem; min-width: 1.5rem; padding: 0 .35rem; border-radius: 1em; line-height: 1; }
+@media (pointer: coarse) { .properties .chip button { min-height: 2.1rem; min-width: 2.1rem; } }
+@media (max-width: 600px) { .property { grid-template-columns: minmax(6rem, 34%) minmax(0, 1fr); } }
+
+/* A menu, or what is offered for a field. */
+.popup { position: fixed; z-index: 18; box-sizing: border-box; min-width: min(14rem, 90vw); max-width: min(24rem, calc(100vw - 16px)); overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; background: light-dark(#fff, #24272b); box-shadow: 0 6px 24px #0003; line-height: 1.4; }
+.option { display: flex; gap: 1rem; justify-content: space-between; align-items: baseline; padding: .35rem .7rem; cursor: pointer; }
+.option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.option:hover { background: light-dark(#f0f1f4, #2a2e33); }
+.option[aria-selected=true] { background: light-dark(#e2dffa, #38335c); }
+@media (pointer: coarse) { .option { padding-block: .6rem; } }
+.ask > input { position: sticky; top: 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.ask > input:focus { outline: none; }
+.popup .error { margin: 0; padding: .4rem .7rem; color: light-dark(#c22, #ff7b72); font-size: .9rem; }
+.property-menu { display: flex; flex-direction: column; gap: .4rem; padding: .7rem; }
+.property-menu .error { padding: 0; }
+.property-menu button { text-align: left; }
+.property-kinds { display: grid; grid-template-columns: 1fr 1fr; gap: .3rem; }
+.property-kinds button { display: flex; gap: .3rem; align-items: center; padding: .25rem .5rem; font-size: .9rem; line-height: 1.2; }
+.property-kinds [aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+
+/* Tables and cards made of notes. */
+.base { padding: .3rem 0; line-height: 1.45; }
+.base.quote { padding-left: .8rem; border-left: 3px solid var(--line); }
+.base-head { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; min-height: 2.2rem; }
+.base-views { flex: 1; display: flex; flex-wrap: wrap; gap: .25rem; min-width: 0; font-weight: 600; }
+.base-head button { min-height: 2rem; padding: .1rem .7rem; font-size: .9rem; }
+.base-views [aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.base-notice { margin: .2rem 0; padding: .4rem .7rem; border-radius: 8px; background: var(--side); color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+.base-notice.error { color: light-dark(#c22, #ff7b72); }
+.base-body > p { margin: .3rem 0; }
+.base .table td { max-width: 26rem; overflow-wrap: anywhere; white-space: pre-line; }
+.base .table td.number { text-align: right; font-variant-numeric: tabular-nums; }
+.base .task { margin: 0; cursor: default; }
+.base-group th { border-inline: 0; background: none; padding-top: .8rem; }
+.base h4 { margin: .9rem 0 .4rem; font-size: 1rem; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--card), 100%), 1fr)); gap: .7rem; padding: .3rem 0; }
+.card { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: light-dark(#fff, #24272b); cursor: pointer; }
+.card:hover { border-color: var(--accent); }
+.card-picture { display: grid; place-items: center; overflow: hidden; background: var(--side); font-size: .85rem; text-align: center; }
+@media (max-width: 600px) { .cards { grid-template-columns: repeat(auto-fill, minmax(min(var(--card) * .7, 100%), 1fr)); } }
+/* A tap on it opens the note. */
+.card-picture .picture { width: 100% !important; height: 100%; aspect-ratio: auto !important; pointer-events: none; }
+.card-picture .picture-message { height: auto; padding: .5rem; }
+.card-picture img { border-radius: 0; object-fit: cover; }
+.card-picture.whole img { object-fit: contain; }
+.card-title, .card-line { padding: .1rem .7rem; overflow-wrap: anywhere; white-space: pre-line; }
+.card-line { font-size: .9rem; }
+.card > :last-child { margin-bottom: .5rem; }
+.card-title { margin-top: .4rem; font-weight: 600; }
+.definition .cm-line { font-family: ui-monospace, monospace; font-size: .92em; }
+
 /* High enough to leave the button for the trash free. */
 #toast { position: fixed; z-index: 20; left: 50%; bottom: 4rem; transform: translateX(-50%); width: max-content; max-width: calc(100% - 2rem); display: flex; gap: .75rem; align-items: center; padding: .6rem 1rem; border: 1px solid #5c5f66; border-radius: 10px; background: #1d2126; color: #fff; }
 #toast button { flex: none; background: none; color: #c9c1ff; border-color: #5c5f66; }

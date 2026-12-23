@@ -22,6 +22,12 @@ macro_rules! demo {
 const DEMO: &[(&str, &[u8])] = demo![
     "Adenosin.md",
     "Bilder und Anhänge.md",
+    "Eigenschaften und Bases.md",
+    "Getränke.base",
+    "Getränke/Cola.md",
+    "Getränke/Espresso.md",
+    "Getränke/Kamillentee.md",
+    "Getränke/Matcha.md",
     "Koffein auf einen Blick.pdf",
     "Koffein im Blut.png",
     "Koffein und Schlaf.md",
@@ -182,15 +188,17 @@ mod tests {
 
     #[test]
     fn all_example_notes_are_included() {
-        let names = |dir: &str| -> Vec<String> {
+        fn names(dir: &str) -> Vec<String> {
             fs::read_dir(format!("../../web/demo/{dir}"))
                 .unwrap()
-                .map(|e| dir.to_owned() + &e.unwrap().file_name().into_string().unwrap())
+                .flat_map(|e| {
+                    let e = e.unwrap();
+                    let name = dir.to_owned() + e.file_name().to_str().unwrap();
+                    if e.file_type().unwrap().is_dir() { names(&(name + "/")) } else { vec![name] }
+                })
                 .collect()
-        };
+        }
         let mut files = names("");
-        files.retain(|name| name != "Vorlagen");
-        files.extend(names("Vorlagen/"));
         files.sort();
         assert_eq!(files, DEMO.iter().map(|d| d.0).collect::<Vec<_>>());
     }

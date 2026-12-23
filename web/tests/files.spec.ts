@@ -247,6 +247,8 @@ test('a picture inserted offline survives a reload and gets another name if its 
 })
 
 test('a large file continues where the line broke', async ({ page, server }) => {
+  // Waits for what Vault only does after a while.
+  test.slow()
   const sent: number[] = []
   let broken = false
   await page.route('**/api/v1/uploads/**', async r => {

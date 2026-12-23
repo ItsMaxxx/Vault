@@ -17,7 +17,7 @@ async function hashes(dir: string) {
   }
   return found
 }
-const notes = (files: Map<string, string>) => [...files.keys()].filter(name => name.endsWith('.md'))
+const notes = (files: Map<string, string>) => [...files.keys()].filter(name => /\.(md|base)$/.test(name))
 
 test('a real vault stays the same byte for byte and comes back when its files vanish', async ({ page, server }) => {
   test.setTimeout(180_000)

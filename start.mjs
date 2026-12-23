@@ -38,7 +38,7 @@ function copyOnce(folder) {
     const half = join(dir, 'unfertig')
     rmSync(half, { recursive: true, force: true })
     try {
-      cpSync(folder, half, { recursive: true, filter: file => !lstatSync(file).isSymbolicLink() })
+      cpSync(folder, half, { recursive: true, preserveTimestamps: true, filter: file => !lstatSync(file).isSymbolicLink() })
       renameSync(half, notes)
     } catch (error) {
       stop(`Das Kopieren hat nicht geklappt: ${error.message}`)

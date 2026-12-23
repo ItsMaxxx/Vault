@@ -1,9 +1,9 @@
 # Vault
 
 Eine eigene Notiz-Website: Markdown-Notizen im Browser lesen und bearbeiten, auch eingebettete Notizen direkt in der Seite.
-Ein kleiner Server speichert sie und gleicht sie zwischen Geräten ab. Alle Notizen liegen zusätzlich als normale `.md`-Dateien in einem Ordner; was dort geändert wird, übernimmt Vault.
+Ein kleiner Server speichert sie und gleicht sie zwischen Geräten ab. Alle Notizen liegen zusätzlich als normale Dateien (`.md`, Bases als `.base`) in einem Ordner; was dort geändert wird, übernimmt Vault.
 
-**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Links lassen sich anklicken und ziehen beim Umbenennen mit, Tabellen, Checkboxen und Formeln werden dargestellt. Bilder stehen in der Notiz, PDFs öffnen sich an der verlinkten Seite; neue Anhänge lassen sich einfügen, hineinziehen, auswählen oder fotografieren, auch ohne Netz. Die Suche findet Wörter in allen Notizen und Tags, ein Schnellöffner führt mit ein paar Buchstaben zu jeder Notiz. Beim Schreiben helfen Vorschläge für Links und Tags, ein `/`-Menü, Vorlagen und eine Leiste zum Formatieren. Eine Anmeldung mit Passwort, 2FA-Code und Passkeys ist gebaut und lässt sich mit Beispielnotizen ausprobieren. An eigene Notizen kommt bisher nur der PC selbst.
+**Stand:** Speichern, Abgleich, Verlauf, Papierkorb und Arbeiten ohne Netz funktionieren. Links lassen sich anklicken und ziehen beim Umbenennen mit, Tabellen, Checkboxen und Formeln werden dargestellt. Bilder stehen in der Notiz, PDFs öffnen sich an der verlinkten Seite; neue Anhänge lassen sich einfügen, hineinziehen, auswählen oder fotografieren, auch ohne Netz. Die Suche findet Wörter in allen Notizen und Tags, ein Schnellöffner führt mit ein paar Buchstaben zu jeder Notiz. Beim Schreiben helfen Vorschläge für Links und Tags, ein `/`-Menü, Vorlagen und eine Leiste zum Formatieren. Eigenschaften stehen als Felder über der Notiz, und Bases zeigen Notizen als Tabelle oder Karten. Eine Anmeldung mit Passwort, 2FA-Code und Passkeys ist gebaut und lässt sich mit Beispielnotizen ausprobieren. An eigene Notizen kommt bisher nur der PC selbst.
 
 ## Starten
 

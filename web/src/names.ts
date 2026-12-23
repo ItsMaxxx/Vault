@@ -1,5 +1,5 @@
 import { known } from './index'
-import { nameKey, stem } from './notes'
+import { nameKey, pathOf, stem } from './notes'
 import { fitsName } from './search'
 import { Note, notes } from './sync'
 import { storage } from './ui'
@@ -40,7 +40,7 @@ export function linkToNote(note: Note): string {
   const parts = stem(note.path).split('/')
   for (let n = parts.length - 1; n > 0; n--) {
     const short = parts.slice(n).join('/')
-    const wanted = `/${nameKey(`${short}.md`)}`
+    const wanted = `/${nameKey(pathOf(short))}`
     const [first] = [...notes.values()].map(other => ({ other, key: nameKey(other.path) })).filter(({ key }) => `/${key}`.endsWith(wanted))
       .sort((a, b) => a.key.length - b.key.length || (a.key < b.key ? -1 : 1))
     if (first?.other === note) return short

@@ -1,4 +1,4 @@
-import { defaultKeymap, insertNewlineAndIndent } from '@codemirror/commands'
+import { defaultKeymap, indentWithTab, insertNewlineAndIndent } from '@codemirror/commands'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { EditorState, Extension, Prec, StateField } from '@codemirror/state'
 import { Decoration, DecorationSet, EditorView, keymap, ViewPlugin, WidgetType } from '@codemirror/view'
@@ -10,7 +10,8 @@ import { attachFiles } from './attach'
 import { extractKey } from './extract'
 import { onFiles } from './files'
 import { formatKeys } from './format'
-import { findNote, getNote } from './notes'
+import { frontMatter } from './links'
+import { findNote, getNote, isBase } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
 import { isFile } from './render'
 import { foundMarks } from './reveal'
@@ -18,7 +19,7 @@ import { embedIn, findSection, MAX_DEPTH, Range, sectionOnly, visibleRange } fro
 import { sharedText } from './shared'
 import { covered, suggestions } from './suggest'
 import { notes, onNames } from './sync'
-import { live, measure, settings } from './views'
+import { host, live, measure, settings } from './views'
 
 // With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
 ;(EditorView as unknown as { EDIT_CONTEXT: boolean }).EDIT_CONTEXT = false
@@ -67,7 +68,7 @@ class EmbedWidget extends WidgetType {
   get estimatedHeight() { return heights.get(this.place) ?? 160 }
   ignoreEvent() { return true }
 
-  toDOM(host: EditorView) {
+  toDOM(outer: EditorView) {
     const dom = document.createElement('div')
     dom.contentEditable = 'false'
     dom.dataset.target = this.target
@@ -94,9 +95,10 @@ class EmbedWidget extends WidgetType {
       watched?.unobserve(later)
       watched = undefined
       text = now
-      const range = text && anchor ? findSection(text.toString(), anchor) : null
+      const base = isBase(name)
+      const range = text && anchor && !base ? findSection(text.toString(), anchor) : null
       const problem = !text ? findNote(name) ? `„${name}“ wird geladen …` : `„${name}“ gibt es nicht.`
-        : anchor && !range ? `„${anchor}“ gibt es in „${name}“ nicht.`
+        : anchor && !range && !base ? `„${anchor}“ gibt es in „${name}“ nicht.`
         : this.trail.includes(text) ? `„${name}“ enthält sich selbst.`
         : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''
       const readOnly = settings.mode === 'sheet'
@@ -107,14 +109,16 @@ class EmbedWidget extends WidgetType {
       if (problem) (watched = text)?.observe(later)
       else view = createEditor({
         parent: dom, name, text: text!, place: this.place, trail: this.trail, readOnly,
-        section: range ? { ...range, anchor } : undefined, extra: leaveEmbed(host, dom)
+        section: range ? { ...range, anchor } : undefined, extra: leaveEmbed(outer, dom),
+        // `this` in it is the note around it.
+        base: base ? { view: anchor, self: this.trail.at(-1) } : undefined
       })
     }
     show()
     onNames.add(show)
     const ro = new ResizeObserver(() => {
       if (dom.offsetHeight) heights.set(this.place, dom.offsetHeight)
-      measure(host)
+      measure(outer)
     })
     ro.observe(dom)
     cleanups.set(dom, () => {
@@ -183,7 +187,8 @@ function enterEmbed(dir: -1 | 1) {
     const n = dir > 0 ? here.number : here.number - 1
     if (n < 1 || !embedIn(view.state.doc.line(n).text)) return false
     const inner = embedAt(view, view.state.doc.line(n).to)
-    if (!inner) return false
+    // The text of a base is only there for whoever wants to change it.
+    if (!inner || inner.state.facet(host).base) return false
     const range = inner.state.field(visibleRange, false) ?? { from: 0, to: inner.state.doc.length }
     focusAt(inner, dir > 0 ? range.from : range.to)
     return true
@@ -243,6 +248,8 @@ export interface EditorOptions {
   /** Shows only this part of the note. */
   section?: Range & { anchor: string }
   extra?: Extension
+  /** It is a base: which of its views is shown, and the note it is embedded in. */
+  base?: { view: string; self?: Y.Text }
 }
 
 export function createEditor(o: EditorOptions): EditorView {
@@ -252,32 +259,31 @@ export function createEditor(o: EditorOptions): EditorView {
     state: EditorState.create({
       doc: o.text.toString(),
       // In the hidden part, typing would do nothing or break the heading.
-      selection: { anchor: o.section?.to ?? 0 },
+      selection: { anchor: o.base ? 0 : o.section?.to ?? frontMatter(o.text.toString()) },
       extensions: [
+        host.of({ text: o.text, place: o.place, embed: trail.length > 1, base: o.base }),
         // Before the keys that lead out of an embed.
-        suggestions,
+        o.base ? [] : suggestions,
         o.section ? sectionOnly(o.section, o.section.anchor) : [],
         o.extra ?? [],
         keymap.of([{ key: 'ArrowDown', run: enterEmbed(1) }, { key: 'ArrowUp', run: enterEmbed(-1) }]),
-        preview,
+        preview(o.base !== undefined),
         foundMarks,
-        attachFiles,
-        formatKeys,
-        extractKey,
+        o.base ? keymap.of([indentWithTab]) : [attachFiles, formatKeys, extractKey],
         keymap.of([...yUndoManagerKeymap, ...defaultKeymap]),
         look,
         EditorView.lineWrapping,
         // The sheet already stands above the buttons for writing.
         EditorView.scrollMargins.of(view => ({ top: barHeight(view), bottom: view.dom.closest('dialog') ? 0 : covered.bottom })),
         // CodeMirror turns all writing aids off by default.
-        EditorView.contentAttributes.of({ 'aria-label': o.name, autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' }),
+        EditorView.contentAttributes.of({ 'aria-label': o.name, ...o.base ? { class: 'definition', autocapitalize: 'none' } : { autocapitalize: 'sentences', autocorrect: 'on', spellcheck: 'true', writingsuggestions: 'true' } }),
         o.readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
         // Chrome on Android makes two line breaks of Enter if the selection reaches the end of a line.
         EditorView.inputHandler.of((view, from, to, text) => text === '\n\n' && from < to && insertNewlineAndIndent(view)),
         sizeLimit(() => settings.tooLarge()),
         wholeCharacters,
         sharedText(o.text, history(o.place, o.text)),
-        embeds(o.place, trail),
+        o.base ? [] : embeds(o.place, trail),
         keepCursor,
         measureChanges
       ]

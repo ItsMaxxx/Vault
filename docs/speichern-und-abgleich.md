@@ -40,18 +40,21 @@ web/                   Website; darin src/
                        attach.ts     Einfügen: Zwischenablage, Ziehen, Auswählen, Kamera
                        pictures.ts   Bilder in der Notiz
                        viewer.ts     große Ansicht, pdf.ts darin für PDFs
+                       properties.ts Eigenschaften im Kopfbereich lesen und ändern, panel.ts zeigt sie als Felder
+                       base.ts       Beschreibung einer Base lesen und auswerten, expression.ts ihre Formeln und Filter,
+                                     library.ts die Notizen und Anhänge, wie eine Base sie sieht, base-view.ts die Anzeige
 ```
 
 Daten zur Laufzeit: `<notes>/` (die `.md`-Dateien) und `<state>/vault.db`. Die Datenbank liegt immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
 
 ## Datei und Text
 
-- Notizen sind Dateien mit Endung `.md`, klein geschrieben (`.MD` belegt nur den Namen). Alles andere ändert der Server nie; was er davon als Anhang zeigt, steht unter „Anhänge“.
+- Notizen sind Dateien mit Endung `.md` oder `.base`, klein geschrieben (`.MD` belegt nur den Namen). Eine `.base` wird gespeichert und abgeglichen wie jede Notiz; ihre Endung gehört überall zum Namen, und Umbenennen kann die Endung nicht ändern. Alles andere ändert der Server nie; was er davon als Anhang zeigt, steht unter „Anhänge“.
 - Der Text im Yjs-Dokument hat nur `\n`. BOM und einheitliches `\r\n` merkt sich die Datenbank und setzt sie beim Schreiben wieder ein. (Der Editor zählt `\r\n` als ein Zeichen; mit `\r` im Text lägen die Positionen daneben.)
 - Kein gültiges UTF-8, gemischte Zeilenenden oder einzelne `\r`: keine Notiz. Die Datei bleibt unberührt und wird als Problem gemeldet.
 - Größer als 1 MB: ebenso. Der Editor nimmt keine Änderung an, die eine Notiz über 1 Million Zeichen bringt.
 - Zwei Pfade sind gleich, wenn sie nach NFC und Kleinschreibung gleich sind (`path_key`). Neue Namen aus der Website prüft `check_path`. Verboten sind dort auch Kurznamen wie `VAULT~1`: Windows meint damit einen langen Namen, hier `.vault`.
-- Ein Link meint die Notiz, deren ganzer Pfad sein Ziel ist oder auf `/` + Ziel endet (verglichen mit `path_key`, fehlendes `.md` ergänzt); passen mehrere, gewinnt der kürzeste Pfad (gezählt wie `length` in JavaScript), dann der alphabetisch erste.
+- Ein Link meint die Notiz, deren ganzer Pfad sein Ziel ist oder auf `/` + Ziel endet (verglichen mit `path_key`; endet es weder auf `.md` noch auf `.base`, wird `.md` ergänzt); passen mehrere, gewinnt der kürzeste Pfad (gezählt wie `length` in JavaScript), dann der alphabetisch erste.
 - Links sind `[[Ziel]]`, `![[Ziel]]`, `[Text](Ziel.md)` und `![Text](Ziel.md)`, auch im Kopfbereich, nicht in Code. Bei den letzten beiden ist das Ziel prozentkodiert oder steht in `<…>`; was einen Doppelpunkt hat oder mit `//` beginnt, führt ins Internet. `/`, `./` und `../` am Anfang zählen nirgends. Im Kopfbereich steht ein Apostroph in einem Text in einfachen Anführungszeichen doppelt, wie YAML es verlangt. Server und Website lesen Links mit eigenem Code, aber nach denselben Beispielen: `crates/vault-md/tests/links.json`.
 - Beim Umbenennen werden alle Links auf die Notiz angepasst, der Rest jeder Datei bleibt Zeichen für Zeichen gleich. Würde ein Link auf eine *andere* Notiz danach die umbenannte meinen, bekommt er so viele Ordner dazu, dass er weiter seine Notiz meint. Nur wenn so ein Ordner `#`, `|`, `[` oder `]` im Namen hat (das geht nur von außen), bleibt ein `[[…]]` stehen, denn dafür gibt es keine Schreibweise. Notizen im Papierkorb und Links hinter einem nie geschlossenen Codeblock werden nicht angepasst.
 - Auch im Yjs-Text ändert das Umbenennen nur die Ziele der Links. So bleibt, wo es ist, was jemand gleichzeitig daneben schreibt.
@@ -62,6 +65,7 @@ SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zw
 
 - `meta(key, value)`: `schema`, `vault` (UUID, neu bei neuer Datenbank), `seq`, `demo` (ob sie Beispielnotizen enthält; der Server startet nur in derselben Art wieder).
 - `docs`: `id` (UUIDv7, 16 Byte), `path`, `path_key` (eindeutig unter nicht gelöschten), `bom`, `crlf`, `state` (ganzer Yjs-Zustand), `seq`, `created_at`, `edited_at`, `deleted_at`, `unsaved_since` (seit wann eine Änderung noch in keiner Fassung steht),
+  `created_at` und `edited_at` kommen beim Einlesen einer neuen Datei von der Datei selbst. Ist sie jünger als ihre letzte Änderung (eine Kopie), gilt diese für beides.
   `disk_path`, `disk_hash`, `disk_state`, `disk_seq` (was zuletzt sicher im Ordner stand),
   `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang).
 - `revisions(id, doc_id, created_at, kind, path, text)`: Verlauf als Klartext.
@@ -114,8 +118,8 @@ JSON vom Gerät:
 JSON vom Server:
 
 - `{"t":"signin","name"}`: Ein neues Gerät hat sich angemeldet.
-- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq"}],"problems":[…],"files":[…],"attachments"}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
-- `{"t":"doc","id","path","seq"}`: angelegt, umbenannt oder wiederhergestellt; geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
+- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq","created","edited"}],"problems":[…],"files":[…],"attachments"}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
+- `{"t":"doc","id","path","seq","created","edited"}`: angelegt, umbenannt oder wiederhergestellt (`created` und `edited` in Millisekunden seit 1970); geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
 - `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
@@ -148,7 +152,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst:
 
 ## Gerät
 
-IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde und welche Nummer dieses Gerät hat.
+IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew, created, edited}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` steht nur, welcher Vault zuletzt benutzt wurde und welche Nummer dieses Gerät hat.
 
 Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Einträge, noch keine Yjs-Dokumente). Danach zählt für das Fenster nur, was es selbst im Speicher hat; andere Fenster teilen sich mit ihm die IndexedDB, aber nicht den Speicher.
 
@@ -213,6 +217,24 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 **Vorlagen.** Jede Notiz in einem Ordner namens `Vorlagen`, `Vorlage`, `Templates` oder `Template` ist eine. Ersetzt werden `{{title}}`, `{{date}}` (TT.MM.JJJJ), `{{time}}` und beide mit eigenem Format wie `{{date:dddd, D. MMMM YYYY}}`; alles andere bleibt stehen. Eigenschaften der Vorlage kommen in den Kopfbereich der Notiz. Welche es dort schon gibt, bleiben, wie sie sind, auch Listen. Ist nur ein Abschnitt der Notiz offen, kommt nur der Text, und die Website sagt es.
 
 **Auswahl als neue Notiz.** Strg+Umschalt+X oder der Knopf in der Leiste legt eine Notiz mit dem markierten Text an, vorgeschlagen im selben Ordner. Ganze Zeilen werden durch `![[Name]]` ersetzt, ein Stück einer Zeile oder eingerückte Punkte durch `[[Name]]`. Zuerst entsteht die neue Notiz, dann verschwindet der Text an der alten Stelle; bricht etwas ab, steht er doppelt da, nie nirgends. Das geht auch ohne Verbindung. Rückgängig bringt den Text zurück, die neue Notiz bleibt. Links im Text auf eine Überschrift, die zurückbleibt, bekommen den Namen der alten Notiz; Links aus anderen Notizen auf eine Überschrift, die mitgeht, zeigen danach ins Leere.
+
+**Eigenschaften.** Der Kopfbereich (YAML) steht als Felder über der Notiz. Der Text bleibt, was zählt: Jede Eingabe ändert sofort genau ihren Wert darin, Kommentare, Reihenfolge und Schreibweise des Übrigen bleiben. Was andere gleichzeitig schreiben, erscheint in den Feldern, ohne dass jemand aus seinem Feld fällt.
+
+- Arten: Text, Liste, Zahl, Häkchen, Datum, Datum mit Uhrzeit. Sie ergibt sich aus dem Wert, bei einem leeren aus dem, was auf diesem Gerät gewählt wurde (`localStorage`), sonst aus den anderen Notizen. Die Artenliste von Obsidian (`.obsidian/types.json`) liest Vault nicht. `tags`, `aliases` und Ähnliches sind immer Listen.
+- Eine andere Art gibt es nur, wenn der Wert dabei erhalten bleibt; aus „fertig“ wird keine Zahl.
+- Verschachteltes zeigt Vault nur an. Lässt sich der Kopfbereich nicht lesen, steht dort sein Text. „Alles als Text bearbeiten“ zeigt ihn jederzeit.
+- Vorgeschlagen werden Namen und Werte aus anderen Notizen, nach `[[` Notizen. Links in Eigenschaften zählen wie alle anderen.
+- Auf der Seite sind die Felder offen, bis jemand sie zuklappt (`localStorage`), in Embeds zu. Eine Notiz öffnet sich mit der Schreibmarke unter dem Kopfbereich.
+
+**Bases.** Eine Base zeigt Notizen und Anhänge als Tabelle oder Karten, beschrieben wie in Obsidian: als Datei `.base`, eingebettet mit `![[Name.base]]` oder `![[Name.base#Ansicht]]`, oder als Codeblock `base` in einer Notiz. Ausgerechnet wird sie auf dem Gerät, also auch ohne Verbindung, und sie folgt jeder Änderung.
+
+- Verstanden werden `filters` (`and`, `or`, `not`), `formulas`, `properties` (`displayName`) und je Ansicht `type` (`table`, `cards`), `name`, `filters`, `order`, `sort`, `groupBy`, `limit`, `columnSize`, `image`, `imageFit`, `imageAspectRatio` und `cardSize`. Unbekannte Schlüssel stören nicht und bleiben stehen.
+- `this` ist die Notiz, in der die Base steht, bei einer offenen `.base` sie selbst.
+- **Lieber nichts als etwas Falsches:** Versteht Vault einen Filter nicht, zeigt die Ansicht keine Notizen und sagt, woran es liegt. Unbekannte Ansichten erscheinen als Tabelle, unbekannte Spalten fehlen, beides mit Hinweis. Ist die Beschreibung gerade nicht lesbar, bleibt beim Schreiben die letzte lesbare stehen.
+- Leeres steht beim Sortieren immer am Ende. Gezeichnet werden zuerst 100 Einträge, der Rest auf Knopfdruck.
+- Geändert wird eine Base als Text („Bearbeiten“), mit der Tabelle darunter. In der Tabelle selbst lässt sich nichts ändern; ein Klick führt zur Notiz.
+- Links und Tags in einer `.base` zählen nicht. Beim Umbenennen einer Notiz oder eines Ordners passt Vault Filter nicht an.
+- „Erstellt“ und „Geändert“ kommen vom Server, dazu eigene Änderungen, die er noch nicht hat. Wann ein Anhang entstand, weiß Vault nicht.
 
 **Allererster Start.** Ohne Verbindung gibt es noch keinen Vault, also auch keine neuen Notizen. Die Website sagt das.
 
@@ -309,4 +331,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.base`, `.canvas`, Gliederung, Tags umbenennen, Suchen und Ersetzen, Vorschläge für Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.

@@ -1,6 +1,6 @@
 import { accented, fold, Folded } from './fold'
 import { Content, known } from './index'
-import { baseName, findNote, nameKey, stem } from './notes'
+import { baseName, findNote, isBase, nameKey, stem } from './notes'
 import { isFile } from './render'
 import { embedIn, findSection, MAX_DEPTH } from './section'
 import { Note } from './sync'
@@ -139,7 +139,8 @@ export function partsOf(page: Note): Part[] {
       const [name, ...rest] = target.split('#')
       const inner = findNote(name)
       const content = inner && known.get(inner)
-      if (!content || isFile(name) || trail.includes(inner) || trail.length > MAX_DEPTH) continue
+      // A table of notes shows other notes, but not its own text.
+      if (!content || isBase(inner.path) || isFile(name) || trail.includes(inner) || trail.length > MAX_DEPTH) continue
       const range = rest.length ? findSection(content.text, rest.join('#')) : { from: 0, to: content.text.length }
       if (range) visit(inner, range.from, range.to, [...steps, end], [...trail, inner])
     }

@@ -2,7 +2,8 @@ import { PartialParse, Tree } from '@lezer/common'
 import { fold, Folded } from './fold'
 import { findLinks, frontMatter, Link } from './links'
 import { obsidianMarkdown, walk } from './markdown'
-import { findNote, nameKey } from './notes'
+import { findNote, isBase, nameKey } from './notes'
+import { isListKey, Kind, Property, readProperties, Simple, valuesOf } from './properties'
 import { insideLink } from './render'
 import { Note, notes, onNames, onText, textNow } from './sync'
 import { propertyAliases, tagName } from './tags'
@@ -22,6 +23,7 @@ export interface Content {
   links: Place[]
   tags: Tag[]
   aliases: string[]
+  properties: Property[]
 }
 /** As it was a moment ago. */
 export const known = new Map<Note, Content>()
@@ -57,14 +59,14 @@ function work() {
       stale.delete(note)
       if (notes.get(note.id) !== note) continue
       const text = textNow(note)
-      reading = { note, text, parse: mayHaveTags(text) ? obsidianMarkdown.language.parser.startParse(text) : undefined }
+      reading = { note, text, parse: !isBase(note.path) && mayHaveTags(text) ? obsidianMarkdown.language.parser.startParse(text) : undefined }
     }
     const { note, text, parse } = reading
     let tree: Tree | null = null
     while (parse && !(tree = parse.advance()) && busy());
     if (parse && !tree) break
     reading = undefined
-    if (notes.get(note.id) === note) known.set(note, read(text, tree))
+    if (notes.get(note.id) === note) known.set(note, read(text, tree, isBase(note.path)))
     news = true
   }
   const next = Math.min(...stale.values())
@@ -88,9 +90,14 @@ onNames.add(() => {
   later(50)
 })
 
-function read(text: string, tree: Tree | null): Content {
-  const properties = frontMatter(text)
-  return { text, folded: fold(text), links: readLinks(text, properties), tags: tree ? readTags(text, tree) : [], aliases: propertyAliases(text.slice(0, properties)) }
+function read(text: string, tree: Tree | null, base: boolean): Content {
+  // What stands there is the definition of a table, not a text with links and tags.
+  if (base) return { text, folded: fold(text), links: [], tags: [], aliases: [], properties: [] }
+  const top = frontMatter(text)
+  return {
+    text, folded: fold(text), links: readLinks(text, top), tags: tree ? readTags(text, tree) : [],
+    aliases: propertyAliases(text.slice(0, top)), properties: top ? readProperties(text) ?? [] : []
+  }
 }
 /** Most notes have none, then there is nothing to parse. A tag may also begin a cell or a quote. */
 const mayHaveTags = (text: string) => /(^|[\s|>])#[^\s#]/.test(text) || /^tags?\s*:/im.test(text.slice(0, frontMatter(text)))
@@ -155,7 +162,36 @@ export function allTags(): TagCount[] {
   return [...found].map(([key, { names, notes }]) => ({ key, name: [...names].reduce((a, b) => b[1] > a[1] ? b : a)[0], count: notes.size }))
     .sort((a, b) => order(a.key, b.key))
 }
-const alphabet = new Intl.Collator('de', { numeric: true })
+
+export interface KnownProperty { name: string; count: number; kind?: Kind; values: Map<string, { value: Simple; count: number }> }
+let properties: Map<string, KnownProperty> | undefined
+onIndex.add(() => { properties = undefined })
+/** All names of properties in small letters, with what they are used for in most notes. */
+export function allProperties(): Map<string, KnownProperty> {
+  if (properties) return properties
+  properties = new Map()
+  const kinds = new Map<KnownProperty, Map<Kind, number>>()
+  for (const { properties: found } of known.values()) {
+    for (const p of found) {
+      const key = p.key.toLowerCase()
+      let all = properties.get(key)
+      if (!all) { properties.set(key, all = { name: p.key, count: 0, values: new Map() }); kinds.set(all, new Map()) }
+      all.count++
+      if (p.kind && p.kind !== 'raw') kinds.get(all)!.set(p.kind, (kinds.get(all)!.get(p.kind) ?? 0) + 1)
+      for (const value of valuesOf(p)) {
+        const text = String(value)
+        const seen = all.values.get(text)
+        if (seen) seen.count++
+        else if (value !== null && value !== '') all.values.set(text, { value, count: 1 })
+      }
+    }
+  }
+  for (const [all, counts] of kinds) if (counts.size) all.kind = [...counts].reduce((a, b) => b[1] > a[1] ? b : a)[0]
+  for (const [key, all] of properties) if (isListKey(key)) all.kind = 'list'
+  return properties
+}
+
+export const alphabet = new Intl.Collator('de', { numeric: true })
 function order(a: string, b: string): number {
   const [x, y] = [a.split('/'), b.split('/')]
   for (let i = 0; i < Math.min(x.length, y.length); i++) {

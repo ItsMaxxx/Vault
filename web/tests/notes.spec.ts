@@ -178,6 +178,8 @@ test('the normal build works under the policy and has no test access', async ({ 
 })
 
 test('an update replaces all files together', async ({ page, server }) => {
+  // Waits for what Vault only does after a while.
+  test.slow()
   // The normal build and the test build are two different versions.
   const web = join(server.dir, 'web')
   await cp('dist', web, { recursive: true })

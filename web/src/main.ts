@@ -4,8 +4,9 @@ import { createEditor, destroyEditor } from './editor'
 import { download, fileName, files, keepsAll, keptStatus, leftFiles, setKeepsAll, waitingCount } from './files'
 import { noteLink, pageShown, searchFor, showList } from './finder'
 import { allRead, linksTo, onIndex } from './index'
-import { address, allowedPath, baseName, findNote, folderOf, getNote, nameKey, stem } from './notes'
-import { focusAt } from './preview'
+import { address, allowedPath, baseName, findNote, folderOf, getNote, isBase, nameKey, pathOf, stem } from './notes'
+import { NEW_BASE } from './base-view'
+import { askProperty, focusText } from './panel'
 import { remember } from './names'
 import './quick'
 import { showWords, wordsLater } from './bar'
@@ -69,8 +70,15 @@ settings.openLink = ({ name, anchor, url, tag }, view, aside) => {
   if (note && aside) open(`/${address(note.id, anchor)}`, '_blank')
   else if (note) go(note.id, anchor)
   else if (isFile(name)) settings.openFile({ name, anchor })
-  else if (!allowedPath(`${stem(name)}.md`)) toast(`„${name}“ gibt es nicht, und so kann eine Notiz auch nicht heißen.`)
-  else toast(`„${name}“ gibt es noch nicht.`, 'Anlegen', () => { if (ready()) go((findNote(name) ?? create(`${stem(name)}.md`)).id) })
+  else if (!allowedPath(pathOf(name))) toast(`„${name}“ gibt es nicht, und so kann eine Notiz auch nicht heißen.`)
+  else toast(`„${name}“ gibt es noch nicht.`, 'Anlegen', () => { if (ready()) go((findNote(name) ?? make(name)).id) })
+}
+
+/** Makes a note. A base begins with a table of all notes, so that there is something to change. */
+function make(name: string): Note {
+  const note = create(pathOf(name))
+  if (isBase(note.path)) textOf(note).insert(0, NEW_BASE)
+  return note
 }
 
 /** What is at the top of the screen, for each address: a line and how far it is scrolled out, or how far one is below the start of the links. */
@@ -101,7 +109,7 @@ function arrive({ view }: { view: EditorView }) {
     const restore = () => { if (page?.view === view && shownHash === location.hash) scrollBy(0, linksStart() - barEnd() + place.below) }
     restore()
     requestAnimationFrame(() => { restore(); requestAnimationFrame(restore) })
-  } else if (to !== undefined) {
+  } else if (to !== undefined && !isBase(page!.note.path)) {
     const at = typeof to === 'number' ? to : findSection(view.state.doc.toString(), to)?.from
     if (at !== undefined) return show(at, 8)
     toast(`„${to}“ gibt es in dieser Notiz nicht.`)
@@ -116,7 +124,7 @@ function showPage(rebuild = false) {
   document.title = note ? `${baseName(note.path)} – Vault` : 'Vault'
   $('title').replaceChildren(...note ? [el('span', '', baseName(note.path)), el('span', 'muted', folderOf(note.path))] : ['Vault'])
   $('tools').hidden = !note
-  $('attach').hidden = !note?.loaded
+  $('attach').hidden = $('properties').hidden = !note?.loaded || isBase(note.path)
   if (page && page.note === note && !rebuild) {
     if (shownHash !== location.hash) arrive(page)
     return
@@ -135,7 +143,11 @@ function showPage(rebuild = false) {
   const phone = matchMedia('(pointer: coarse) and (max-width: 600px)').matches
   settings.mode = modeSelect.value === 'auto' ? (phone ? 'sheet' : 'inline') : modeSelect.value as 'inline' | 'sheet'
   const begin = performance.now()
-  page = { note, view: createEditor({ parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id, extra: countLater }) }
+  const view = goal()
+  page = { note, view: createEditor({
+    parent: $('editor'), name: baseName(note.path), text: textOf(note), place: note.id, extra: countLater,
+    base: isBase(note.path) ? { view: typeof view === 'string' ? view : '' } : undefined
+  }) }
   pageShown(page)
   showWords(page.view)
   remember(note.id)
@@ -147,7 +159,7 @@ modeSelect.value = storage(() => localStorage.getItem('mode')) ?? 'auto'
 modeSelect.onchange = () => { storage(() => localStorage.setItem('mode', modeSelect.value)); showPage(true) }
 addEventListener('hashchange', () => { document.body.classList.toggle('list', !location.hash); showPage() })
 // A short note is a small target. Below it there is nothing else to tap.
-$('editor').onclick = e => { if (page && e.target === $('editor')) focusAt(page.view, page.view.state.doc.length) }
+$('editor').onclick = e => { if (page && e.target === $('editor') && !isBase(page.note.path)) focusText(page.view, true) }
 
 /** Which notes lead to the open one, with the line around each link. */
 let shownLinks = ''
@@ -181,11 +193,15 @@ function showSheet() {
   if (!note?.loaded) return void uncover(layers.length - 1)
   const text = textOf(note)
   const anchor = rest.join('#')
-  const range = anchor ? findSection(text.toString(), anchor) : null
+  const base = isBase(note.path)
+  const range = anchor && !base ? findSection(text.toString(), anchor) : null
   $('sheet-title').textContent = target
-  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, section: range ? { ...range, anchor } : undefined }) }
+  sheetOpen = { note, view: createEditor({ parent: $('sheet-editor'), name, text, place: `sheet>${target}`, section: range ? { ...range, anchor } : undefined, base: base ? { view: anchor, self: page && textOf(page.note) } : undefined }) }
+  $('sheet-attach').hidden = base
   sheet.scrollTop = 0
-  sheetOpen.view.focus()
+  if (base) $('sheet-close').focus()
+  else if (range) sheetOpen.view.focus()
+  else focusText(sheetOpen.view, false)
 }
 settings.openSheet = target => {
   targets.push(target)
@@ -197,6 +213,7 @@ settings.tooLarge = () => toast('Nicht übernommen: Eine Notiz darf höchstens 1
 $('sheet-close').onclick = () => uncover(layers.length - 1)
 attachButton($('attach'), () => page?.view)
 attachButton($('sheet-attach'), () => sheetOpen?.view)
+$('properties').onclick = () => { if (page) askProperty($('properties'), page.view) }
 
 onNames.add(() => {
   showList()
@@ -216,17 +233,19 @@ $('new').onclick = async () => {
   if (name) await settings.addNote(name)
 }
 settings.addNote = async name => {
-  const same = [...notes.values()].find(n => nameKey(n.path) === nameKey(`${name}.md`))
+  const same = [...notes.values()].find(n => nameKey(n.path) === nameKey(pathOf(name)))
   if (same) toast('Diese Notiz gibt es schon.')
-  await go((same ?? create(`${name}.md`)).id)
-  page?.view.focus()
+  await go((same ?? make(name)).id)
+  if (page && !isBase(page.note.path)) focusText(page.view, false)
 }
 $('rename').onclick = async () => {
   const note = current()
   if (!note || !online()) return
   const name = await askName('Umbenennen', 'Umbenennen', stem(note.path))
-  if (!name || `${name}.md` === note.path) return
-  const done = await ask('rename', note.id, { path: `${name}.md` })
+  // What it is stays the same, also if somebody leaves the ending out.
+  const path = isBase(note.path) && !isBase(name) ? `${name}.base` : pathOf(name)
+  if (!name || path === note.path) return
+  const done = await ask('rename', note.id, { path })
   if (done?.links) toast(`${count(done.links, 'Link', 'Links')} in ${count(done.notes!, 'Notiz', 'Notizen')} angepasst.`, 'Rückgängig', () => ask('undo', note.id))
 }
 $('delete').onclick = async () => {

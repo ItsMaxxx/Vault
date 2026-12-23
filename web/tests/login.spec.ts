@@ -311,6 +311,8 @@ test('signing out removes the notes from this browser', async ({ page, server })
 })
 
 test('signing out also works if the answer to it gets lost', async ({ page, server, browser }) => {
+  // Waits for what Vault only does after a while.
+  test.slow()
   const { app } = await owner(page, server)
   const other = await otherDevice(browser, server, app.code())
   await loseAnswer(page, 'logout')

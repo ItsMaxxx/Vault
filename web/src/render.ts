@@ -11,7 +11,7 @@ import { Target } from './views'
 // Draws Markdown as elements. Everything goes through `createElement` and text, never as HTML, so a note cannot bring its own.
 
 /** Other files than notes. Of these endings also one that does not exist, so that nobody takes it for a missing note. */
-const FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|pdf|mp[34]|m4a|wav|ogg|webm|mov|canvas|base|docx?|xlsx?|pptx?|zip|txt|csv)$/i
+const FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|pdf|mp[34]|m4a|wav|ogg|webm|mov|canvas|docx?|xlsx?|pptx?|zip|txt|csv)$/i
 export const isFile = (name: string) => !findNote(name) && (FILE.test(name) || findFile(name) !== undefined)
 
 /** Only addresses that open a page or a program for writing, never `javascript:`. */
@@ -79,6 +79,23 @@ export function renderFile({ name, anchor, label }: Embedded, changed: () => voi
   const attributes = linkAttributes({ name, anchor })
   return element('span', { ...attributes, class: `${attributes.class} file` }, words)
 }
+
+const WORDS = /\[\[([^[\]\n]+)\]\]|https?:\/\/[^\s<>"]+/g
+/** A text outside of a note, like the value of a property, with its links. */
+export function renderWords(text: string): (string | Node)[] {
+  const out: (string | Node)[] = []
+  let at = 0
+  for (const found of text.matchAll(WORDS)) {
+    if (found.index > at) out.push(text.slice(at, found.index))
+    at = found.index + found[0].length
+    if (!found[1]) { out.push(element('span', linkAttributes({ name: '', anchor: '', url: found[0] }), found[0])); continue }
+    const { name, anchor, label } = wikiParts(found[1])
+    out.push(element('span', linkAttributes({ name, anchor }), label >= 0 ? found[1].slice(label) : linkText(name, anchor)))
+  }
+  if (at < text.length) out.push(text.slice(at))
+  return out
+}
+export const hasLinks = (text: string) => text.search(WORDS) >= 0
 
 /** What a link without a text of its own shows: `Tee > Sorten`. */
 export const linkText = (name: string, anchor: string) => [name, ...anchor.split('#')].filter(Boolean).join(' › ')

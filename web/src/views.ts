@@ -1,3 +1,4 @@
+import { Facet } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import * as Y from 'yjs'
 
@@ -21,6 +22,17 @@ export const settings = {
   openFile: (_target: Target, _edit?: () => void) => {},
   tooLarge: () => {}
 }
+
+/** What an editor shows and where it stands. */
+export interface Host {
+  text?: Y.Text
+  /** The same as long as the page is built the same way. */
+  place: string
+  embed: boolean
+  /** It shows a base: which of its views, and the note it is embedded in. */
+  base?: { view: string; self?: Y.Text }
+}
+export const host = Facet.define<Host, Host>({ combine: all => all[0] ?? { place: '', embed: false } })
 
 /** All open editors with the text they show, so the page can check that they agree. */
 export const live = new Map<EditorView, Y.Text>()

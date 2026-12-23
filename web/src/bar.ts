@@ -1,6 +1,7 @@
 import { Command, EditorView } from '@codemirror/view'
 import { yUndoManagerKeymap } from 'y-codemirror.next'
 import { activeEditor } from './attach'
+import { showsBase } from './base-view'
 import { extract } from './extract'
 import { buttonDeeper, buttonHigher, nextHeading, toggleBullets, toggleInline, toggleNumbers, toggleQuote, toggleTask, wrapLink } from './format'
 import { frontMatter } from './links'
@@ -29,7 +30,7 @@ let hidden = 0
 let wanted = matchMedia('(pointer: coarse)').matches || storage(() => localStorage.getItem('format')) === 'true'
 function show() {
   const view = activeEditor()
-  bar.hidden = !wanted || !view || view.state.readOnly
+  bar.hidden = !wanted || !view || view.state.readOnly || showsBase(view)
   covered.bottom = hidden + (bar.hidden ? 0 : bar.offsetHeight)
   // The sheet stands on it, or a short note in it would be hidden.
   document.documentElement.style.setProperty('--covered', `${covered.bottom}px`)
@@ -59,6 +60,7 @@ let timer = 0
 export function showWords(view: EditorView) {
   shown = view
   const { state } = view
+  if (showsBase(view)) { $('words').textContent = ''; return }
   const { from, to, empty } = state.selection.main
   const text = state.doc.toString()
   const all = countWords(text.slice(frontMatter(text)))

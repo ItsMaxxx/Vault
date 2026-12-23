@@ -4,7 +4,7 @@ import { placeIn, write } from './attach'
 import { plain } from './index'
 import { findLinks, frontMatter } from './links'
 import { linkToNote } from './names'
-import { allowedPath, baseName, nameKey, stem } from './notes'
+import { allowedPath, baseName, nameKey, pathOf, stem } from './notes'
 import { findSection } from './section'
 import { create, Note, notes, ready, textOf } from './sync'
 import { askName, toast } from './ui'
@@ -54,8 +54,8 @@ export async function extract(view: EditorView) {
 
   const folder = source.path.split('/').slice(0, -1).map(part => `${part}/`).join('')
   const name = await askName('Auswahl als neue Notiz', 'Anlegen', folder + nameFor(view.state.sliceDoc(from, to)), name =>
-    !allowedPath(`${name}.md`) ? 'So kann eine Notiz nicht heißen. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]'
-      : [...notes.values()].some(n => nameKey(n.path) === nameKey(`${name}.md`)) ? 'Eine Notiz mit diesem Namen gibt es schon.' : undefined)
+    !allowedPath(pathOf(name)) ? 'So kann eine Notiz nicht heißen. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]'
+      : [...notes.values()].some(n => nameKey(n.path) === nameKey(pathOf(name))) ? 'Eine Notiz mit diesem Namen gibt es schon.' : undefined)
   if (!name) return
 
   // It may have been changed elsewhere in the meantime.
@@ -65,7 +65,7 @@ export async function extract(view: EditorView) {
   const whole = text.toString()
   const content = withOwnLinks(whole.slice(start, end), whole, source)
   // First the new note, so that the text is never nowhere.
-  const note = create(`${name}.md`)
+  const note = create(pathOf(name))
   textOf(note).insert(0, `${lines && indent ? content.replaceAll(`\n${indent}`, '\n').slice(indent.length) : content}\n`)
   const bullet = /^(?:[-*+]|\d+[.)])[ \t]+/.exec(content.slice(indent.length))?.[0] ?? ''
   // Only a line that begins with it shows an embed. Below another point of a list it would end the list.

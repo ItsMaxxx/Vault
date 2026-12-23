@@ -8,6 +8,9 @@ export interface Note {
   path: string
   /** What this window has in memory. Other windows may have stored something newer. */
   seq: number | null
+  /** When it was made and last changed, in milliseconds. 0 as long as nobody has told this device. */
+  created: number
+  edited: number
   /** The server has not confirmed it yet. */
   isNew: boolean
   /** The content is known, even if it is empty. */
@@ -24,14 +27,15 @@ export interface Note {
   waiting: Uint8Array<ArrayBuffer>[]
   text?: Y.Text
 }
-interface Row { id: string; path: string; seq: number | null; isNew: boolean }
+/** The times are missing in what an older website has stored. */
+interface Row { id: string; path: string; seq: number | null; isNew: boolean; created?: number; edited?: number }
 /** `path` is there while pending: the row of the note may already be gone. */
 interface Entry extends Written { key: number; doc: string; path: string; data: Uint8Array<ArrayBuffer>; pending: 0 | 1 }
 /** When something was written and whether without a connection. Missing in what an older website has stored. */
 interface Written { at?: number; offline?: boolean }
 /** An own change. Without a key it is only in memory. */
 interface Edit extends Written { id: string; data: Uint8Array<ArrayBuffer>; key?: number }
-interface Listed { id: string; path: string; seq: number }
+interface Listed { id: string; path: string; seq: number; created: number; edited: number }
 
 const PULL = 1, PUSH = 2, DIFF = 17, ACK = 18, UPDATE = 19, RESYNC = 20, PART = 21
 /** A PUSH that begins with when it was written and whether without a connection. */
@@ -84,7 +88,7 @@ function namesChanged() {
 // --- Memory
 
 function addNote(row: Row, loaded = row.isNew || row.seq !== null): Note {
-  const note: Note = { ...row, loaded, complete: false, refused: false, storing: 0, unstored: false, waiting: [] }
+  const note: Note = { created: 0, edited: 0, ...row, loaded, complete: false, refused: false, storing: 0, unstored: false, waiting: [] }
   notes.set(note.id, note)
   return note
 }
@@ -94,6 +98,7 @@ function apply(note: Note, data: Uint8Array<ArrayBuffer>) {
   else note.waiting.push(data)
   textChanged(note)
 }
+const timesOf = ({ created, edited }: Note) => ({ created, edited })
 function textChanged(note: Note) {
   for (const f of onText) f(note)
 }
@@ -245,7 +250,7 @@ async function storeNote(note: Note): Promise<boolean> {
   const loose = unsent().filter(e => e.id === id && e.key === undefined)
   const ok = (!loose.length || await storeEdits(loose)) && await save(async w => {
     const row = await result<Row | undefined>(w.docs.get(id))
-    w.docs.put({ id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
+    w.docs.put({ ...timesOf(note), id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
     await compact(w, id, [whole(note)])
     await seeSeq(w, note.seq ?? 0)
   })
@@ -289,6 +294,7 @@ function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   // It has come back since then, and the editor will follow in a moment.
   else if (now !== note) { apply(now, data); note = now }
   note.storing++
+  note.edited = Date.now()
   textChanged(note)
   sync.onStatus()
   const edit: Edit = { id: note.id, data, at: Date.now(), offline: sync.state !== 'online' }
@@ -309,9 +315,10 @@ function keep() {
 }
 
 export function create(path: string): Note {
-  const note = addNote({ id: uuidv7(), path, seq: null, isNew: true })
+  const now = Date.now()
+  const note = addNote({ id: uuidv7(), path, seq: null, isNew: true, created: now, edited: now })
   note.storing++
-  save(w => { w.docs.put({ id: note.id, path, seq: null, isNew: true }) }, 'strict').then(ok => {
+  save(w => { w.docs.put({ ...timesOf(note), id: note.id, path, seq: null, isNew: true }) }, 'strict').then(ok => {
     note.storing--
     if (!ok) note.unstored = true
     if (sync.state === 'online') send({ t: 'create', id: note.id, path })
@@ -330,6 +337,7 @@ function adopt(entries: Entry[], rows: Row[] = []) {
   for (const { key, doc, path, data, at, offline } of entries) {
     if (own.has(key)) continue
     const note = notes.get(doc) ?? addNote({ id: doc, path, seq: null, isNew: false })
+    note.edited = Math.max(note.edited, at ?? 0)
     apply(note, data)
     note.loaded = true
     outbox.push({ id: doc, data, key, at, offline })
@@ -648,16 +656,20 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
     compared = true
     const stored = new Map(rows.map(r => [r.id, r]))
     const changed: Row[] = []
-    for (const { id, path, seq } of m.docs) {
+    for (const { id, path, seq, created, edited } of m.docs) {
       const row = stored.get(id)
       const note = notes.get(id) ?? addNote({ id, path, seq: null, isNew: false })
       note.path = path
       note.isNew = false
       note.complete = note.seq === seq
-      if (row?.path !== path || row.isNew) changed.push({ id, path, seq: row?.seq ?? null, isNew: false })
+      note.created = created
+      note.edited = edited
+      if (row?.path !== path || row.isNew || row.created !== created || row.edited !== edited) changed.push({ id, path, seq: row?.seq ?? null, isNew: false, created, edited })
     }
     adopt(entries, rows)
-    const edited = new Set(unsent().map(e => e.id))
+    const unconfirmed = unsent()
+    const edited = new Set(unconfirmed.map(e => e.id))
+    for (const { id, at } of unconfirmed) { const note = notes.get(id); if (note) note.edited = Math.max(note.edited, at ?? 0) }
     const gone: string[] = []
     for (const id of new Set([...notes.keys(), ...stored.keys()])) {
       const note = notes.get(id)
@@ -704,7 +716,7 @@ async function seeSeq(w: Write, seq: number) {
 /** Only if IndexedDB has everything this window had before. Otherwise the number would promise too much. */
 async function raise(w: Write, id: string, before: number | null, seq: number) {
   const row = await result<Row | undefined>(w.docs.get(id))
-  if (row && row.seq !== null && before !== null && row.seq >= before) w.docs.put({ ...row, seq: Math.max(row.seq, seq) })
+  if (row && row.seq !== null && before !== null && row.seq >= before) w.docs.put({ ...row, edited: notes.get(id)?.edited ?? row.edited, seq: Math.max(row.seq, seq) })
   await seeSeq(w, seq)
 }
 
@@ -714,9 +726,11 @@ async function control(m: any) {
     const now = note ?? addNote({ id: m.id, path: m.path, seq: null, isNew: false })
     now.path = m.path
     now.isNew = false
+    now.created = m.created
+    now.edited = Math.max(m.edited, ...unsent().filter(e => e.id === m.id).map(e => e.at ?? 0))
     await save(async w => {
       const row = await result<Row | undefined>(w.docs.get(m.id))
-      w.docs.put({ id: m.id, path: m.path, seq: row?.seq ?? null, isNew: false })
+      w.docs.put({ ...timesOf(now), id: m.id, path: m.path, seq: row?.seq ?? null, isNew: false })
       await seeSeq(w, m.seq)
     })
     if (!now.complete) pull(m.id)
@@ -744,7 +758,7 @@ async function control(m: any) {
       note.isNew = true
       note.seq = null
       note.complete = false
-      await save(w => { w.docs.put({ id: note.id, path: note.path, seq: null, isNew: true }) })
+      await save(w => { w.docs.put({ ...timesOf(note), id: note.id, path: note.path, seq: null, isNew: true }) })
       // The server answers in order, so this is about the oldest one.
       const [number, { edits }] = [...inflight].find(([, p]) => p.id === note.id)!
       inflight.delete(number)
@@ -776,6 +790,7 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
   if (kind === UPDATE) {
     seen = Math.max(seen, number)
     if (!note?.complete) return
+    note.edited = Date.now()
     apply(note, data)
     note.seq = number
     if (!await save(async w => {

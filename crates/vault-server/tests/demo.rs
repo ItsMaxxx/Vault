@@ -25,6 +25,12 @@ async fn the_demo_shows_only_the_example_notes() {
         [
             "Adenosin.md",
             "Bilder und Anhänge.md",
+            "Eigenschaften und Bases.md",
+            "Getränke.base",
+            "Getränke/Cola.md",
+            "Getränke/Espresso.md",
+            "Getränke/Kamillentee.md",
+            "Getränke/Matcha.md",
             "Koffein und Schlaf.md",
             "Koffein.md",
             "Links und Lesen.md",

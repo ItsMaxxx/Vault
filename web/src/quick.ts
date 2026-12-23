@@ -2,7 +2,7 @@ import { hasPage, searchFor, startSearch } from './finder'
 import { fileName, files, onFiles } from './files'
 import { onIndex } from './index'
 import { fittingNotes, MOST, recentNotes } from './names'
-import { address, allowedPath, baseName, folderOf, nameKey, stem } from './notes'
+import { address, allowedPath, baseName, folderOf, nameKey, pathOf, stem } from './notes'
 import { byTitle, fitsName } from './search'
 import { notes, onNames, ready } from './sync'
 import { $, dialogOpen, drop, el, openDialog, uncover } from './ui'
@@ -39,7 +39,7 @@ function entriesFor(input: string): Entry[] {
   return out
 }
 function mayAdd(input: string) {
-  const path = `${stem(input)}.md`
+  const path = pathOf(input)
   return ready() && allowedPath(path) && ![...notes.values()].some(n => nameKey(n.path) === nameKey(path))
 }
 

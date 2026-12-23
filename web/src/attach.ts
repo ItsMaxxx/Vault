@@ -31,7 +31,7 @@ async function insertFiles(list: File[], place: Place | undefined, pasted = fals
   const note: Note | undefined = [...notes.values()].find(n => n.text === place.text)
   if (!note) return toast('Diese Notiz gibt es nicht mehr.')
   const wrong = (why: string, files: File[]) => { if (files.length) toast(`${why}: ${files.map(f => f.name).join(', ')}`) }
-  const markdown = list.filter(f => /\.md$/i.test(f.name))
+  const markdown = list.filter(f => /\.(md|base)$/i.test(f.name))
   const large = list.filter(f => f.size > MAX_SIZE)
   wrong('Notizen lassen sich nicht als Anhang einfügen', markdown)
   wrong('Größer als 100 MB, nicht eingefügt', large)

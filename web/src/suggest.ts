@@ -2,12 +2,14 @@ import { acceptCompletion, autocompletion, Completion, CompletionContext, Comple
 import { EditorState, Extension, Prec } from '@codemirror/state'
 import { Command, EditorView, keymap, tooltips } from '@codemirror/view'
 import { chooseFiles } from './attach'
+import { NEW_BASE } from './base-view'
 import { files, fileName, linkTo } from './files'
 import { formatDate } from './fill'
 import { insertBlock, inside, setHeading, toggleBullets, toggleNumbers, toggleQuote, toggleTask, wrapLink } from './format'
 import { allTags } from './index'
 import { fittingNotes, linkToNote, MOST, recentNotes } from './names'
-import { allowedPath, baseName, findNote, folderOf, getNote, nameKey, stem } from './notes'
+import { askProperty } from './panel'
+import { allowedPath, baseName, findNote, folderOf, getNote, nameKey, pathOf } from './notes'
 import { fitsName } from './search'
 import { findSection, loose, rowsOf } from './section'
 import { tagAt } from './tags'
@@ -59,7 +61,7 @@ function noteOptions(open: Open): LinkOption[] {
     if (score) found.push({ score: score / 2, option: { label: fileName(path), detail: [folderOf(path), 'Anhang'].filter(Boolean).join(' · '), apply: (view, _, from) => complete(view, from, linkTo(path)) } })
   }
   const out = found.sort((a, b) => b.score - a.score || a.option.label.localeCompare(b.option.label, 'de')).slice(0, MOST).map(f => f.option)
-  if (!findNote(typed) && allowedPath(`${stem(typed)}.md`)) out.push({ label: typed, detail: 'gibt es noch nicht', apply: (view, _, from) => complete(view, from, typed) })
+  if (!findNote(typed) && allowedPath(pathOf(typed))) out.push({ label: typed, detail: 'gibt es noch nicht', apply: (view, _, from) => complete(view, from, typed) })
   return out
 }
 
@@ -168,6 +170,12 @@ const INSERTS: Insert[] = [
   callout('Warnung', 'warning', 'callout kasten achtung'),
   { label: 'Code', also: 'codeblock programm', run: (view, from, to) => insertBlock(view, from, to, '```\n\n```', { from: 4, to: 4 }) },
   { label: 'Formel', also: 'mathe latex', run: (view, from, to) => insertBlock(view, from, to, '$$\n\n$$', { from: 3, to: 3 }) },
+  { label: 'Base', also: 'tabelle datenbank notizen ansicht', run: (view, from, to) => insertBlock(view, from, to, `\`\`\`base\n${NEW_BASE}\`\`\``, { from: 8, to: 8 }) },
+  { label: 'Eigenschaft', also: 'property status frontmatter yaml', run: (view, from, to) => {
+    view.dispatch({ changes: { from, to }, userEvent: 'input.complete' })
+    const at = view.coordsAtPos(from) ?? view.dom.getBoundingClientRect()
+    askProperty({ getBoundingClientRect: () => new DOMRect(at.left, at.top, 0, at.bottom - at.top), closest: selector => view.dom.closest(selector) }, view)
+  } },
   // At the very top `---` would begin the properties of the note.
   { label: 'Trennlinie', also: 'strich', run: (view, from, to) => insertBlock(view, from, to, view.state.sliceDoc(0, from).trim() ? '---\n' : '***\n') },
   { label: 'Datum', also: 'heute tag', run: write(today('DD.MM.YYYY')) },
