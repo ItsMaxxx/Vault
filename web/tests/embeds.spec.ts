@@ -114,8 +114,11 @@ test('writing aids of the keyboard are allowed', async ({ page }) => {
 })
 
 test('missing notes and loops show a message', async ({ page }) => {
-  await page.evaluate(() => scrollTo(0, document.body.scrollHeight))
-  await expect(page.locator('.embed-message')).toHaveText(['„Gibt es nicht“ gibt es nicht.', '„Koffein und Schlaf“ enthält sich selbst.'])
+  // What is drawn on the way makes the page longer.
+  await expect(async () => {
+    await page.evaluate(() => scrollTo(0, document.body.scrollHeight))
+    await expect(page.locator('.embed-message')).toHaveText(['„Gibt es nicht“ gibt es nicht.', '„Koffein und Schlaf“ enthält sich selbst.'], { timeout: 500 })
+  }).toPass({ timeout: 10_000 })
 })
 
 test('arrow keys walk into an embed and out again', async ({ page }) => {

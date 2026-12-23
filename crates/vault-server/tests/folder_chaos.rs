@@ -33,7 +33,7 @@ fn device(store: &Handle, id: Uuid, update: Option<Vec<u8>>) -> Note {
         if message[0] == 17 {
             return Note::load(&message[25..]).unwrap();
         }
-        if message.starts_with(br#"{"t":"gone""#) {
+        if message.starts_with(b"{") && serde_json::from_slice::<serde_json::Value>(&message).unwrap()["t"] == "gone" {
             break;
         }
     }
@@ -140,12 +140,23 @@ fn notes_and_files_agree_and_no_line_is_lost() {
         let notes: BTreeMap<String, String> = docs.iter().map(|d| (d.path.to_lowercase(), device(&store, d.id, None).text())).collect();
         let files: BTreeMap<String, String> = files(&root).into_iter().map(|(p, f)| (p, fs::read_to_string(f).unwrap())).collect();
         assert_eq!(notes, files, "seed {seed}");
-        // Deleting keeps the text in the history.
+        // The file of a note may disappear just before a device asks for it. That gets an answer as well.
+        let gone = Uuid::now_v7();
+        store.wait(move |s| s.create(1, gone, "Weg.md").and_then(|()| s.delete(gone).map(drop))).unwrap();
+        assert_eq!(device(&store, gone, None).text(), "");
+        // What was deleted or replaced by another file is in the history, not always in its newest version.
+        let live: Vec<Uuid> = docs.iter().map(|d| d.id).collect();
         let kept: Vec<String> = store
             .wait(|s| {
                 let trash = s.trash()?;
-                let ids = trash.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().parse().unwrap());
-                ids.map(|id| Ok(s.revision(s.revisions(id)?[0]["id"].as_i64().unwrap_or(0))?.unwrap_or_default())).collect()
+                let trash = trash.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().parse().unwrap());
+                let mut kept = Vec::new();
+                for id in live.into_iter().chain(trash) {
+                    for revision in s.revisions(id)?.as_array().unwrap() {
+                        kept.extend(s.revision(revision["id"].as_i64().unwrap())?);
+                    }
+                }
+                Ok(kept)
             })
             .unwrap();
         for text in notes.values() {
