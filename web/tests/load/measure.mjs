@@ -275,11 +275,11 @@ async function measureServer(server, results, first) {
     await line.ask('undo', line.find(MARKS.alone))
     return ms
   })
-  // Until the files of the renamed notes are written.
-  await sleep(10_000)
+  // Until the files of the renamed notes are written. A round through a large folder takes long, and the pause after it just as long.
+  await sleep(30_000)
   await step('Untätig: ausgelastete Prozessorkerne (%)', async () => {
     const before = (await server.usage()).cpu, begin = performance.now()
-    await sleep(20_000)
+    await sleep(60_000)
     return Math.round(1e5 * ((await server.usage()).cpu - before) / since(begin))
   })
   results.set('Speicher danach (MB)', (await server.usage()).now)
@@ -602,7 +602,11 @@ async function measureDevice(server, results, kind) {
     await page.keyboard.type('[')
     return ms
   })
-  await step('Vorschläge nach [[gart, längste Taste (ms)', async () => Math.max(16, ...await typed('gart')))
+  await step('Vorschläge nach [[gart: Seite steht still, längste (ms)', async () => {
+    const from = await page.evaluate(() => performance.now())
+    await typed('gart')
+    return page.evaluate(from => window.load.still(from).longest, from)
+  })
   await results.step('Vorschläge schließen', async () => { await page.keyboard.press('Escape'); for (let i = 0; i < 7; i++) await page.keyboard.press('Backspace') })
   await step('Schnellöffner auf (ms)', () => page.evaluate(async () => (await window.load.drawn('#quick-list', () => document.getElementById('quick-open').click())).ms))
   for (const text of ['g', 'gart', 'garten übersicht']) {
@@ -614,8 +618,13 @@ async function measureDevice(server, results, kind) {
     const from = await page.evaluate(() => performance.now())
     const [new_, path] = [crypto.randomUUID(), `Messung/Neu ${kind}.md`]
     line.send({ t: 'create', id: new_, path })
-    await sleep(3000)
-    const { blocked } = await page.evaluate(from => window.load.still(from), from)
+    // It may take a while until the page gets to it, and then nothing answers.
+    let blocked, before = -1
+    for (let i = 0; i < 3 || blocked !== before; i++) {
+      await sleep(2000)
+      before = blocked
+      blocked = (await page.evaluate(from => window.load.still(from), from)).blocked
+    }
     await line.ask('delete', new_)
     return blocked
   })
