@@ -25,8 +25,8 @@ struct Plan {
     name: String,
     /// Note, path now, version with the text.
     changed: Vec<(Uuid, String, Option<i64>)>,
-    /// Those in the trash that come back, with the path they get.
-    back: Vec<(Uuid, String)>,
+    /// Those in the trash that come back, with the path they get and the version with the text.
+    back: Vec<(Uuid, String, Option<i64>)>,
     /// Those that come back with another text than they had last.
     back_changed: Vec<(Uuid, Option<i64>)>,
     /// Those that did not exist then.
@@ -116,7 +116,7 @@ impl Store {
                 plan.changed.push((id, path.clone(), rev));
             }
             if deleted {
-                plan.back.push((id, then));
+                plan.back.push((id, then, rev));
             } else if path != then {
                 plan.renamed.push((id, path, then));
             }
@@ -127,9 +127,10 @@ impl Store {
     pub fn changes(&self, mark: i64) -> Result<Option<Value>> {
         let Some(plan) = self.plan(mark)? else { return Ok(None) };
         let note = |id: &Uuid, path: &str| json!({ "id": id, "path": path });
+        let version = |id: &Uuid, path: &str, rev: &Option<i64>| json!({ "id": id, "path": path, "rev": rev });
         Ok(Some(json!({
-            "changed": plan.changed.iter().map(|(id, path, _)| note(id, path)).collect::<Vec<_>>(),
-            "back": plan.back.iter().map(|(id, path)| note(id, path)).collect::<Vec<_>>(),
+            "changed": plan.changed.iter().map(|(id, path, rev)| version(id, path, rev)).collect::<Vec<_>>(),
+            "back": plan.back.iter().map(|(id, path, rev)| version(id, path, rev)).collect::<Vec<_>>(),
             "trash": plan.trash.iter().map(|(id, path)| note(id, path)).collect::<Vec<_>>(),
             "renamed": plan.renamed.iter().map(|(id, from, to)| json!({ "id": id, "from": from, "to": to })).collect::<Vec<_>>(),
             "missing": plan.missing,
@@ -152,7 +153,7 @@ impl Store {
             // No path begins like this.
             self.db.execute("UPDATE docs SET path_key = ? WHERE id = ?", params![format!("/{id}"), id])?;
         }
-        let paths = plan.renamed.iter().map(|(id, _, to)| (id, to)).chain(plan.back.iter().map(|(id, to)| (id, to)));
+        let paths = plan.renamed.iter().map(|(id, _, to)| (id, to)).chain(plan.back.iter().map(|(id, to, _)| (id, to)));
         for (id, path) in paths {
             debug_assert!(!path_key(path).starts_with('/'));
             self.put_at(*id, path)?;
@@ -232,7 +233,15 @@ mod tests {
         let mut store = open(&file);
         let changes = store.changes(mark).unwrap().unwrap();
         assert_eq!(lengths(&changes), [2, 1, 1, 2, 1]);
-        assert_eq!((&changes["back"], &changes["trash"]), (&json!([{ "id": c, "path": "c.md" }]), &json!([{ "id": new, "path": "c.md" }])));
+        assert_eq!(
+            (&changes["back"][0]["id"], &changes["back"][0]["path"], &changes["trash"]),
+            (&json!(c), &json!("c.md"), &json!([{ "id": new, "path": "c.md" }]))
+        );
+        // The versions with the texts of that state, to compare with. The empty one has none.
+        let text = |note: &Value| note["rev"].as_i64().map(|rev| store.revision(rev).unwrap().unwrap());
+        let texts = changes["changed"].as_array().unwrap().iter().chain(changes["back"].as_array().unwrap());
+        let texts: HashMap<&str, Option<String>> = texts.map(|n| (n["path"].as_str().unwrap(), text(n))).collect();
+        assert_eq!(texts, HashMap::from([("a.md", Some("B".into())), ("leer.md", None), ("c.md", Some("C".into()))]));
         assert!(changes["renamed"].as_array().unwrap().contains(&json!({ "id": a, "from": "b.md", "to": "a.md" })));
         let answer = store.reset(mark, None).unwrap().unwrap();
         assert_eq!(numbers(&answer), [2, 1, 1, 2, 1]);

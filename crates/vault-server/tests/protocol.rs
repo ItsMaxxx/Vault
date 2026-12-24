@@ -613,9 +613,14 @@ async fn a_vault_is_reset_to_a_named_state_and_that_is_undone() {
     let (new, _) = a.write("Tee.md", "neu").await;
     a.ask(json!({ "t": "delete", "id": list })).await;
     let changes = call(&server, "GET", &format!("marks/{mark}/changes"), Value::Null).await.1;
-    let expected = json!({ "changed": [{ "id": tea, "path": "Chai.md" }], "back": [{ "id": list, "path": "Liste.md" }],
+    // The versions of that state, to compare with.
+    let rev = |list: &str| changes[list][0]["rev"].clone();
+    let expected = json!({ "changed": [{ "id": tea, "path": "Chai.md", "rev": rev("changed") }], "back": [{ "id": list, "path": "Liste.md", "rev": rev("back") }],
         "trash": [{ "id": new, "path": "Tee.md" }], "renamed": [{ "id": tea, "from": "Chai.md", "to": "Tee.md" }], "missing": 0 });
     assert_eq!(changes, expected);
+    for (list, text) in [("changed", "eins"), ("back", "[[Tee]]")] {
+        assert_eq!(get_text(server.port, &server.at(&format!("revisions/{}", rev(list)))).await.as_deref(), Some(text));
+    }
     b.rest().await;
     let (status, done) = call(&server, "POST", &format!("marks/{mark}/reset"), Value::Null).await;
     assert_eq!(
