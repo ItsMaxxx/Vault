@@ -1,29 +1,16 @@
 import { PartialParse, Tree } from '@lezer/common'
+import { Facts, Place, read, startRead } from './facts'
 import { fold, Folded } from './fold'
-import { findLinks, frontMatter, Link } from './links'
-import { obsidianMarkdown, walk } from './markdown'
 import { findNote, isBase, nameKey } from './notes'
-import { isListKey, Kind, Property, readProperties, Simple, valuesOf } from './properties'
-import { insideLink } from './render'
+import { isListKey, Kind, Simple, valuesOf } from './properties'
 import { Note, notes, onNames, onText, textNow } from './sync'
-import { propertyAliases, tagName } from './tags'
-import { Hit } from './views'
 
 // Knows the text, links and tags of all notes, also without a connection: every device has all of them.
 
-export interface Place extends Link {
-  /** The line around it, without marks. */
-  line: string
-}
-export interface Tag extends Hit { name: string }
-export interface Content {
+export interface Content extends Facts {
   text: string
   /** The text as it is compared when searching. */
   folded: Folded
-  links: Place[]
-  tags: Tag[]
-  aliases: string[]
-  properties: Property[]
 }
 /** As it was a moment ago. */
 export const known = new Map<Note, Content>()
@@ -59,14 +46,14 @@ function work() {
       stale.delete(note)
       if (notes.get(note.id) !== note) continue
       const text = textNow(note)
-      reading = { note, text, parse: !isBase(note.path) && mayHaveTags(text) ? obsidianMarkdown.language.parser.startParse(text) : undefined }
+      reading = { note, text, parse: startRead(text, isBase(note.path)) }
     }
     const { note, text, parse } = reading
     let tree: Tree | null = null
     while (parse && !(tree = parse.advance()) && busy());
     if (parse && !tree) break
     reading = undefined
-    if (notes.get(note.id) === note) known.set(note, read(text, tree, isBase(note.path)))
+    if (notes.get(note.id) === note) known.set(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)) })
     news = true
   }
   const next = Math.min(...stale.values())
@@ -89,44 +76,6 @@ onNames.add(() => {
   news = true
   later(50)
 })
-
-function read(text: string, tree: Tree | null, base: boolean): Content {
-  // What stands there is the definition of a table, not a text with links and tags.
-  if (base) return { text, folded: fold(text), links: [], tags: [], aliases: [], properties: [] }
-  const top = frontMatter(text)
-  return {
-    text, folded: fold(text), links: readLinks(text, top), tags: tree ? readTags(text, tree) : [],
-    aliases: propertyAliases(text.slice(0, top)), properties: top ? readProperties(text) ?? [] : []
-  }
-}
-/** Most notes have none, then there is nothing to parse. A tag may also begin a cell or a quote. */
-const mayHaveTags = (text: string) => /(^|[\s|>])#[^\s#]/.test(text) || /^tags?\s*:/im.test(text.slice(0, frontMatter(text)))
-/** What the editor shows as a tag, and nothing else. */
-function readTags(text: string, tree: Tree): Tag[] {
-  const out: Tag[] = []
-  walk(tree, 0, text.length, ({ name, from, to, node }) => {
-    if (name === 'Tag' && !insideLink(node)) out.push({ from, to, name: tagName(text.slice(from, to)) })
-  }, (from, to) => text.slice(from, to))
-  return out
-}
-function readLinks(text: string, properties: number): Place[] {
-  return findLinks(text).map(link => {
-    const from = text.lastIndexOf('\n', link.from - 1) + 1
-    const end = text.indexOf('\n', link.to)
-    // Below a property only its name says what the link is there for.
-    const property = link.from < properties && /(?:^|\n)([^\s:#-][^:\n]*:)[^\n]*(?:\n[ \t-][^\n]*)*$/.exec(text.slice(0, link.to))?.[1]
-    const before = text.slice(Math.max(from, link.from - 80), link.from)
-    const after = text.slice(link.to, Math.min(end < 0 ? text.length : end, link.to + 120))
-    const line = property ? `${property} ${plain(text.slice(link.from, link.to))}`
-      : `${link.from - 80 > from ? '…' : ''}${plain(before + text.slice(link.from, link.to) + after)}${link.to + 120 < end ? '…' : ''}`
-    return { ...link, line }
-  })
-}
-/** Without the marks of Markdown. */
-export function plain(text: string) {
-  return text.replace(/!?\[\[(?:[^\]|]*?\\?\|)?([^\]]*)\]\]/g, '$1').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^[\s>]*(?:[-*+] (?:\[.\] )?|\d+[.)] |#+ )?/, '').replace(/<\/?\w+[^>]*>|\*\*|==|~~|`|\\(?=[|*_])/g, ' ').replace(/\s*\|\s*/g, ' · ').replace(/\s+/g, ' ').replace(/^[ ·]+|[ ·]+$/g, '')
-}
 
 /** All places in other notes that lead to this one. Empty while the notes are still being read for the first time. */
 export function linksTo(note: Note): { from: Note; places: Place[] }[] {

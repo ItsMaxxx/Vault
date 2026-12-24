@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { defineConfig } from 'vite'
+import { build, defineConfig } from 'vite'
 
 const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('base64')
 
@@ -16,13 +16,19 @@ function copyPdfFiles(dir: string) {
   }
 }
 
+/** What the server itself runs, see src/server-facts.ts. No page asks for it, so the service worker does not keep it. */
+const buildServerFacts = (dir: string) => build({
+  configFile: false, logLevel: 'warn',
+  build: { outDir: dir, emptyOutDir: false, copyPublicDir: false, lib: { entry: 'src/server-facts.ts', name: 'vault', formats: ['iife'], fileName: () => 'server/facts.js' } }
+})
+
 export default defineConfig({
   // The warning would show up in the window of Start.cmd. The page is one file on purpose, only what draws formulas is loaded later.
   // The service worker keeps all files, so it is complete without a connection as well.
   build: { chunkSizeWarningLimit: 2000 },
   plugins: [{
     name: 'service-worker',
-    writeBundle({ dir }) {
+    async writeBundle({ dir }) {
       copyPdfFiles(dir!)
       const files: Record<string, string> = {}
       for (const name of readdirSync(dir!, { recursive: true }) as string[]) {
@@ -31,6 +37,8 @@ export default defineConfig({
       }
       const list = JSON.stringify(files)
       writeFileSync(join(dir!, 'sw.js'), readFileSync('src/sw.js', 'utf8').replace('__FILES__', list).replace('__VERSION__', JSON.stringify(hash(list))))
+      // Only now: the list above has everything that is in the folder.
+      await buildServerFacts(dir!)
     }
   }]
 })

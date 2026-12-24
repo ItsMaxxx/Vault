@@ -1,8 +1,10 @@
 import { EditorView } from '@codemirror/view'
 import { embedAt } from './editor'
-import { allTags, known, linksTo, onIndex, plain, TagCount } from './index'
+import { plain } from './facts'
+import { allTags, known, linksTo, onIndex, TagCount } from './index'
+import { byLine, Excerpt, excerpt, hitsIn, hitsInName, parse } from './match'
 import { address, baseName, folderOf, nameKey } from './notes'
-import { byTitle, hitsIn, hitsInName, hitsInPart, parse, Part, partsOf, search } from './search'
+import { byTitle, hitsInPart, Part, partsOf, search } from './search'
 import { showHits, until } from './reveal'
 import { Note, notes } from './sync'
 import { $, button, count, cover, el, layers, uncover } from './ui'
@@ -88,38 +90,19 @@ function tagButton({ name, count }: TagCount) {
 
 const OPEN = '\ue000', CLOSE = '\ue001'
 /** The line around a place without the marks of Markdown. What was found in it is marked. */
-function snippet(text: string, hits: Hit[]): (string | Node)[] {
-  const start = text.lastIndexOf('\n', hits[0].from - 1) + 1
-  const newline = text.indexOf('\n', hits[0].from)
-  const end = newline < 0 ? text.length : newline
-  let from = Math.max(start, hits[0].from - 60), to = Math.min(end, Math.max(hits[0].from + 160, hits[0].to))
-  // Not between the halves of an emoji.
-  if (/[\udc00-\udfff]/.test(text[from] ?? '')) from++
-  if (/[\udc00-\udfff]/.test(text[to] ?? '')) to++
-  const inside = hits.filter(h => h.from >= from && h.to <= to)
-  let marked = '', at = from
+function snippet({ from, text, before, after, hits }: Excerpt): (string | Node)[] {
+  const inside = hits.map(h => ({ from: h.from - from, to: h.to - from })).filter(h => h.from >= 0 && h.to <= text.length)
+  let marked = '', at = 0
   const add = (end: number) => { marked += text.slice(at, end).replace(/[\ue000\ue001]/g, ' '); at = end }
   for (const h of inside) { add(h.from); marked += OPEN; add(h.to); marked += CLOSE }
-  add(to)
+  add(text.length)
   const clean = plain(marked)
   // What was found may be in what is left out, for example in the target of a link.
   const whole = clean.split(OPEN).length === inside.length + 1 && clean.split(CLOSE).length === inside.length + 1
-  return [from > start ? '…' : '', ...(whole ? clean : marked).split(OPEN).flatMap((part, i) => {
+  return [before ? '…' : '', ...(whole ? clean : marked).split(OPEN).flatMap((part, i) => {
     const [found, rest] = i ? part.split(CLOSE) : ['', part]
     return found ? [el('mark', '', found), rest] : [rest]
-  }), to < end ? '…' : ''].filter(Boolean)
-}
-/** All hits in one line are one entry. */
-function byLine(text: string, hits: Hit[]): Hit[][] {
-  const out: Hit[][] = []
-  let end = -1
-  for (const hit of hits) {
-    if (hit.from <= end) { out.at(-1)!.push(hit); continue }
-    out.push([hit])
-    const newline = text.indexOf('\n', hit.from)
-    end = newline < 0 ? text.length : newline
-  }
-  return out
+  }), after ? '…' : ''].filter(Boolean)
 }
 function inName(name: string, hits: Hit[]): (string | Node)[] {
   let at = 0
@@ -131,7 +114,7 @@ function inName(name: string, hits: Hit[]): (string | Node)[] {
 function placesOf(key: string, note: Note, text: string, rows: Hit[][], run: (hits: Hit[]) => void) {
   const all = opened.has(key)
   return [
-    ...(all ? rows : rows.slice(0, PLACES)).map(hits => noteLink(note, hits[0].from, () => run(hits), ...snippet(text, hits))),
+    ...(all ? rows : rows.slice(0, PLACES)).map(hits => noteLink(note, hits[0].from, () => run(hits), ...snippet(excerpt(text, hits)))),
     ...all || rows.length <= PLACES ? [] : [button(`${rows.length - PLACES} weitere`, () => { opened.add(key); showList() })]
   ]
 }
@@ -143,10 +126,10 @@ function showFound(input: string) {
   const typed = nameKey(input.slice(1))
   const tags = /^#[^\s#]+$/.test(input) ? allTags().filter(t => t.key.includes(typed) && t.key !== typed).slice(0, 8) : []
   const rows = found.slice(0, limit).map(({ note }) => {
-    const { text } = known.get(note)!
+    const content = known.get(note)!
     const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).map(l => baseName(l.from.path))
     const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
-    return { note, text, below, lines: byLine(text, hitsIn(note, query)) }
+    return { note, text: content.text, below, lines: byLine(content.text, hitsIn(content, query)) }
   })
   const missing = [...notes.values()].filter(n => !known.has(n)).length
   draw(['found', input, tags, found.length, missing, limit, rows.map(r => [r.note.id, r.note.path, r.below, opened.has(r.note.id), r.lines.map((h, i) => i < PLACES || opened.has(r.note.id) ? [h, snippetKey(r.text, h)] : 0)])], () => [

@@ -1,7 +1,7 @@
 import { EditorView, keymap } from '@codemirror/view'
 import * as Y from 'yjs'
 import { placeIn, write } from './attach'
-import { plain } from './index'
+import { plain } from './facts'
 import { findLinks, frontMatter } from './links'
 import { linkToNote } from './names'
 import { allowedPath, baseName, nameKey, pathOf, stem } from './notes'

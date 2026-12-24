@@ -1,6 +1,7 @@
-import { accented, fold, Folded } from './fold'
-import { Content, known } from './index'
-import { baseName, findNote, isBase, nameKey, stem } from './notes'
+import { fold } from './fold'
+import { known } from './index'
+import { compareTitles, judge, places, Query, tagged, wordOf } from './match'
+import { findNote, isBase, nameKey } from './notes'
 import { isFile } from './render'
 import { embedIn, findSection, MAX_DEPTH } from './section'
 import { Note } from './sync'
@@ -9,111 +10,18 @@ import { Hit } from './views'
 
 // Searches the notes on this device. What can be written into the field: docs/speichern-und-abgleich.md, "Suchen".
 
-/** `accents` is there if the word was typed with some. Without them it also finds those with. */
-interface Word { text: string; accents?: string }
-interface Term extends Word { kind: 'text' | 'tag' | 'path' | 'file'; not: boolean }
-/** One of these has to fit, with everything in it. */
-type Query = Term[][]
+export const byTitle = (a: Note, b: Note) => compareTitles(a.path, b.path)
 export interface Found { note: Note; score: number }
-
-const byName = new Intl.Collator('de', { numeric: true })
-export const byTitle = (a: Note, b: Note) => byName.compare(baseName(a.path), baseName(b.path)) || byName.compare(a.path, b.path)
-
-const wordOf = (source: string): Word => ({ text: fold(source).text, accents: accented(source) })
-
-export function parse(input: string): Query {
-  const query: Query = [[]]
-  for (const [, minus, prefix, quoted, word] of input.matchAll(/(-?)(?:(tag|path|file):)?(?:["„“”«»]([^"„“”«»]*)["„“”«»]?|(\S+))/gi)) {
-    if (word === 'OR' && !minus && !prefix) { query.push([]); continue }
-    const source = quoted ?? word
-    const isTag = prefix?.toLowerCase() === 'tag' || !prefix && word !== undefined && tagAt(word, 0) === word
-    const term = isTag ? { text: nameKey(tagName(source)) } : wordOf(source)
-    if (term.text) query.at(-1)!.push({ kind: isTag ? 'tag' : (prefix?.toLowerCase() ?? 'text') as Term['kind'], not: Boolean(minus), ...term })
-  }
-  return query.filter(terms => terms.length)
-}
-
-/** Where a word is in a text, at most `most` times. */
-function places({ text, folded }: { text: string; folded: Folded }, word: Word, most = Infinity, from = 0, to = Infinity): Hit[] {
-  const out: Hit[] = []
-  const { length } = word.text
-  // Only an accent without a letter.
-  if (!length) return out
-  for (let at = folded.text.indexOf(word.text); at >= 0 && out.length < most;) {
-    const hit = { from: folded.origin(at), to: folded.origin(at + length) }
-    if (hit.to > to) break
-    const fits = hit.from >= from && hit.to > hit.from && (!word.accents || accented(text.slice(hit.from, hit.to)) === word.accents)
-    if (fits) out.push(hit)
-    at = folded.text.indexOf(word.text, at + (fits ? length : 1))
-  }
-  return out
-}
-const inside = (text: string, word: Word) => places({ text, folded: fold(text) }, word, 1)[0]
-const tagged = ({ tags }: Content, wanted: string) => tags.filter(tag => { const key = nameKey(tag.name); return key === wanted || key.startsWith(`${wanted}/`) })
-
-/** How well one term fits, 0 if not at all. A name counts more than a heading, and that more than the text. */
-function rate(note: Note, content: Content, term: Term, namesOnly: boolean): number {
-  if (term.kind === 'tag') return tagged(content, term.text).length ? 1 : 0
-  const path = stem(note.path)
-  const name = baseName(path)
-  const inName = inside(name, term)
-  if (term.kind === 'file') return inName ? 1 : 0
-  if (term.kind === 'path') return inside(path, term) ? 1 : 0
-  let score = 0
-  if (inName) score += inName.from ? 8 : inName.to === name.length ? 40 : 16
-  else if (inside(path, term)) score += 2
-  for (const alias of content.aliases) {
-    const hit = inside(alias, term)
-    if (hit) { score += hit.to - hit.from === alias.length ? 20 : 6; break }
-  }
-  if (namesOnly) return score
-  const found = places(content, term, 50)
-  if (!found.length) return score
-  const inHeading = found.some(({ from }) => /^#{1,6}\s/.test(content.text.slice(content.text.lastIndexOf('\n', from - 1) + 1, from)))
-  return score + Math.log(1 + found.length) + (inHeading ? 4 : 0)
-}
-
-/** A single letter is in every text. It only means something beside other words, as in "Vitamin C". */
-const onlyLetters = (query: Query) => query.every(terms => terms.every(t => t.kind === 'text' && t.text.length < 2))
 
 /** All notes that fit, the best first. */
 export function search(query: Query): Found[] {
-  const namesOnly = onlyLetters(query)
+  const score = judge(query)
   const out: Found[] = []
   for (const [note, content] of known) {
-    let best = -1
-    for (const terms of query) {
-      let sum = 0
-      for (const term of terms) {
-        const score = rate(note, content, term, namesOnly)
-        if (term.not ? score : !score) { sum = -1; break }
-        sum += score
-      }
-      best = Math.max(best, sum)
-    }
-    if (best >= 0) out.push({ note, score: best })
+    const found = score(note.path, content)
+    if (found !== undefined) out.push({ note, score: found })
   }
   return out.sort((a, b) => b.score - a.score || byTitle(a.note, b.note))
-}
-
-/** What to mark in the text of a note that was found. */
-export function hitsIn(note: Note, query: Query): Hit[] {
-  const content = known.get(note)
-  if (!content || onlyLetters(query)) return []
-  return merged(query.flat().filter(t => !t.not).flatMap(t => t.kind === 'text' ? places(content, t) : t.kind === 'tag' ? tagged(content, t.text) : []))
-}
-/** What to mark in the name of a note, counted from its start. */
-export function hitsInName(name: string, query: Query): Hit[] {
-  return merged(query.flat().filter(t => !t.not && (t.kind === 'text' || t.kind === 'file')).flatMap(t => inside(name, t) ?? []))
-}
-function merged(hits: Hit[]): Hit[] {
-  const out: Hit[] = []
-  for (const { from, to } of hits.sort((a, b) => a.from - b.from)) {
-    const last = out.at(-1)
-    if (last && from < last.to) last.to = Math.max(last.to, to)
-    else out.push({ from, to })
-  }
-  return out
 }
 
 // --- In one page, with the notes embedded in it

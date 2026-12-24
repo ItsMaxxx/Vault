@@ -1,7 +1,9 @@
+import { readFile } from 'node:fs/promises'
 import { Page } from '@playwright/test'
 import { fold } from '../src/fold'
 import { propertyAliases, propertyTags, tagAt, tagName } from '../src/tags'
 import { expect, test } from './fixture'
+import { Example, found } from './found'
 import { create, device, editor, openAt, reveal, saved, status, type, write, writeLargePage } from './page'
 
 const field = (page: Page) => page.locator('#filter')
@@ -40,6 +42,12 @@ test('texts are compared without case and accents, and the places stay right', (
   expect(folded).toBe('strasse 😀 uber e "so" ix ende')
   const at = (word: string) => text.slice(origin(folded.indexOf(word)), origin(folded.indexOf(word) + word.length))
   expect(['strasse', '😀', 'uber', 'e "so"', 'ix', 'ende'].map(at)).toEqual(['Straße', '😀', 'u\u0308ber', 'É „so“', 'İx', 'Ende'])
+})
+
+test('notes are found by the same rules as on the server', async ({}, { project }) => {
+  test.skip(project.name === 'phone')
+  const groups: { notes: Example['notes']; queries: (ReturnType<typeof found> & { input: string })[] }[] = JSON.parse(await readFile('../crates/vault-md/tests/search.json', 'utf8'))
+  for (const { notes, queries } of groups) for (const { input, ...expected } of queries) expect(found({ input, notes }), input).toEqual(expected)
 })
 
 test('the search finds words in names and texts and leads to the place', async ({ page, server }) => {
