@@ -517,7 +517,18 @@ export async function startAgain() {
   location.reload()
 }
 
-/** Rename, delete, restore, revert. `refused` is '' or the reason why it did not happen. */
+/** Waits until the server has what was written here. A request on another way than this connection would overtake it. */
+export async function allSent(): Promise<boolean> {
+  await allStored()
+  flush()
+  for (let i = 0; i < 200 && sync.state === 'online'; i++) {
+    if (![...notes.values()].some(n => n.isNew || n.storing) && unsent().every(e => notes.get(e.id)?.refused)) return true
+    await new Promise(ok => setTimeout(ok, 50))
+  }
+  return false
+}
+
+/** Rename, delete, restore, revert, undo, purge. `refused` is '' or the reason why it did not happen. */
 export async function request(t: string, id: string, more: object = {}): Promise<Answer> {
   // What was typed before must arrive before. After a delete it would bring the note back.
   await allStored()

@@ -15,29 +15,23 @@ import { byTitle } from './search'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
-import { create, leftovers, named, Note, notes, onNames, onVault, onVaults, ready, request, start, startAgain, sync, textOf, unsentCount } from './sync'
-import { $, askName, button, count, cover, date, drop, el, explain, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
+import { create, leftovers, named, Note, notes, onNames, onVault, onVaults, ready, start, startAgain, sync, textOf, unsentCount } from './sync'
+import { $, askName, button, count, cover, drop, el, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
 import { lookForUpdate } from './update'
 import { elsewhere, lookElsewhere } from './others'
 import { place } from './place'
 import { vaultName } from './vaults'
+import { ask } from './server'
+import { restore } from './trash'
+import './history'
+import './marks'
 import './viewer'
 
 const modeSelect = $<HTMLSelectElement>('mode')
 const status = $('status')
 const sheet = $<HTMLDialogElement>('sheet')
-
-/** Asks the server to do something, and says so if it takes a while or did not happen. */
-async function ask(...what: Parameters<typeof request>) {
-  const timer = setTimeout(() => toast('Einen Moment …'), 500)
-  const answer = await request(...what)
-  clearTimeout(timer)
-  $('toast').hidden = true
-  if (answer.refused) return void explain(answer.refused)
-  return answer
-}
 
 // --- The open note
 
@@ -260,56 +254,8 @@ $('delete').onclick = async () => {
   if (!note) return
   if (await ask('delete', note.id)) toast(`„${baseName(note.path)}“ ist im Papierkorb.`, 'Rückgängig', () => restore(note.id))
 }
-async function restore(id: string) {
-  if (await ask('restore', id)) go(id)
-}
 
-// --- Trash, history, status
-
-async function get(url: string): Promise<Response | undefined> {
-  if (!online()) return
-  const r = await fetch(`/api/v1/vaults/${sync.vault}/${url}`).catch(() => undefined)
-  if (r?.status === 401) return void explain('signedout')
-  if (!r?.ok) return void explain(r ? 'unknown' : 'offline')
-  return r
-}
-$('trash-open').onclick = async () => {
-  const list: { id: string; path: string; at: number }[] | undefined = await (await get('trash'))?.json()
-  if (!list) return
-  showInfo('Papierkorb', ...list.map(d => el('div', 'row',
-    el('span', '', el('span', '', baseName(d.path)), el('span', 'muted', [folderOf(d.path), `gelöscht ${date(d.at)}`].filter(Boolean).join(' · '))),
-    button('Wiederherstellen', () => restore(d.id)))))
-  if (!list.length) $('info-body').append(el('p', 'muted', 'Der Papierkorb ist leer.'))
-}
-
-$('history-open').onclick = async () => {
-  const note = current()
-  const all: { id?: number; at: number }[] | undefined = note && await (await get(`docs/${note.id}/revisions`))?.json()
-  if (!note || !all) return
-  // Renamings are in there as well, they have no text.
-  const list = all.filter(rev => rev.id)
-  const versions = el('div', 'versions')
-  const text = el('pre', '')
-  const back = el('button', 'main', 'Diese Fassung wiederherstellen')
-  back.hidden = true
-  for (const rev of list) {
-    const b = button(date(rev.at), async () => {
-      const r = await get(`revisions/${rev.id}`)
-      if (!r) return
-      text.textContent = await r.text()
-      text.scrollTop = 0
-      for (const other of versions.children) other.ariaPressed = String(other === b)
-      back.hidden = false
-      back.onclick = () => {
-        if (!online()) return
-        drop(info)
-        ask('revert', note.id, { rev: rev.id })
-      }
-    })
-    versions.append(b)
-  }
-  showInfo(`Verlauf: ${baseName(note.path)}`, ...list.length ? [versions, text, back] : [el('p', 'muted', 'Es gibt noch keine Fassung.')])
-}
+// --- Status
 
 let old: Awaited<ReturnType<typeof leftovers>> = []
 let oldFiles: Awaited<ReturnType<typeof leftFiles>> = []

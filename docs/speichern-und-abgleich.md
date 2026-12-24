@@ -40,6 +40,9 @@ web/                   Website; darin src/
                        fold.ts       Vergleich ohne Groß/Klein und Akzente
                        search.ts     Suche in Texten und Namen, finder.ts die Liste neben der Notiz,
                                      quick.ts der Schnellöffner, reveal.ts zeigt eine Fundstelle
+                       history.ts    Verlauf einer Notiz, compare.ts das Fenster zum Vergleichen, diff.ts findet die Unterschiede,
+                                     writers.ts sagt, wer welche Stelle geschrieben hat
+                       marks.ts      Stände des ganzen Vaults, trash.ts Papierkorb, server.ts fragt den Server und meldet Fehler
                        names.ts      welche Notiz jemand meint, und der kürzeste Link zu ihr
                        suggest.ts    Vorschläge nach `[[`, `#` und `/`
                        format.ts     Formatieren, Listen, Tab; bar.ts die Leiste dazu und die Wörterzahl
@@ -155,6 +158,14 @@ Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederh
 
 Zurücksetzen auf einen Stand ist eine neue Änderung in einer einzigen Transaktion. Zuerst hält der Server den Stand davor fest, als `Vor dem Zurücksetzen auf „X“` (`auto`). Dann bekommt jede Notiz den Text und den Pfad von damals, auch wenn mehrere ihre Namen getauscht haben. Was es damals nicht gab, kommt in den Papierkorb, was seither gelöscht wurde, kommt zurück. Zurückgenommen wird es, indem man auf den automatischen Stand zurücksetzt. Was seither endgültig gelöscht wurde, kann nicht zurückkommen, und eine Notiz, deren Fassung beschädigt ist, behält ihren jetzigen Text; `missing` zählt beides. Einen Stand zu löschen löscht keine Fassung.
 
+**Website**
+
+- „Verlauf“ in einer Notiz zeigt ihre Fassungen nach Tagen, mit Anlass und mit den Namen der Geräte. Ohne Anmeldung gibt es keine Namen. Ein Umbenennen steht dazwischen, mit „Rückgängig“, solange es geht; die Rückfrage nennt, wie viele Links sich mit ändern.
+- Eine Fassung wird mit dem Text von jetzt verglichen, auf Wunsch mit der davor oder einer anderen. Die ältere steht immer oben oder links. Verglichen werden zuerst ganze Zeilen, dann die Wörter darin. Ist zu wenig gleich, gilt die ganze Zeile als anders. Was fehlt oder dazukam, zeigen die Zeichen `−` und `+` und ein Strich durch oder unter den Wörtern, nicht nur die Farbe. „Nebeneinander“ gibt es ab 900 Pixel Breite. Gleiche Zeilen sind eingeklappt, sehr lange Texte erscheinen in Stücken. Damit die Seite nie hängen bleibt, ist die Suche nach dem kleinsten Unterschied zeitlich begrenzt; das Ergebnis ist dann gröber, aber nie falsch.
+- „Zeigen, wer es geschrieben hat“ geht nur beim Vergleich mit jetzt und ist beim Öffnen aus. Der Server nennt die Zeichen mit ihren Yjs-Nummern, das Gerät sucht sie im Text. Was er nicht weiß, steht als „nicht bekannt“ da. Wer etwas gelöscht hat, weiß niemand.
+- „Verlauf“ unter der Notizliste gehört zum ganzen Vault: Stände festhalten, vergleichen, umbenennen, löschen, darauf zurücksetzen, und die letzten Schritte mit „Rückgängig“. Zurücksetzen geht nur aus dem Vergleich heraus oder als „Rückgängig“ eines Zurücksetzens. Vor der Rückfrage holt die Website die Zahlen noch einmal.
+- Bevor die Website einen Stand festhält oder zurücksetzt, wartet sie, bis der Server alles hat, was in diesem Fenster geschrieben wurde. Was ein anderes Gerät ohne Verbindung geschrieben hat, kommt später dazu, auch nach einem Zurücksetzen.
+
 ## Papierkorb
 
 Eine gelöschte Notiz liegt 30 Tage im Papierkorb, danach löscht der Server sie endgültig. Er sieht jede Stunde nach und nimmt höchstens 100 auf einmal. Für Notizen, die bei der Übernahme einer älteren Datenbank schon im Papierkorb lagen, beginnt die Frist mit der Übernahme. „Endgültig löschen“ (`purge`) geht sofort, aber nur im Papierkorb.
@@ -165,6 +176,8 @@ Endgültig heißt: Text, Fassungen, Verfasser, aufgehobene Dateien, ihre Schritt
 - Aufgehobene Dateien in `.vault/tmp` löscht der nächste Durchlauf. Hat dort noch jemand hineingeschrieben, wird daraus eine neue Notiz.
 - Hat ein Gerät noch nicht Gesendetes zu ihr, geht das nicht verloren: Der Server antwortet mit `unknown`, das Gerät legt sie neu an und sendet alles, was es davon hat. Die Notiz ist dann auf allen Geräten wieder da, ohne den alten Verlauf.
 - In Backups und in den Kopien `…-schema-<n>.db` steht sie, bis diese ablaufen.
+
+In der Website nennt der Papierkorb zu jeder Notiz den Tag, an dem sie endgültig gelöscht wird. „Endgültig löschen“ und „Papierkorb leeren“ fragen vorher nach und sagen, was mit anderen Geräten und Backups ist. „Papierkorb leeren“ löscht nur, was die Liste gerade zeigt, eine Notiz nach der anderen.
 
 ## Abgleich
 
@@ -234,7 +247,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api
 - `GET …/steps`: die letzten 200 Schritte, `[{"id","at","kind","from"?,"to"?,"links","notes","mark"?,"undone","doc"?}]`. Bei `reset` ist `to` der Name des Standes und `mark` der automatische Stand davor; er fehlt, wenn dieser gelöscht wurde.
 - `GET …/marks`: `[{"id","name","at","auto","notes","missing"}]`, `POST …/marks` mit `{"name"}`: festhalten → `{"id"}`
 - `POST …/marks/{id}` mit `{"name"}`: umbenennen, `DELETE …/marks/{id}`: löschen
-- `GET …/marks/{id}/changes`: was Zurücksetzen jetzt täte, `{"changed":[{"id","path"}],"back":[{"id","path"}],"trash":[{"id","path"}],"renamed":[{"id","from","to"}],"missing"}`
+- `GET …/marks/{id}/changes`: was Zurücksetzen jetzt täte, `{"changed":[{"id","path","rev"}],"back":[{"id","path","rev"}],"trash":[{"id","path"}],"renamed":[{"id","from","to"}],"missing"}`. `rev` ist die Fassung mit dem Text von damals, `null`, wenn er leer war.
 - `POST …/marks/{id}/reset`: zurücksetzen → `{"step","mark","changed","back","trash","renamed","missing"}`, hier als Zahlen; `mark` ist der automatische Stand.
 - Fehler dabei: `name_invalid` (400), `unknown` (404). Ändern darf nur die eigene Website (`Origin` muss zu `Host` passen).
 - `GET …/trash`: `[{"id","path","at","until"}]`, `until` ist der Tag, an dem sie endgültig gelöscht wird
@@ -428,4 +441,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Vaults löschen, ihre Farbe wählen, Notizen von einem in einen anderen verschieben, Mitglieder je Vault, Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurücksetzen von Anhängen, Stände von selbst in festen Abständen, eine andere Frist für den Papierkorb, Zurückspielen einer alten Datenbank. In der Website fehlen noch: Fassungen vergleichen, wer was geschrieben hat, die Liste der Umbenennungen und Schritte, Stände und „Endgültig löschen“; der Server kann das schon.
+Vaults löschen, ihre Farbe wählen, Notizen von einem in einen anderen verschieben, Mitglieder je Vault, Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurücksetzen von Anhängen, Stände von selbst in festen Abständen, eine andere Frist für den Papierkorb, Zurückspielen einer alten Datenbank. Einzelne Notizen aus einem Stand zurückholen, im Papierkorb lesen, wer was geschrieben hat direkt in der Notiz zeigen.

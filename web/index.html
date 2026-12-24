@@ -23,6 +23,7 @@
   <div class="foot">
     <button id="tags-open" class="plain" aria-pressed="false">Tags</button>
     <button id="trash-open" class="plain">Papierkorb</button>
+    <button id="vault-history" class="plain" aria-label="Verlauf des Vaults" title="Verlauf des Vaults: Stände festhalten, vergleichen, zurücksetzen">Verlauf</button>
     <button id="account-open" class="plain" hidden>Konto</button>
   </div>
 </nav>
@@ -59,15 +60,6 @@
   <div class="bar"><span id="sheet-title"></span><span class="buttons"><button id="sheet-attach">Einfügen</button><button id="sheet-close">Fertig</button></span></div>
   <div id="sheet-editor"></div>
 </dialog>
-<dialog id="name" aria-labelledby="name-title">
-  <form method="dialog">
-    <div class="bar"><strong id="name-title"></strong><button id="name-close" type="button">Abbrechen</button></div>
-    <label>Name<input id="name-input" required maxlength="190" autocomplete="off"></label>
-    <p id="name-hint" class="muted"></p>
-    <p id="name-problem" class="error" role="alert" hidden></p>
-    <button id="name-ok" class="main" value="ok"></button>
-  </form>
-</dialog>
 <dialog id="quick" aria-label="Notiz öffnen">
   <form id="quick-form" class="bar">
     <input id="quick-input" type="search" placeholder="Notiz öffnen" aria-label="Notiz öffnen" autocomplete="off" enterkeyhint="go" role="combobox" aria-expanded="true" aria-controls="quick-list">
@@ -82,6 +74,40 @@
 <dialog id="info" aria-labelledby="info-title">
   <div class="bar"><strong id="info-title"></strong><button id="info-close">Schließen</button></div>
   <div id="info-body"></div>
+</dialog>
+<dialog id="state" aria-labelledby="state-title">
+  <div class="bar"><strong id="state-title"></strong><button id="state-close">Schließen</button></div>
+  <div id="state-body"></div>
+</dialog>
+<dialog id="compare" aria-labelledby="compare-title">
+  <div class="bar"><strong id="compare-title"></strong><button id="compare-close">Schließen</button></div>
+  <div id="compare-tools"></div>
+  <div class="compare-view">
+    <div class="buttons" role="group" aria-label="Darstellung">
+      <button id="compare-under">Untereinander</button>
+      <button id="compare-beside">Nebeneinander</button>
+      <button id="compare-text">Nur Text</button>
+    </div>
+    <label id="compare-who" class="choice"><input type="checkbox" class="task">Zeigen, wer es geschrieben hat</label>
+  </div>
+  <p id="compare-about" role="status"></p>
+  <div id="compare-body"></div>
+</dialog>
+<dialog id="name" aria-labelledby="name-title">
+  <form method="dialog">
+    <div class="bar"><strong id="name-title"></strong><button id="name-close" type="button">Abbrechen</button></div>
+    <label>Name<input id="name-input" required maxlength="190" autocomplete="off"></label>
+    <p id="name-hint" class="muted"></p>
+    <p id="name-problem" class="error" role="alert" hidden></p>
+    <button id="name-ok" class="main" value="ok"></button>
+  </form>
+</dialog>
+<dialog id="sure" role="alertdialog" aria-labelledby="sure-title" aria-describedby="sure-body">
+  <form method="dialog">
+    <div class="bar"><strong id="sure-title"></strong><button id="sure-close" type="button">Abbrechen</button></div>
+    <div id="sure-body"></div>
+    <button id="sure-ok" class="main" value="ok"></button>
+  </form>
 </dialog>
 <dialog id="login" aria-labelledby="login-title">
   <div class="bar"><strong id="login-title"></strong><button id="login-close">Abbrechen</button></div>

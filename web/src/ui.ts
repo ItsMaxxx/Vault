@@ -23,6 +23,7 @@ export function storage<T>(use: () => T): T | undefined {
   try { return use() } catch {}
 }
 export const date = (ms: number) => new Date(ms).toLocaleString('de', { dateStyle: 'medium', timeStyle: 'short' })
+export const day = (ms: number) => new Date(ms).toLocaleDateString('de', { dateStyle: 'medium' })
 
 // --- Messages
 
@@ -43,7 +44,12 @@ const reasons: Record<string, string> = {
   path_taken: 'Eine Notiz mit diesem Namen gibt es schon.',
   path_invalid: 'Dieser Name geht nicht. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]',
   renamed_since: 'Das geht nicht mehr. Die Notiz wurde inzwischen noch einmal umbenannt.',
-  too_large: 'Das ist zu groß für den Server.'
+  too_large: 'Das ist zu groß für den Server.',
+  unknown: 'Das gibt es nicht mehr.',
+  damaged: 'Diese Fassung ist beschädigt und lässt sich nicht mehr lesen. Andere Fassungen kannst du weiter öffnen.',
+  not_deleted: 'Das geht nur im Papierkorb. Die Notiz ist inzwischen wieder da.',
+  name_invalid: 'Dieser Name geht nicht. Er braucht 1 bis 100 Zeichen.',
+  unsent: 'Hier Geschriebenes ist noch nicht ganz beim Server angekommen. Bitte versuche es gleich noch einmal.'
 }
 export const explain = (reason: string) => toast(reasons[reason === 'offline' && sync.state === 'signedout' ? 'signedout' : reason]
   ?? 'Der Server konnte das nicht ausführen.')
@@ -122,12 +128,28 @@ addEventListener('keydown', e => {
 })
 
 export const info = $<HTMLDialogElement>('info')
-export function showInfo(title: string, ...body: (string | Node)[]) {
-  $('info-title').textContent = title
-  $('info-body').replaceChildren(...body)
-  if (!info.open) openDialog(info)
+/** Fills a window with a title and a text, and opens it. */
+export function fill(dialog: HTMLDialogElement, title: string, ...body: (string | Node)[]) {
+  const content = $(`${dialog.id}-body`)
+  const lost = content.contains(document.activeElement)
+  $(`${dialog.id}-title`).textContent = title
+  content.replaceChildren(...body)
+  if (!dialog.open) openDialog(dialog)
+  // The button that was just pressed is gone, and with it the place of the keyboard.
+  else if (lost) dialog.querySelector('button')!.focus({ preventScroll: true })
 }
+export const showInfo = (title: string, ...body: (string | Node)[]) => fill(info, title, ...body)
 $('info-close').onclick = () => drop(info)
+
+/** Asks before something that many notes feel or that nobody can take back. */
+export function sure(title: string, ok: string, ...text: string[]): Promise<boolean> {
+  const dialog = $<HTMLDialogElement>('sure')
+  $('sure-ok').textContent = ok
+  dialog.returnValue = ''
+  fill(dialog, title, ...text.map(t => el('p', '', t)))
+  return new Promise(resolve => { dialog.onclose = () => resolve(dialog.returnValue === 'ok') })
+}
+$('sure-close').onclick = () => drop($<HTMLDialogElement>('sure'))
 
 /** Asks for a name, usually of a note. Empty if somebody changed their mind. `problem` says what is wrong with a name, then the window stays. */
 export function askName(title: string, ok: string, value: string, problem?: (name: string) => string | undefined,
