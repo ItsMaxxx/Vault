@@ -135,6 +135,14 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
         ("GET", server.at("trash")),
         ("GET", server.at("revisions/1")),
         ("GET", server.at(&format!("docs/{id}/revisions"))),
+        ("GET", server.at(&format!("docs/{id}/authors"))),
+        ("GET", server.at("steps")),
+        ("GET", server.at("marks")),
+        ("POST", server.at("marks")),
+        ("POST", server.at("marks/1")),
+        ("DELETE", server.at("marks/1")),
+        ("GET", server.at("marks/1/changes")),
+        ("POST", server.at("marks/1/reset")),
         ("GET", server.at("files/x.png")),
         ("PUT", server.at(&format!("uploads/{id}?path=x.png&size=2&at=0"))),
         ("POST", "/api/v1/vaults".into()),
@@ -162,6 +170,7 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
                 .unwrap()
                 .replace(&id.to_string(), "{id}")
                 .replace("revisions/1", "revisions/{rev}")
+                .replace("marks/1", "marks/{mark}")
                 .replace("x.png", "{*path}")
                 .replace(&server.vault.to_string(), "{vault}")
         };
@@ -591,4 +600,46 @@ async fn example_notes_with_an_account_never_open_to_the_network() {
     let _ = without.kill();
     let _ = without.wait();
     assert_eq!(status.and_then(|s| s.code()), Some(1));
+}
+
+#[tokio::test]
+async fn the_history_names_the_devices_and_a_reset_ends_with_the_session() {
+    let (server, mut owner, secret, _) = server_with_account().await;
+    let mut other = Browser::new(server.port);
+    other.sign_in(PASSWORD, &code(&secret, 1)).await;
+    let (mut desk, _) = owner.device().await;
+    let (mut phone, _) = other.device().await;
+    let (id, note) = desk.write("Tee.md", "eins").await;
+    phone.rest().await;
+    let (_, made) = other.post(&server.at("marks"), json!({ "name": "Stand" })).await;
+    phone.send(PUSH, id, 2, &note.edit("eins zwei")).await;
+    phone.next().await.frame(ACK);
+    phone.ask(json!({ "t": "rename", "id": id, "path": "Chai.md" })).await;
+    owner.post(&server.at("marks"), json!({ "name": "Später" })).await;
+    let history = owner.get(&server.at(&format!("docs/{id}/revisions"))).await.1;
+    let by: Vec<_> =
+        history.as_array().unwrap().iter().map(|r| (r["kind"].as_str().unwrap(), r["by"][0]["device"].as_str().unwrap())).collect();
+    assert_eq!(by, [("mark", "Testgerät"), ("rename", "Testgerät"), ("mark", "Erstes Gerät")]);
+    let authors = owner.get(&server.at(&format!("docs/{id}/authors"))).await.1;
+    let names: Vec<_> = authors.as_array().unwrap().iter().map(|a| a["device"].as_str().unwrap()).collect();
+    assert!(names.contains(&"Erstes Gerät") && names.contains(&"Testgerät") && !history.to_string().contains("user"));
+
+    // Signed out while the request is on its way.
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: localhost:1\r\nOrigin: {ORIGIN}\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n",
+        server.at("marks"),
+        other.cookie
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    other.post("/api/v1/logout", json!({})).await;
+    stream.write_all(br#"{"name":"Fremd"}"#).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    let reset = server.at(&format!("marks/{}/reset", made["id"]));
+    assert_eq!(other.post(&reset, json!({})).await.0, 401);
+    assert_eq!(owner.get(&server.at("marks")).await.1.as_array().unwrap().len(), 2);
+    assert_eq!(owner.post(&reset, json!({})).await.0, 200);
 }

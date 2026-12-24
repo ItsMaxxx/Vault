@@ -179,8 +179,12 @@ async fn renaming_adapts_links_everywhere() {
     let answer = a.ask(json!({ "t": "rename", "id": tea, "path": "Tee.md" })).await;
     assert_eq!((&answer["links"], &answer["notes"]), (&json!(4), &json!(2)));
     let history: Value = serde_json::from_str(&get(&server, &server.at(&format!("docs/{list}/revisions"))).await).unwrap();
-    assert_eq!((&history[1]["kind"], &history[0]["path"]), (&json!("links"), &json!("Liste.md")));
-    assert_eq!(get(&server, &server.at(&format!("revisions/{}", history[1]["id"]))).await, "Heute [[Tee]] 🍵");
+    let kinds: Vec<_> = history.as_array().unwrap().iter().map(|r| (r["kind"].as_str().unwrap(), r["step"].is_i64())).collect();
+    assert_eq!(kinds, [("links", true), ("links", true), ("edit", false)], "the text after every renaming, and the one before the first");
+    assert_eq!(history[0]["path"], "Liste.md");
+    for (n, text) in [(1, "Heute [[Grüner Tee]] 🍵"), (2, "Heute [[Tee]] 🍵")] {
+        assert_eq!(get(&server, &server.at(&format!("revisions/{}", history[n]["id"]))).await, text);
+    }
 
     assert_eq!(a.ask(json!({ "t": "rename", "id": list, "path": "LISTE.md" })).await["path"], "LISTE.md", "only the spelling changes");
 }
@@ -532,4 +536,185 @@ async fn the_website_is_served_with_its_headers() {
     }
     let (_, head, _) = http(server.port, "localhost\r\nAccept-Encoding: gzip", "/assets/app-1a2b.js").await;
     assert!(head.contains("content-encoding: gzip"), "{head}");
+}
+
+async fn call(server: &Server, method: &str, path: &str, body: Value) -> (u16, Value) {
+    ask_json(server.port, method, &server.at(path), body).await
+}
+
+#[tokio::test]
+async fn a_note_is_removed_for_good_only_from_the_trash() {
+    let server = server(false).await;
+    let (mut a, mut b) = (server.device().await, server.device().await);
+    let (id, _) = a.write("Tee.md", "eins").await;
+    let purge = |id: Uuid| json!({ "t": "purge", "id": id });
+    assert_eq!(a.ask(purge(id)).await, json!({ "t": "refused", "id": id, "op": "purge", "reason": "not_deleted" }));
+    let other = Uuid::now_v7();
+    assert_eq!(a.ask(purge(other)).await, json!({ "t": "refused", "id": other, "op": "purge", "reason": "unknown" }));
+    a.ask(json!({ "t": "delete", "id": id })).await;
+    let trash = call(&server, "GET", "trash", Value::Null).await.1;
+    assert_eq!(trash[0]["until"].as_i64().unwrap() - trash[0]["at"].as_i64().unwrap(), 30 * 24 * 3600 * 1000);
+    b.rest().await;
+    // Twice, because the first answer may have got lost.
+    for _ in 0..2 {
+        assert_eq!(a.ask(purge(id)).await, json!({ "t": "gone", "id": id }));
+    }
+    assert!(b.rest().await.is_empty(), "the others know already that it is gone");
+    assert_eq!(call(&server, "GET", "trash", Value::Null).await.1, json!([]));
+    assert_eq!(call(&server, "GET", &format!("docs/{id}/revisions"), Value::Null).await.1, json!([]));
+    for op in ["restore", "delete", "rename"] {
+        assert_eq!(a.ask(json!({ "t": op, "id": id, "path": "x.md" })).await["reason"], "unknown");
+    }
+}
+
+/// A device was away and has written something that nobody else has seen.
+#[tokio::test]
+async fn what_a_device_has_not_sent_survives_the_removal_of_its_note() {
+    let server = server(false).await;
+    let (mut a, mut away) = (server.device().await, server.device().await);
+    let (id, note) = a.write("Tee.md", "von allen").await;
+    let copy = Note::load(&note.state()).unwrap();
+    let unsent = copy.edit("von allen, und das hat noch niemand");
+    a.ask(json!({ "t": "delete", "id": id })).await;
+    a.ask(json!({ "t": "purge", "id": id })).await;
+    a.create("Tee.md").await;
+    a.rest().await;
+    away.rest().await;
+    away.send(PUSH, id, 1, &unsent).await;
+    assert_eq!(away.next().await.json(), json!({ "t": "refused", "id": id, "op": "push", "reason": "unknown" }));
+    // Then it does what every device does with a note that the server does not know.
+    away.json(json!({ "t": "create", "id": id, "path": "Tee.md" })).await;
+    assert_eq!(away.next().await.json()["path"], "Tee 2.md");
+    away.send(PUSH, id, 2, &copy.state()).await;
+    away.next().await.frame(ACK);
+    assert_eq!(a.next().await.json()["path"], "Tee 2.md");
+    a.rest().await;
+    assert_eq!(a.pull(id).await.1, "von allen, und das hat noch niemand");
+}
+
+#[tokio::test]
+async fn a_vault_is_reset_to_a_named_state_and_that_is_undone() {
+    let server = server(false).await;
+    let (mut a, mut b) = (server.device().await, server.device().await);
+    let (tea, note) = a.write("Tee.md", "eins").await;
+    let (list, _) = a.write("Liste.md", "[[Tee]]").await;
+    for wrong in ["", " ", &"x".repeat(101)] {
+        assert_eq!(call(&server, "POST", "marks", json!({ "name": wrong })).await, (400, json!({ "error": "name_invalid" })));
+    }
+    let (status, made) = call(&server, "POST", "marks", json!({ "name": " Vorher " })).await;
+    let mark = made["id"].as_i64().unwrap();
+    assert_eq!(status, 200);
+    let marks = call(&server, "GET", "marks", Value::Null).await.1;
+    assert_eq!(marks, json!([{ "id": mark, "name": "Vorher", "at": marks[0]["at"], "auto": false, "notes": 2, "missing": 0 }]));
+
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Chai.md" })).await;
+    a.send(PUSH, tea, 9, &note.edit("zwei")).await;
+    a.next().await;
+    let (new, _) = a.write("Tee.md", "neu").await;
+    a.ask(json!({ "t": "delete", "id": list })).await;
+    let changes = call(&server, "GET", &format!("marks/{mark}/changes"), Value::Null).await.1;
+    let expected = json!({ "changed": [{ "id": tea, "path": "Chai.md" }], "back": [{ "id": list, "path": "Liste.md" }],
+        "trash": [{ "id": new, "path": "Tee.md" }], "renamed": [{ "id": tea, "from": "Chai.md", "to": "Tee.md" }], "missing": 0 });
+    assert_eq!(changes, expected);
+    b.rest().await;
+    let (status, done) = call(&server, "POST", &format!("marks/{mark}/reset"), Value::Null).await;
+    assert_eq!(
+        (status, &done["changed"], &done["back"], &done["trash"], &done["renamed"]),
+        (200, &json!(1), &json!(1), &json!(1), &json!(1))
+    );
+    let heard: Vec<_> = b.rest().await.into_iter().map(|m| if let In::Json(m) = m { m["t"].clone() } else { json!("text") }).collect();
+    assert_eq!(heard, ["gone", "doc", "doc", "text", "text"]);
+    assert_eq!((b.pull(tea).await.1, b.pull(list).await.1), ("eins".into(), "[[Tee]]".into()));
+
+    // The history shows it as one step in every note, and the state before takes it back.
+    let history = call(&server, "GET", &format!("docs/{list}/revisions"), Value::Null).await.1;
+    assert_eq!((&history[0]["kind"], &history[0]["step"]), (&json!("reset"), &done["step"]));
+    let steps = call(&server, "GET", "steps", Value::Null).await.1;
+    assert_eq!((&steps[0]["kind"], &steps[0]["mark"], &steps[1]["kind"]), (&json!("reset"), &done["mark"], &json!("rename")));
+    assert_eq!(call(&server, "POST", &format!("marks/{}/reset", done["mark"]), Value::Null).await.0, 200);
+    b.rest().await;
+    assert_eq!(b.pull(tea).await.1, "zwei");
+    assert_eq!(call(&server, "GET", "steps", Value::Null).await.1[1]["undone"], true);
+
+    assert_eq!(call(&server, "POST", &format!("marks/{mark}"), json!({ "name": "Neu" })).await, (200, json!({})));
+    assert_eq!(call(&server, "POST", &format!("marks/{mark}"), json!({ "name": "" })).await.0, 400);
+    assert_eq!(call(&server, "DELETE", &format!("marks/{mark}"), Value::Null).await, (200, json!({})));
+    for (method, path) in [("DELETE", ""), ("POST", ""), ("GET", "/changes"), ("POST", "/reset")] {
+        let answer = call(&server, method, &format!("marks/{mark}{path}"), json!({ "name": "x" })).await;
+        assert_eq!(answer, (404, json!({ "error": "unknown" })), "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn a_certain_renaming_is_undone() {
+    let server = server(false).await;
+    let mut a = server.device().await;
+    let (tea, _) = a.write("Tee.md", "").await;
+    a.write("Liste.md", "[[Tee]]").await;
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Chai.md" })).await;
+    a.ask(json!({ "t": "rename", "id": tea, "path": "Mate.md" })).await;
+    let history = call(&server, "GET", &format!("docs/{tea}/revisions"), Value::Null).await.1;
+    assert_eq!((&history[0]["to"], &history[1]["from"], &history[0]["links"]), (&json!("Mate.md"), &json!("Tee.md"), &json!(1)));
+    let undo = |step: &Value| json!({ "t": "undo", "id": tea, "step": step });
+    assert_eq!(a.ask(undo(&history[1]["step"])).await["reason"], "renamed_since", "not the one that gave it its name");
+    let answer = a.ask(undo(&history[0]["step"])).await;
+    assert_eq!((&answer["path"], &answer["links"]), (&json!("Chai.md"), &json!(1)));
+    let answer = a.ask(undo(&history[1]["step"])).await;
+    assert_eq!((&answer["path"], &answer["links"]), (&json!("Tee.md"), &json!(1)));
+}
+
+#[tokio::test]
+async fn a_damaged_version_is_an_error_and_no_text() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["web", "notes"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let (running, port) = start(dir.path(), &["--notes", "notes"]);
+    let (mut a, welcome) = Device::hello(port).await;
+    let at = |path: &str| format!("/api/v1/vaults/{}/{path}", welcome["vault"].as_str().unwrap());
+    let (id, note) = a.write("Tee.md", "eins").await;
+    ask_json(port, "POST", &at("marks"), json!({ "name": "Stand" })).await;
+    a.send(PUSH, id, 2, &note.edit("zwei")).await;
+    a.next().await;
+    ask_json(port, "POST", &at("marks"), json!({ "name": "Stand" })).await;
+    let history = ask_json(port, "GET", &at(&format!("docs/{id}/revisions")), Value::Null).await.1;
+    let (new, old) = (&history[0]["id"], &history[1]["id"]);
+    drop(running);
+    let database = rusqlite::Connection::open(dir.path().join("state/vault.db")).unwrap();
+    database.execute("UPDATE revisions SET data = zeroblob(length(data)) WHERE id = ?", [old.as_i64()]).unwrap();
+    drop(database);
+    let (_running, port) = start(dir.path(), &["--notes", "notes"]);
+    let (mut a, _) = Device::hello(port).await;
+    assert_eq!(ask_json(port, "GET", &at(&format!("revisions/{old}")), Value::Null).await, (500, json!({ "error": "damaged" })));
+    assert_eq!(a.ask(json!({ "t": "revert", "id": id, "rev": old })).await["reason"], "damaged");
+    assert_eq!(ask_json(port, "GET", &at(&format!("revisions/{new}")), Value::Null).await.0, 200);
+    assert_eq!(a.pull(id).await.1, "zwei");
+}
+
+#[tokio::test]
+async fn a_foreign_website_cannot_change_states() {
+    let server = server(false).await;
+    let mark = call(&server, "POST", "marks", json!({ "name": "Stand" })).await.1["id"].clone();
+    let body = json!({ "name": "Fremd" }).to_string();
+    for origin in ["", "Origin: http://evil.example\r\n", "Origin: null\r\n"] {
+        for (method, path) in [
+            ("POST", "marks".to_owned()),
+            ("POST", format!("marks/{mark}")),
+            ("DELETE", format!("marks/{mark}")),
+            ("POST", format!("marks/{mark}/reset")),
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+            let head = format!(
+                "{method} {} HTTP/1.1\r\nHost: localhost:{}\r\n{origin}Content-Type: application/json\r\n",
+                server.at(&path),
+                server.port
+            );
+            stream.write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 403"), "{method} {path}: {answer}");
+        }
+    }
+    let marks = call(&server, "GET", "marks", Value::Null).await.1;
+    assert_eq!((marks.as_array().unwrap().len(), &marks[0]["name"]), (1, &json!("Stand")));
 }

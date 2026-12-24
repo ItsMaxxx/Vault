@@ -26,6 +26,7 @@ vault-md = { path = "../vault-md" }
 webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
 webauthn-rs-proto = "0.6.3"
 yrs = { version = "=0.28.2", features = ["small-client", "sync"] }
+zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 futures-util = "0.3"

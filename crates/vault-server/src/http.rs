@@ -1,5 +1,6 @@
 //! The website, the WebSocket for the devices, and the history.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, get_service, post, put};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -28,9 +29,11 @@ use uuid::Uuid;
 use crate::accounts::Who;
 use crate::attachments::{MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
-use crate::store::{HEAD, MAX_UPDATE, PART, now};
+use crate::store::{Damaged, HEAD, MAX_UPDATE, PART, now};
 use crate::vaults::{Vault, Vaults};
 
+/// Once an hour, measured in half minutes.
+const CLEANING: u64 = 120;
 const PROTOCOL: &str = "vault-sync.v1";
 const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// An attachment may be a website of somebody else. Opened by itself, it must not be one of ours.
@@ -50,9 +53,10 @@ enum Command {
     Hello { proto: u32 },
     Create { id: Uuid, path: String },
     Rename { id: Uuid, re: u64, path: String },
-    Undo { id: Uuid, re: u64 },
+    Undo { id: Uuid, re: u64, step: Option<i64> },
     Delete { id: Uuid, re: u64 },
     Restore { id: Uuid, re: u64 },
+    Purge { id: Uuid, re: u64 },
     Revert { id: Uuid, re: u64, rev: i64 },
     Ping,
 }
@@ -76,11 +80,16 @@ const FORWARDED: [&str; 7] =
 pub async fn serve(listener: TcpListener, vaults: Vaults, web: &Path, access: Access) -> Result<()> {
     let regular = vaults.clone();
     tokio::spawn(async move {
+        let mut round = 0u64;
         loop {
             sleep(Duration::from_secs(30)).await;
             for vault in regular.all() {
                 let _ = vault.store.ask(|s| s.save_revisions(now())).await;
+                if round.is_multiple_of(CLEANING) {
+                    let _ = vault.store.ask(|s| s.clean_up(now())).await;
+                }
             }
+            round += 1;
             let _ = regular.accounts().ask(|a| a.touch(now())).await;
         }
     });
@@ -89,8 +98,14 @@ pub async fn serve(listener: TcpListener, vaults: Vaults, web: &Path, access: Ac
         .route("/api/v1/vaults/{vault}", post(rename_vault))
         .route("/api/v1/vaults/{vault}/sync", get(sync))
         .route("/api/v1/vaults/{vault}/docs/{id}/revisions", get(revisions))
+        .route("/api/v1/vaults/{vault}/docs/{id}/authors", get(authors))
         .route("/api/v1/vaults/{vault}/revisions/{rev}", get(revision))
         .route("/api/v1/vaults/{vault}/trash", get(trash))
+        .route("/api/v1/vaults/{vault}/steps", get(steps))
+        .route("/api/v1/vaults/{vault}/marks", get(marks).post(make_mark))
+        .route("/api/v1/vaults/{vault}/marks/{mark}", post(rename_mark).delete(delete_mark))
+        .route("/api/v1/vaults/{vault}/marks/{mark}/changes", get(changes))
+        .route("/api/v1/vaults/{vault}/marks/{mark}/reset", post(reset))
         .route("/api/v1/vaults/{vault}/files/{*path}", get(file))
         .route("/api/v1/vaults/{vault}/uploads/{id}", put(upload).layer(DefaultBodyLimit::max(MAX_PIECE)))
         // A website from before there were several vaults connects here. It gets the one it knows, and fetches the new website as soon as it does.
@@ -278,13 +293,16 @@ async fn connection(mut socket: WebSocket, vaults: Vaults, vault: Arc<Vault>, wh
                         Command::Ping => send(&mut socket, Message::text(PONG)).await?,
                         Command::Create { id, path } => store.tell(conn, move |s| s.create(conn, id, &path)).await?,
                         Command::Rename { id, re, path } => {
-                            store.tell(conn, move |s| s.answer_rename(conn, re, id, Some(&path), who)).await?
+                            store.tell(conn, move |s| s.answer_renamed(conn, re, id, "rename", |s| s.rename(id, &path, who))).await?
                         }
-                        Command::Undo { id, re } => store.tell(conn, move |s| s.answer_rename(conn, re, id, None, who)).await?,
+                        Command::Undo { id, re, step } => {
+                            store.tell(conn, move |s| s.answer_renamed(conn, re, id, "undo", |s| s.undo_rename(id, step, who))).await?
+                        }
                         Command::Delete { id, re } => store.tell(conn, move |s| s.answer(conn, re, id, "delete", |s| s.delete(id))).await?,
                         Command::Restore { id, re } => {
                             store.tell(conn, move |s| s.answer(conn, re, id, "restore", |s| s.restore(id))).await?
                         }
+                        Command::Purge { id, re } => store.tell(conn, move |s| s.answer(conn, re, id, "purge", |s| s.purge(id))).await?,
                         Command::Revert { id, re, rev } => {
                             store.tell(conn, move |s| s.answer(conn, re, id, "revert", |s| s.revert(id, rev, who))).await?
                         }
@@ -318,6 +336,8 @@ pub(crate) enum Failed {
     SignedOut,
     /// Needs a fresh login.
     Confirm,
+    /// What is stored is not what was written.
+    Damaged,
 }
 
 impl IntoResponse for Failed {
@@ -326,20 +346,50 @@ impl IntoResponse for Failed {
             Failed::Store => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Failed::SignedOut => auth::refuse(StatusCode::UNAUTHORIZED, "signed_out"),
             Failed::Confirm => auth::refuse(StatusCode::FORBIDDEN, "confirm"),
+            Failed::Damaged => auth::refuse(StatusCode::INTERNAL_SERVER_ERROR, "damaged"),
         }
     }
 }
 
 impl From<anyhow::Error> for Failed {
-    fn from(_: anyhow::Error) -> Self {
-        Failed::Store
+    fn from(e: anyhow::Error) -> Self {
+        if e.is::<Damaged>() { Failed::Damaged } else { Failed::Store }
     }
 }
 
 type Chosen = Extension<Arc<Vault>>;
 
-async fn revisions(Extension(vault): Chosen, extract::Path((_, id)): extract::Path<(Uuid, Uuid)>) -> Result<impl IntoResponse, Failed> {
-    Ok(Json(vault.store.ask(move |s| s.revisions(id)).await?))
+async fn revisions(
+    State(vaults): State<Vaults>,
+    Extension(vault): Chosen,
+    extract::Path((_, id)): extract::Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse, Failed> {
+    with_names(&vaults, vault.store.ask(move |s| s.revisions(id)).await?).await
+}
+
+async fn authors(
+    State(vaults): State<Vaults>,
+    Extension(vault): Chosen,
+    extract::Path((_, id)): extract::Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse, Failed> {
+    with_names(&vaults, vault.store.ask(move |s| s.authors(id)).await?).await
+}
+
+/// A vault knows only the numbers of the devices.
+async fn with_names(vaults: &Vaults, mut list: Value) -> Result<Json<Value>, Failed> {
+    fn replace(value: &mut Value, names: &HashMap<String, String>) {
+        match value {
+            Value::Array(all) => all.iter_mut().for_each(|v| replace(v, names)),
+            Value::Object(all) => {
+                for (key, v) in all {
+                    if key == "device" { *v = json!(v.as_str().and_then(|id| names.get(id))) } else { replace(v, names) }
+                }
+            }
+            _ => {}
+        }
+    }
+    replace(&mut list, &vaults.accounts().ask(|a| a.device_names()).await?);
+    Ok(Json(list))
 }
 
 async fn revision(Extension(vault): Chosen, extract::Path((_, rev)): extract::Path<(Uuid, i64)>) -> Result<Response, Failed> {
@@ -349,6 +399,30 @@ async fn revision(Extension(vault): Chosen, extract::Path((_, rev)): extract::Pa
 
 async fn trash(Extension(vault): Chosen) -> Result<impl IntoResponse, Failed> {
     Ok(Json(vault.store.ask(|s| s.trash()).await?))
+}
+
+async fn steps(Extension(vault): Chosen) -> Result<impl IntoResponse, Failed> {
+    Ok(Json(vault.store.ask(|s| s.steps()).await?))
+}
+
+async fn marks(Extension(vault): Chosen) -> Result<impl IntoResponse, Failed> {
+    Ok(Json(vault.store.ask(|s| s.marks()).await?))
+}
+
+async fn changes(Extension(vault): Chosen, extract::Path((_, mark)): extract::Path<(Uuid, i64)>) -> Result<Response, Failed> {
+    Ok(found(vault.store.ask(move |s| s.changes(mark)).await?))
+}
+
+fn found(answer: Option<Value>) -> Response {
+    answer.map_or_else(|| auth::refuse(StatusCode::NOT_FOUND, "unknown"), |answer| Json(answer).into_response())
+}
+
+fn done(refused: Option<&'static str>) -> Response {
+    match refused {
+        None => Json(json!({})).into_response(),
+        Some("unknown") => auth::refuse(StatusCode::NOT_FOUND, "unknown"),
+        Some(reason) => auth::refuse(StatusCode::BAD_REQUEST, reason),
+    }
 }
 
 /// The content of an attachment, also parts of it. Whoever opens the address itself gets a download.
@@ -409,7 +483,7 @@ async fn upload(
 }
 
 #[derive(Deserialize)]
-struct VaultForm {
+struct NameForm {
     name: String,
 }
 
@@ -418,7 +492,7 @@ async fn create_vault(
     Extension(access): Extension<Access>,
     who: Option<Extension<Who>>,
     headers: HeaderMap,
-    Json(form): Json<VaultForm>,
+    Json(form): Json<NameForm>,
 ) -> Result<Response, Failed> {
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
@@ -437,13 +511,72 @@ async fn rename_vault(
     Extension(vault): Chosen,
     who: Option<Extension<Who>>,
     headers: HeaderMap,
-    Json(form): Json<VaultForm>,
+    Json(form): Json<NameForm>,
 ) -> Result<Response, Failed> {
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
     }
     let done = tokio::task::spawn_blocking(move || vaults.rename(vault.id, &form.name)).await.map_err(anyhow::Error::from)??;
     Ok(done.map_or_else(|reason| auth::refuse(StatusCode::BAD_REQUEST, reason), |()| Json(json!({})).into_response()))
+}
+
+async fn make_mark(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    headers: HeaderMap,
+    Json(form): Json<NameForm>,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    let made = vault.store.ask(move |s| s.make_mark(&form.name, who.map(|Extension(who)| who))).await?;
+    Ok(made.map_or_else(|reason| done(Some(reason)), |id| Json(json!({ "id": id })).into_response()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rename_mark(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    extract::Path((_, mark)): extract::Path<(Uuid, i64)>,
+    headers: HeaderMap,
+    Json(form): Json<NameForm>,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    Ok(done(vault.store.ask(move |s| s.rename_mark(mark, &form.name)).await?))
+}
+
+async fn delete_mark(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    extract::Path((_, mark)): extract::Path<(Uuid, i64)>,
+    headers: HeaderMap,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    Ok(done(vault.store.ask(move |s| s.delete_mark(mark)).await?))
+}
+
+async fn reset(
+    State(vaults): State<Vaults>,
+    Extension(access): Extension<Access>,
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    extract::Path((_, mark)): extract::Path<(Uuid, i64)>,
+    headers: HeaderMap,
+) -> Result<Response, Failed> {
+    if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
+        return Ok(refused);
+    }
+    Ok(found(vault.store.ask(move |s| s.reset(mark, who.map(|Extension(who)| who))).await?))
 }
 
 /// Whether all databases still take transactions.

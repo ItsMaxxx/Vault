@@ -371,6 +371,12 @@ impl Book {
         Ok(json!({ "recovery": recovery, "devices": devices, "passkeys": passkeys }))
     }
 
+    /// By their numbers. Devices that were signed out are still among them.
+    pub fn device_names(&self) -> Result<HashMap<String, String>> {
+        let mut query = self.db.prepare("SELECT id, name FROM devices")?;
+        Ok(query.query_map([], |r| Ok((r.get::<_, Uuid>(0)?.to_string(), r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether this device has proved a moment ago who sits in front of it.
     pub fn confirmed(&self, who: Who) -> Result<bool> {
         Ok(self.db.query_row("SELECT confirmed_at > ? FROM devices WHERE id = ?", params![now() - CONFIRMED, who.device], |r| r.get(0))?)

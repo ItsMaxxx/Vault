@@ -128,8 +128,9 @@ pub trait FolderStore: Send {
     fn keep(&self, id: Uuid) -> Result<Kept>;
     /// The oldest first.
     fn kept(&self) -> Result<Vec<Kept>>;
-    /// Someone wrote into a file after it was replaced. Changes the note like a change from the state that belongs to this file.
-    fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
+    /// Someone wrote into a file after it was replaced. Changes the note like a change from the state that belongs to this file. If the note
+    /// was removed for good, a new one begins at `path`.
+    fn late(&self, name: Uuid, path: &str, file: &TextFile, hash: Hash) -> Result<()>;
     /// This file was moved to `path` just before it would have been replaced. It is the note's file again, with the state it had.
     fn still_there(&self, name: Uuid, path: &str) -> Result<()>;
     /// This file is not looked at any more.
@@ -679,7 +680,13 @@ impl Folder {
     /// Takes in what was written into files after we had replaced them. None is given up before everything in it has been read.
     fn read_former_files(&mut self) {
         let files: HashSet<Identity> = self.seen.values().filter_map(|s| s.identity).collect();
+        // Those of a note that was removed for good are not among them any more.
+        let kept: Option<HashSet<Uuid>> =
+            if self.former.is_empty() { None } else { self.store.kept().ok().map(|all| all.into_iter().map(|k| k.name).collect()) };
         for mut former in std::mem::take(&mut self.former) {
+            if kept.as_ref().is_some_and(|kept| !kept.contains(&former.kept.name)) {
+                former.until = 0;
+            }
             let path = format!("{TEMP}/{}", former.kept.name);
             let meta = fs::symlink_metadata(self.root.join(&path));
             if meta.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
@@ -704,7 +711,7 @@ impl Folder {
                     && let Ok((Some(hash), Ok(file))) = self.read(&path)
                     && (seen.hash == Some(hash) || !patient)
                 {
-                    match self.store.late(former.kept.name, &file, hash) {
+                    match self.store.late(former.kept.name, &former.kept.path, &file, hash) {
                         Ok(()) => (former.kept.hash, former.unread, former.until) = (hash, 0, self.rounds + FULL_CHECK),
                         Err(_) => self.problem(&former.kept.path, NOT_SAVED),
                     }

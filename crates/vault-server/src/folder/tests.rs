@@ -250,7 +250,7 @@ impl FolderStore for Store {
         Ok(db.kept.keys().map(|name| db.kept(*name)).collect())
     }
 
-    fn late(&self, name: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
+    fn late(&self, name: Uuid, _: &str, file: &TextFile, hash: Hash) -> Result<()> {
         self.commit(|db| {
             let (id, base) = db.kept[&name].clone();
             let text = merge(&base.file.text, &db.docs[&id].file.text, &file.text);

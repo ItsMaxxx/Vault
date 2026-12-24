@@ -16,6 +16,11 @@ Festlegung für den Server, den Markdown-Ordner und die Website. Gilt, bis hier 
 crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds. Ohne Ein-/Ausgabe.
 crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenführen
                        store.rs   Datenbank eines Vaults und alle Regeln; läuft in genau einem Thread
+                       store/schema.rs      Aufbau der Datenbank, Übernahme einer älteren
+                       store/history.rs     Fassungen: speichern, prüfen, lesen
+                       store/steps.rs       Umbenennen samt Links und wie man es zurücknimmt
+                       store/marks.rs       Stände des ganzen Vaults
+                       store/trash.rs       Papierkorb und endgültiges Löschen
                        store/authorship.rs  wer was geschrieben hat
                        vaults.rs  alle Vaults dieses Servers: öffnen, anlegen, umbenennen, finden
                        accounts.rs  Konten, Geräte und die Liste der Vaults, in einer eigenen Datenbank
@@ -110,18 +115,23 @@ SQLite, `journal_mode=WAL`, `synchronous=FULL`, `locking_mode=EXCLUSIVE`: Ein zw
 
 Jeder Vault hat eine eigene Datenbank mit diesem Aufbau:
 
-- `meta(key, value)`: `schema`, `vault` (UUID, neu bei neuer Datenbank), `seq`, `demo` (ob sie Beispielnotizen enthält; der Server startet nur in derselben Art wieder).
+- `meta(key, value)`: `schema`, `vault` (UUID, neu bei neuer Datenbank), `seq`, `demo` (ob sie Beispielnotizen enthält; der Server startet nur in derselben Art wieder), `trash_since` (seit wann die Frist im Papierkorb gilt, nur in übernommenen Datenbanken), `vacuum` (nach einer Übernahme ist die Datei noch zu verkleinern).
 - `docs`: `id` (UUIDv7, 16 Byte), `path`, `path_key` (eindeutig unter nicht gelöschten), `bom`, `crlf`, `state` (ganzer Yjs-Zustand), `seq`, `created_at`, `edited_at`, `deleted_at`, `unsaved_since` (seit wann eine Änderung noch in keiner Fassung steht),
   `created_at` und `edited_at` kommen beim Einlesen einer neuen Datei von der Datei selbst. Ist sie jünger als ihre letzte Änderung (eine Kopie), gilt diese für beides.
   `disk_path`, `disk_hash`, `disk_state`, `disk_seq` (was zuletzt sicher im Ordner stand),
-  `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang).
-- `revisions(id, doc_id, created_at, kind, path, text)`: Verlauf als Klartext.
+  `write_path`, `write_hash`, `write_state`, `write_seq` (ein begonnener Schreibvorgang),
+  `purge` (soll endgültig weg, sobald der Ordner nichts mehr davon hat).
+  `disk_state` und `write_state` fehlen, wenn sie gleich `state` sind; ob es sie gibt, sagen `disk_path` und `write_path`. Bevor sich `state` ändert, wird der alte dort eingetragen, im selben Schritt.
+- `revisions(id, doc_id, created_at, kind, path, step, base, hash, size, data)`: die Fassungen, siehe „Verlauf“.
+- `steps(id, created_at, kind, user_id, device_id, doc_id, from_path, to_path, links, notes, mark, data, undone)`: was in einem Zug geschah, siehe „Schritte“.
+- `marks(id, name, created_at, auto, user_id, device_id, missing)` und `mark_docs(mark_id, doc_id, rev_id, path)`: Stände des ganzen Vaults. `rev_id` fehlt, wenn der Text leer war.
+- `purged(doc_id, seq, at)`: nur die Nummern der endgültig gelöschten Notizen.
 - `kept(name, doc_id, path, hash, state)`: ersetzte Dateien, in die noch jemand schreiben könnte (siehe „Aufheben“).
 - `authorship`: siehe [anmeldung.md](anmeldung.md).
 
 In `accounts.db` stehen `users`, `recovery_codes`, `passkeys`, `devices` (siehe [anmeldung.md](anmeldung.md)) und `vaults(number, id, name, folder)`.
 
-Ändert sich der Aufbau (`schema`, jetzt 3), stellt der Server eine ältere Datenbank beim Start um. Vorher legt er eine Kopie `vault-schema-<alt>.db` daneben. Beim Schritt von 2 auf 3 zieht das Konto nach `accounts.db` um; angemeldete Geräte bleiben angemeldet. Ein älterer Server öffnet die neue nicht mehr.
+Ändert sich der Aufbau (`schema`, jetzt 4), stellt der Server eine ältere Datenbank beim Start um. Vorher legt er eine Kopie `<Datenbank>-schema-<alt>.db` daneben; nach 30 Tagen löscht er sie. Beim Schritt von 2 auf 3 zieht das Konto nach `accounts.db` um; angemeldete Geräte bleiben angemeldet. Beim Schritt auf 4 wird jede Fassung neu gespeichert, sofort wieder gelesen und mit der alten verglichen, bevor die alten gehen; ihre Nummern bleiben. Alles geschieht in einer Transaktion: Nach einem Absturz ist die Datenbank ganz die alte oder ganz die neue. Danach wird die Datei verkleinert; misslingt das oder bricht es ab, holt es der nächste Start nach. Ein älterer Server öffnet die neue nicht mehr.
 
 `seq` ist ein Zähler für die ganze Datenbank. Jede wirksame Änderung an einer Notiz (Text, Pfad, Löschen, Wiederherstellen) erhöht ihn, und die Notiz bekommt den neuen Wert.
 
@@ -129,7 +139,32 @@ Alle Befehle laufen nacheinander im Datenbank-Thread. Was gleichzeitig wartet, k
 
 Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederherstellen) nutzt eine frische zufällige Yjs-Client-ID.
 
-**Verlauf.** Eine Fassung entsteht nur, wenn der Text sich von der letzten unterscheidet: beim ersten Einlesen, nach 5 Minuten Ruhe, spätestens alle 30 Minuten während des Schreibens und immer vor einer Änderung von außen, vor dem Anpassen von Links, vor dem Löschen und vor dem Wiederherstellen einer Fassung. `kind` nennt den Anlass: `import`, `edit`, `outside`, `links`, `delete`, `revert`.
+## Verlauf
+
+**Wann.** Eine Fassung entsteht nur, wenn der Text sich von der letzten unterscheidet: beim ersten Einlesen, nach 5 Minuten Ruhe, spätestens alle 30 Minuten während des Schreibens und immer vor einer Änderung von außen, vor dem Löschen, vor dem Wiederherstellen einer Fassung und wenn ein Stand festgehalten wird. `kind` nennt den Anlass: `import`, `edit`, `outside`, `delete`, `revert`, `mark`.
+
+Ändert ein Schritt den Text (`links` beim Umbenennen, `reset` beim Zurücksetzen), steht der Text danach als Fassung mit der Nummer des Schritts (`step`) im Verlauf. Der Text davor steht als `edit` da, falls er noch in keiner Fassung stand. In Verläufen aus der Zeit davor hat `links` keinen Schritt und enthält den Text vor dem Anpassen.
+
+**Wie gespeichert.** Eine Fassung enthält nur den Unterschied zur vorigen Fassung derselben Notiz (`base`), mit zstd verkleinert. Mindestens jede 50. ist eine ganze, ebenso jede, bei der der Unterschied nicht kleiner wäre. `size` ist die Länge des Textes in Byte, `hash` seine SHA-256-Prüfsumme. Sie wird bei jedem Lesen geprüft. Stimmt sie nicht, gibt es den Text nicht, sondern den Fehler `damaged`; was nicht darauf aufbaut, bleibt lesbar. Nach einer beschädigten Fassung beginnt eine neue ganze.
+
+**Wer.** Zu jeder Fassung nennt der Server, wer seit der vorigen geschrieben hat (`by`), aus [`authorship`](anmeldung.md). Das ist ungefähr: Was jemand nur gelöscht hat, zählt nicht, und was ohne Verbindung entstand, zählt zu der Zeit, zu der es ankam.
+
+**Schritte.** Umbenennen (`rename`), das Zurücknehmen davon (`undo`) und das Zurücksetzen des Vaults (`reset`) sind je ein Schritt. Ein Umbenennen steht im Verlauf der Notiz, auch wenn kein Link angepasst wurde. Der Server merkt sich dazu die Ziele aller betroffenen Links vorher und nachher, deshalb lässt es sich jederzeit zurücknehmen, auch nach einem Neustart: Notizen, deren Links seither gleich geblieben sind, bekommen genau die alten zurück; ein Link, der den neuen Namen schon vorher meinte, bleibt also. In den anderen werden die Links angepasst wie beim Umbenennen. Es geht nur, solange die Notiz noch so heißt, wie sie danach hieß, und nur einmal. Was im Ordner umbenannt wird, und der Zusatz ` 2` bei belegtem Namen, ist kein Schritt.
+
+**Stände.** Ein Stand hält den ganzen Vault unter einem Namen fest (1 bis 100 Zeichen): von jeder Notiz, die nicht im Papierkorb liegt, den Pfad und die Fassung. Anhänge gehören nicht dazu.
+
+Zurücksetzen auf einen Stand ist eine neue Änderung in einer einzigen Transaktion. Zuerst hält der Server den Stand davor fest, als `Vor dem Zurücksetzen auf „X“` (`auto`). Dann bekommt jede Notiz den Text und den Pfad von damals, auch wenn mehrere ihre Namen getauscht haben. Was es damals nicht gab, kommt in den Papierkorb, was seither gelöscht wurde, kommt zurück. Zurückgenommen wird es, indem man auf den automatischen Stand zurücksetzt. Was seither endgültig gelöscht wurde, kann nicht zurückkommen, und eine Notiz, deren Fassung beschädigt ist, behält ihren jetzigen Text; `missing` zählt beides. Einen Stand zu löschen löscht keine Fassung.
+
+## Papierkorb
+
+Eine gelöschte Notiz liegt 30 Tage im Papierkorb, danach löscht der Server sie endgültig. Er sieht jede Stunde nach und nimmt höchstens 100 auf einmal. Für Notizen, die bei der Übernahme einer älteren Datenbank schon im Papierkorb lagen, beginnt die Frist mit der Übernahme. „Endgültig löschen“ (`purge`) geht sofort, aber nur im Papierkorb.
+
+Endgültig heißt: Text, Fassungen, Verfasser, aufgehobene Dateien, ihre Schritte und ihre Einträge in Ständen und in den Schritten anderer Notizen sind weg. Es bleibt ihre Nummer in `purged`. Gelöschtes überschreibt SQLite mit Nullen (`secure_delete`), und bevor der Server antwortet, leert er auch die Datei `-wal`. Steht der Name der Notiz in Links anderer Notizen, bleibt er dort.
+
+- Hat der Ordner noch eine Datei der Notiz oder einen begonnenen Schreibvorgang, verschwindet sie sofort aus dem Papierkorb, der Rest folgt, sobald der Ordner fertig ist. Das dauert ein paar Sekunden, und solange der Ordner nicht erreichbar ist, entsprechend länger. Kommt in dieser Zeit noch eine Änderung, lebt die Notiz ganz normal wieder auf, mit ihrem Verlauf.
+- Aufgehobene Dateien in `.vault/tmp` löscht der nächste Durchlauf. Hat dort noch jemand hineingeschrieben, wird daraus eine neue Notiz.
+- Hat ein Gerät noch nicht Gesendetes zu ihr, geht das nicht verloren: Der Server antwortet mit `unknown`, das Gerät legt sie neu an und sendet alles, was es davon hat. Die Notiz ist dann auf allen Geräten wieder da, ohne den alten Verlauf.
+- In Backups und in den Kopien `…-schema-<n>.db` steht sie, bis diese ablaufen.
 
 ## Abgleich
 
@@ -155,14 +190,15 @@ JSON vom Gerät:
 - `{"t":"hello","proto":1}` als erste Nachricht
 - `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
 - `{"t":"rename","id","path"}`: nur mit Verbindung. Passt alle Links auf die Notiz an, auch in ihr selbst.
-- `{"t":"undo","id"}`: nimmt das zurück.
+- `{"t":"undo","id","step"?}`: nimmt das letzte Umbenennen der Notiz zurück, mit `step` ein bestimmtes (oder ein Zurücknehmen).
+- `{"t":"purge","id"}`: endgültig löschen, nur aus dem Papierkorb. Die Antwort ist `gone`, auch wenn sie schon endgültig gelöscht war.
 - `{"t":"delete","id"}`, `{"t":"restore","id"}`: nur mit Verbindung.
 - `{"t":"revert","id","rev"}`: Text einer Fassung wiederherstellen, als neue Änderung. Eine gelöschte Notiz lebt dabei wieder auf.
 - `{"t":"ping"}`
 
-`rename`, `undo`, `delete`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Diese Antwort kommt zusätzlich zu den Meldungen, die an alle gehen, und nach ihnen. Nur sie beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag. Beim Umbenennen nennt sie außerdem, wie viele Links in wie vielen Notizen angepasst wurden: `"links"`, `"notes"`.
+`rename`, `undo`, `delete`, `purge`, `restore` und `revert` tragen eine Nummer `"re"`. Der Absender bekommt sie in genau einer Antwort zurück, in `doc`, `gone` oder `refused`, auch wenn sich nichts geändert hat. Diese Antwort kommt zusätzlich zu den Meldungen, die an alle gehen, und nach ihnen. Nur sie beendet das Warten; eine Meldung ohne die Nummer sagt nichts über den eigenen Auftrag. Beim Umbenennen nennt sie außerdem, wie viele Links in wie vielen Notizen angepasst wurden: `"links"`, `"notes"`.
 
-`undo` nimmt das letzte Umbenennen einer Notiz zurück. Notizen, deren Links seither gleich geblieben sind, bekommen genau die alten zurück; ein Link, der den neuen Namen schon vorher meinte, bleibt also. In den anderen werden die Links angepasst wie beim Umbenennen. Der Server merkt sich dafür die letzten 20, nur solange er läuft. Heißt die Notiz inzwischen anders: `refused` mit `renamed_since`.
+Was `undo` tut, steht unter „Schritte“. Heißt die Notiz inzwischen anders oder ist es schon zurückgenommen: `refused` mit `renamed_since`.
 
 JSON vom Server:
 
@@ -170,7 +206,7 @@ JSON vom Server:
 - `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq","created","edited"}],"problems":[…],"files":[…],"attachments"}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
 - `{"t":"doc","id","path","seq","created","edited"}`: angelegt, umbenannt oder wiederhergestellt (`created` und `edited` in Millisekunden seit 1970); geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id"}`: gelöscht.
-- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `unknown`, `too_large` oder `broken`.
+- `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `purge`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `not_deleted`, `damaged`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"files","all"?,"set":[{"path","v","size","w"?,"h"?}],"gone":[Pfade]}`: neue, geänderte und verschwundene Anhänge. Mit `all` gibt es keine anderen als die in `set`.
 - `{"t":"pong"}`
@@ -192,9 +228,16 @@ Regeln des Servers:
 
 HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api/v1/vaults/{vault}`:
 
-- `GET …/docs/{id}/revisions`: `[{"id","at","kind","path"}]`
-- `GET …/revisions/{rev}`: der Text, sonst 404
-- `GET …/trash`: `[{"id","path","at"}]`
+- `GET …/docs/{id}/revisions`: `[{"id","at","kind","path","size","step"?,"by"}]`. Dazwischen stehen Umbenennungen, ohne `id`: `{"step","at","kind":"rename"|"undo","from","to","links","notes","undone","by"}`. `by` ist eine Liste aus `{"source","device"?,"offline"?}`; `device` ist der Name des Geräts oder `null`, wenn der Server es nicht mehr kennt.
+- `GET …/revisions/{rev}`: der Text, sonst 404, oder 500 mit `{"error":"damaged"}`
+- `GET …/docs/{id}/authors`: `[{"client","start","until","at","source","device"?,"offline"?}]`: von wem welche Zeichen stammen, gezählt wie Yjs, auch schon gelöschte. Wo sie im Text stehen, weiß das Yjs-Dokument auf dem Gerät.
+- `GET …/steps`: die letzten 200 Schritte, `[{"id","at","kind","from"?,"to"?,"links","notes","mark"?,"undone","doc"?}]`. Bei `reset` ist `to` der Name des Standes und `mark` der automatische Stand davor; er fehlt, wenn dieser gelöscht wurde.
+- `GET …/marks`: `[{"id","name","at","auto","notes","missing"}]`, `POST …/marks` mit `{"name"}`: festhalten → `{"id"}`
+- `POST …/marks/{id}` mit `{"name"}`: umbenennen, `DELETE …/marks/{id}`: löschen
+- `GET …/marks/{id}/changes`: was Zurücksetzen jetzt täte, `{"changed":[{"id","path"}],"back":[{"id","path"}],"trash":[{"id","path"}],"renamed":[{"id","from","to"}],"missing"}`
+- `POST …/marks/{id}/reset`: zurücksetzen → `{"step","mark","changed","back","trash","renamed","missing"}`, hier als Zahlen; `mark` ist der automatische Stand.
+- Fehler dabei: `name_invalid` (400), `unknown` (404). Ändern darf nur die eigene Website (`Origin` muss zu `Host` passen).
+- `GET …/trash`: `[{"id","path","at","until"}]`, `until` ist der Tag, an dem sie endgültig gelöscht wird
 - `GET …/files/{Pfad}` und `PUT …/uploads/{id}`: siehe „Anhänge“
 - `GET /api/v1/health`: 200, wenn alle Datenbanken antworten, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
 - `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.
@@ -341,9 +384,9 @@ Scheitert etwas an einer Datei (gesperrt, kein Recht, ungültig), wird nur diese
 5. Prüfen, dass die Zieldatei noch den bekannten Hash hat (oder fehlt, wenn die Notiz noch keine Datei hat). Sonst `abort_write`; der nächste Durchlauf löscht die temporäre Datei und liest die Zieldatei ein. Liegt dort etwas, das keine Notiz ist: `occupied`, die Notiz bekommt einen freien Pfad.
 6. Die alte Datei aufheben, dann die temporäre auf den Zielnamen umbenennen, unter Linux beide Ordner auf die Platte zwingen, dann `end_write`. Unter Windows übernimmt die neue Datei vorher die Erstellungszeit der alten.
 
-**Aufheben.** Ein Programm, das die alte Datei noch offen hat, schreibt in sie weiter, auch wenn an ihrer Stelle längst eine neue liegt. Deshalb bekommt sie vor dem Ersetzen oder Löschen einen zweiten Namen (harter Link) in `.vault/tmp`; einen Moment ohne Datei gibt es dabei nicht. Vorher merkt sich die Datenbank ihn mit Hash und Stand der Datei (`keep`), deshalb übersteht er auch einen Neustart. Eine Stunde lang schaut jeder Durchlauf nach: Ändert sich ihr Inhalt und bleibt zwei Durchläufe gleich, spätestens aber nach einer Minute, wird er mit `late` übernommen, als Änderung an dem Stand, der zu ihr gehörte, und die Stunde beginnt neu. Aufgegeben (`release`) wird eine Datei nur, wenn alles darin bekannt ist. Werden die Stände zusammen größer als 50 MB, fallen zuerst die weg, die am kürzesten die Datei ihrer Notiz waren: Die vielen Zwischenstände beim Tippen hat kaum ein Programm geöffnet. Wurde die Datei doch nicht ersetzt, liegt also noch immer am Pfad der Notiz, wird sie ebenfalls aufgegeben. Taucht sie dagegen unter einem neuen Namen auf, hat jemand sie genau beim Ersetzen umbenannt: Dann wird die eigene neue Datei entfernt, und die umbenannte ist wieder die der Notiz (`still_there`). Kann das Dateisystem keine harten Links, geht es ohne.
+**Aufheben.** Ein Programm, das die alte Datei noch offen hat, schreibt in sie weiter, auch wenn an ihrer Stelle längst eine neue liegt. Deshalb bekommt sie vor dem Ersetzen oder Löschen einen zweiten Namen (harter Link) in `.vault/tmp`; einen Moment ohne Datei gibt es dabei nicht. Vorher merkt sich die Datenbank ihn mit Hash und Stand der Datei (`keep`), deshalb übersteht er auch einen Neustart. Eine Stunde lang schaut jeder Durchlauf nach: Ändert sich ihr Inhalt und bleibt zwei Durchläufe gleich, spätestens aber nach einer Minute, wird er mit `late` übernommen, als Änderung an dem Stand, der zu ihr gehörte, und die Stunde beginnt neu. Ist die Notiz inzwischen endgültig gelöscht, wird daraus eine neue. Aufgegeben (`release`) wird eine Datei nur, wenn alles darin bekannt ist. Werden die Stände zusammen größer als 50 MB, fallen zuerst die weg, die am kürzesten die Datei ihrer Notiz waren: Die vielen Zwischenstände beim Tippen hat kaum ein Programm geöffnet. Wurde die Datei doch nicht ersetzt, liegt also noch immer am Pfad der Notiz, wird sie ebenfalls aufgegeben. Taucht sie dagegen unter einem neuen Namen auf, hat jemand sie genau beim Ersetzen umbenannt: Dann wird die eigene neue Datei entfernt, und die umbenannte ist wieder die der Notiz (`still_there`). Kann das Dateisystem keine harten Links, geht es ohne.
 
-**Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults und ist eine gewöhnliche Datei; eine Verknüpfung an dieser Stelle wird beim ersten Start ersetzt, nie beschrieben. Beim Start, bevor der Server Verbindungen annimmt: Ist die Datenbank leer, wird die Datei geschrieben, bevor die erste Notiz eingelesen wird. In jedem Durchlauf: Fehlt sie oder ist sie fremd (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
+**Schutz.** `<notes>/.vault/id` enthält die Kennung des Vaults und ist eine gewöhnliche Datei; eine Verknüpfung an dieser Stelle wird beim ersten Start ersetzt, nie beschrieben. Beim Start, bevor der Server Verbindungen annimmt: Ist die Datenbank leer und war sie es immer, wird die Datei geschrieben, bevor die erste Notiz eingelesen wird. In jedem Durchlauf: Fehlt sie oder ist sie fremd (Laufwerk nicht verbunden, falscher Ordner), ruht der Ordner-Abgleich mit Hinweis.
 
 ## Sicherheit
 
@@ -362,6 +405,7 @@ Immer:
 - `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. CodeMirror fügt seine Stile zur Laufzeit ein, Skripte bleiben auf `'self'` beschränkt. `blob:` sind Bilder, die schon auf dem Gerät liegen. Bilder aus dem Internet lädt die Website nicht: Wer sie bereitstellt, sähe sonst, wer wann welche Notiz liest.
 - Ein Anhang kann alles enthalten, auch eine Webseite mit Skripten. Deshalb kommt er immer mit `Content-Disposition: attachment` und einer eigenen `Content-Security-Policy` (`default-src 'none'; sandbox`); er läuft nie als Seite von Vault. SVG zeigt die Website nur als `<img>`, darin laufen keine Skripte. PDFs zeichnet pdf.js ohne WebAssembly und ohne die Skripte im PDF.
 - Hochladen darf nur die eigene Website (`Origin` muss zu `Host` passen). Mit Anmeldung prüft der Server nach jedem Stück noch einmal, ob das Gerät noch angemeldet ist.
+- Stände ändern und den Vault zurücksetzen darf ebenso nur die eigene Website, und mit Anmeldung prüft der Server erst, wenn die ganze Anfrage da ist, ob das Gerät noch angemeldet ist.
 - Notizinhalte, Titel, Pfade, E-Mail-Adressen und Gerätenamen stehen nie in der Ausgabe des Servers.
 
 ## Starten
@@ -384,4 +428,4 @@ Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder
 
 ## Bewusst nicht dabei
 
-Vaults löschen, ihre Farbe wählen, Notizen von einem in einen anderen verschieben, Mitglieder je Vault, Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurückspielen einer alten Datenbank.
+Vaults löschen, ihre Farbe wählen, Notizen von einem in einen anderen verschieben, Mitglieder je Vault, Anhänge umbenennen, verschieben oder löschen (das geht im Ordner), Ton und Video abspielen, Bilder aus dem Internet zeigen, PDFs mitten in der Notiz (ein Eintrag öffnet sie), `.canvas`, bei Bases: Zusammenfassungen, Kalender, Karte und Kanban, Ändern in der Tabelle und Einstellen ohne Text, Gliederung, Tags umbenennen, Suchen und Ersetzen, Suche nach Eigenschaften, neue Marken für Absätze (`^abc`), Zusammenführen zweier Notizen, Tagesnotiz, Befehlspalette, Anpassen von Links beim Umbenennen einer Überschrift, Mermaid, Fußnoten, Spalten nebeneinander, Einklappen, Umbenennen und Löschen ohne Netz, Hinweise auf gleichzeitig geänderte Stellen, Ausdünnen des Verlaufs, Zurücksetzen von Anhängen, Stände von selbst in festen Abständen, eine andere Frist für den Papierkorb, Zurückspielen einer alten Datenbank. In der Website fehlen noch: Fassungen vergleichen, wer was geschrieben hat, die Liste der Umbenennungen und Schritte, Stände und „Endgültig löschen“; der Server kann das schon.

@@ -13,6 +13,10 @@ strip = true
 [profile.dev.package.yrs]
 opt-level = 2
 
+# As written every version of a note is packed.
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
 # Checking a password is slow on purpose, and unoptimized it takes seconds.
 [profile.dev.package.argon2]
 opt-level = 3

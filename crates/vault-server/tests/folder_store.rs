@@ -223,7 +223,7 @@ fn what_is_written_into_a_replaced_file_is_merged_like_an_old_device() {
         vault.begin_write(id, "Tee.md", &job).unwrap();
         vault.end_write(id).unwrap();
     }
-    let late = |name: Uuid, text: &str| vault.late(name, &file(text).0, file(text).1).unwrap();
+    let late = |name: Uuid, text: &str| vault.late(name, "Tee.md", &file(text).0, file(text).1).unwrap();
     late(kept[0], "eins\nzwei\ndrei\n");
     late(kept[0], "eins\nzwei\ndrei\nvier\n");
     late(kept[1], "null\neins\nzwei\nApp 1\n");

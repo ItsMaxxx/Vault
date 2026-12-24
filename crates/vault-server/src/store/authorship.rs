@@ -2,9 +2,10 @@
 
 use anyhow::Result;
 use rusqlite::params;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{MINUTE, Store, now};
+use super::{MINUTE, Store, history::by};
 use crate::accounts::Who;
 use crate::crdt::Inserted;
 
@@ -38,11 +39,11 @@ impl Author {
 impl Store {
     /// Somebody who keeps typing extends the last entry. What was written without a connection arrives all at once, so there its own time counts.
     pub(super) fn record(&self, doc: Uuid, inserted: &[Inserted], author: Author) -> Result<()> {
-        let now = now();
+        let now = self.tick();
         let (device, user) = (author.who.map(|w| w.device), author.who.map(|w| w.user));
         let offline = author.written.map(|w| w.1);
         // The clock of a device may be wrong, but nothing was written in the future.
-        let at = author.written.map_or(now, |w| w.0.clamp(0, now));
+        let at = author.written.map_or(now, |w| w.0.clamp(0, super::now()));
         for i in inserted {
             let extended = self
                 .db
@@ -62,6 +63,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// All of a note, also of letters that are gone by now. The website knows which ones are in the text and where.
+    pub fn authors(&self, doc: Uuid) -> Result<Value> {
+        let mut query = self.db.prepare(
+            "SELECT client, start, until, written_at, source, device_id, offline FROM authorship WHERE doc_id = ? ORDER BY client, start",
+        )?;
+        let list = query.query_map([doc], |r| {
+            let mut entry = by(r.get(4)?, r.get(5)?, r.get(6)?);
+            for (at, name) in ["client", "start", "until", "at"].into_iter().enumerate() {
+                entry[name] = json!(r.get::<_, i64>(at)?);
+            }
+            Ok(entry)
+        })?;
+        Ok(list.collect::<rusqlite::Result<_>>()?)
     }
 
     #[cfg(test)]
