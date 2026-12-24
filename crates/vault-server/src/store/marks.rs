@@ -20,6 +20,21 @@ fn good_name(name: &str) -> Option<&str> {
     (!name.is_empty() && name.chars().count() <= LONGEST_NAME && !name.chars().any(char::is_control)).then_some(name)
 }
 
+/// What the state before a reset is called. Resetting to such a state takes a reset back, and doing that again and again must not make the
+/// name longer.
+fn before_reset(name: &str, auto: bool) -> String {
+    if auto {
+        return "Vor dem Rückgängigmachen".into();
+    }
+    let whole = format!("Vor dem Zurücksetzen auf „{name}“");
+    let too_many = whole.chars().count().saturating_sub(LONGEST_NAME);
+    if too_many == 0 {
+        return whole;
+    }
+    let short: String = name.chars().take(name.chars().count() - too_many - 1).collect();
+    format!("Vor dem Zurücksetzen auf „{short}…“")
+}
+
 /// What resetting to a state would do.
 struct Plan {
     name: String,
@@ -52,10 +67,19 @@ impl Store {
         good_name(name).map(|name| self.mark(name, false, who)).transpose().map(|id| id.ok_or("name_invalid"))
     }
 
-    /// Afterwards the last version of every note is its text.
+    /// Afterwards the last version of every note is its text, and can be read.
     fn mark(&mut self, name: &str, auto: bool, who: Option<Who>) -> Result<i64> {
-        let mut query = self.db.prepare("SELECT id FROM docs WHERE unsaved_since IS NOT NULL AND deleted_at IS NULL")?;
-        let unsaved = query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        let last = "SELECT id, unsaved_since IS NOT NULL, (SELECT max(id) FROM revisions WHERE doc_id = docs.id) FROM docs WHERE deleted_at IS NULL";
+        let mut query = self.db.prepare(last)?;
+        let mut rows = query.query([])?;
+        let mut unsaved: Vec<Uuid> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let (id, rev): (Uuid, Option<i64>) = (r.get(0)?, r.get(2)?);
+            let damaged = || rev.map_or(Ok(false), |rev| unless_damaged(version(&self.db, rev, None)).map(|v| v.is_none()));
+            if r.get(1)? || damaged()? {
+                unsaved.push(id);
+            }
+        }
         self.keep_texts(&unsaved, "mark")?;
         self.db.execute(
             "INSERT INTO marks(name, created_at, auto, user_id, device_id) VALUES (?, ?, ?, ?, ?)",
@@ -75,7 +99,7 @@ impl Store {
     }
 
     pub fn delete_mark(&mut self, id: i64) -> Result<Refused> {
-        // Another one could get its number.
+        // Then there is no way back any more.
         self.db.execute("UPDATE steps SET mark = NULL WHERE mark = ?", [id])?;
         self.db.execute("DELETE FROM mark_docs WHERE mark_id = ?", [id])?;
         Ok(if self.db.execute("DELETE FROM marks WHERE id = ?", [id])? == 1 { None } else { Some("unknown") })
@@ -83,14 +107,19 @@ impl Store {
 
     fn plan(&self, mark: i64) -> Result<Option<Plan>> {
         let found = "SELECT name, missing FROM marks WHERE id = ?";
-        let Some((name, missing)) = self.db.query_row(found, [mark], |r| Ok((r.get(0)?, r.get(1)?))).optional()? else { return Ok(None) };
+        let Some((name, mut missing)) = self.db.query_row(found, [mark], |r| Ok((r.get(0)?, r.get(1)?))).optional()? else {
+            return Ok(None);
+        };
+        // Those that are gone for good, only the folder is not done with them.
+        let going = "SELECT count(*) FROM mark_docs m JOIN docs d ON d.id = m.doc_id WHERE m.mark_id = ? AND d.purge = 1";
+        missing += self.db.query_row(going, [mark], |r| r.get::<_, i64>(0))?;
         let trash = "SELECT id, path FROM docs WHERE deleted_at IS NULL AND id NOT IN (SELECT doc_id FROM mark_docs WHERE mark_id = ?) ORDER BY path";
         let trash = self.db.prepare(trash)?.query_map([mark], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut plan = Plan { name, changed: Vec::new(), back: Vec::new(), back_changed: Vec::new(), trash, renamed: Vec::new(), missing };
         let mut query = self.db.prepare(
             "SELECT d.id, d.path, m.path, d.deleted_at IS NOT NULL, d.unsaved_since IS NOT NULL, m.rev_id,
                  (SELECT hash FROM revisions WHERE id = m.rev_id), (SELECT hash FROM revisions WHERE doc_id = d.id ORDER BY id DESC LIMIT 1)
-             FROM mark_docs m JOIN docs d ON d.id = m.doc_id WHERE m.mark_id = ? ORDER BY m.path",
+             FROM mark_docs m JOIN docs d ON d.id = m.doc_id WHERE m.mark_id = ? AND d.purge = 0 ORDER BY m.path",
         )?;
         let mut rows = query.query([mark])?;
         while let Some(r) = rows.next()? {
@@ -134,14 +163,16 @@ impl Store {
             "trash": plan.trash.iter().map(|(id, path)| note(id, path)).collect::<Vec<_>>(),
             "renamed": plan.renamed.iter().map(|(id, from, to)| json!({ "id": id, "from": from, "to": to })).collect::<Vec<_>>(),
             "missing": plan.missing,
+            "seq": self.seq()?,
         })))
     }
 
     /// A new change like any other. The state before is kept as a state of its own, and resetting to that one takes this back.
     pub fn reset(&mut self, mark: i64, who: Option<Who>) -> Result<Option<Value>> {
-        let name = self.db.query_row("SELECT name FROM marks WHERE id = ?", [mark], |r| r.get::<_, String>(0)).optional()?;
-        let Some(name) = name else { return Ok(None) };
-        let before = self.mark(&format!("Vor dem Zurücksetzen auf „{name}“"), true, who)?;
+        let found = "SELECT name, auto FROM marks WHERE id = ?";
+        let found: Option<(String, bool)> = self.db.query_row(found, [mark], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((name, auto)) = found else { return Ok(None) };
+        let before = self.mark(&before_reset(&name, auto), true, who)?;
         let plan = self.plan(mark)?.context("a state is missing")?;
         let step = self.begin_step("reset", who)?;
         for (id, _) in &plan.trash {
@@ -176,7 +207,7 @@ impl Store {
         )?;
         self.db.execute("UPDATE steps SET undone = 1 WHERE mark = ? AND id != ?", params![mark, step])?;
         Ok(Some(json!({ "step": step, "mark": before, "changed": plan.changed.len(), "back": plan.back.len(), "trash": plan.trash.len(),
-            "renamed": plan.renamed.len(), "missing": plan.missing })))
+            "renamed": plan.renamed.len(), "missing": plan.missing, "seq": self.seq()? })))
     }
 }
 
@@ -283,10 +314,67 @@ mod tests {
         assert_eq!(store.marks().unwrap()[0]["name"], "Neu");
         let before = store.reset(mark, None).unwrap().unwrap()["mark"].as_i64().unwrap();
         assert_eq!((store.delete_mark(before).unwrap(), store.delete_mark(mark).unwrap()), (None, None));
-        // The next one may get the same number, but the step must not lead there.
-        assert_eq!(store.make_mark("Anderer", None).unwrap().unwrap(), mark);
+        // A window that is still open knows the old numbers, and they must not mean another one.
+        assert!(store.make_mark("Anderer", None).unwrap().unwrap() > before);
+        assert!(store.reset(mark, None).unwrap().is_none() && store.reset(before, None).unwrap().is_none());
         assert_eq!(store.steps().unwrap()[0]["mark"], Value::Null);
         assert_eq!((store.delete_mark(99).unwrap(), store.rename_mark(99, "x").unwrap()), (Some("unknown"), Some("unknown")));
+    }
+
+    #[test]
+    fn going_back_and_forth_does_not_make_the_names_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        note(&mut store, "a.md", "A");
+        let long = "ü".repeat(100);
+        let mark = store.make_mark(&long, None).unwrap().unwrap();
+        let mut next = mark;
+        for n in 0..5 {
+            next = store.reset(next, None).unwrap().unwrap()["mark"].as_i64().unwrap();
+            let name = store.marks().unwrap()[0]["name"].as_str().unwrap().to_owned();
+            assert_eq!(
+                name,
+                if n == 0 {
+                    format!("Vor dem Zurücksetzen auf „{}…“", "ü".repeat(72))
+                } else {
+                    "Vor dem Rückgängigmachen".into()
+                }
+            );
+            assert_eq!(store.rename_mark(next, &name).unwrap(), None, "a name that everybody could give");
+        }
+    }
+
+    /// The note still has the right text, only its last version is not readable any more.
+    #[test]
+    fn a_text_whose_version_is_damaged_is_kept_again_before_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let [a, b, c] = [("a.md", ""), ("b.md", ""), ("c.md", "")].map(|(p, t)| note(&mut store, p, t));
+        let empty = store.make_mark("Leer", None).unwrap().unwrap();
+        for id in [a, b, c] {
+            write(&mut store, id, "wichtig");
+        }
+        let mark = store.make_mark("Voll", None).unwrap().unwrap();
+        let damage = |store: &Store| store.db.execute("UPDATE revisions SET data = zeroblob(length(data))", []).unwrap();
+        let readable = |store: &Store, id: Uuid| {
+            let list = store.revisions(id).unwrap();
+            list.as_array().unwrap().iter().filter(|r| r["id"].as_i64().is_some_and(|rev| store.revision(rev).is_ok())).count()
+        };
+        damage(&store);
+        let answer = store.reset(empty, None).unwrap().unwrap();
+        assert_eq!(vault(&store).into_values().map(|n| n.1).collect::<Vec<_>>(), ["", "", ""]);
+        // Also the older state, which had the damaged versions.
+        for mark in [mark, answer["mark"].as_i64().unwrap()] {
+            store.reset(mark, None).unwrap().unwrap();
+            assert_eq!(vault(&store).into_values().map(|n| n.1).collect::<Vec<_>>(), ["wichtig"; 3]);
+        }
+        damage(&store);
+        store.delete(a).unwrap();
+        assert_eq!(readable(&store, a), 1);
+        store.delete(a).unwrap();
+        store.restore(a).unwrap();
+        store.delete(a).unwrap();
+        assert_eq!(readable(&store, a), 1, "once is enough");
     }
 
     #[test]

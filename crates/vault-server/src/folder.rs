@@ -76,7 +76,8 @@ pub enum Outcome {
 pub struct Kept {
     /// Its second name, in our folder. Later ones are greater.
     pub name: Uuid,
-    pub id: Uuid,
+    /// Its note. `None` if that was removed for good.
+    pub id: Option<Uuid>,
     pub path: String,
     /// The content that the database knows.
     pub hash: Hash,
@@ -534,13 +535,13 @@ impl Folder {
             let Kept { name, id, .. } = self.former[at].kept;
             let Some(file) = identity(&self.temp(name)) else { continue };
             let Some(path) = strangers.iter().find(|p| self.seen[*p].identity == Some(file)) else { continue };
-            let Some((doc, disk)) = docs.iter().find(|d| d.id == id).and_then(|d| Some((d, d.disk.as_ref()?))) else { continue };
+            let Some((doc, disk)) = docs.iter().find(|d| Some(d.id) == id).and_then(|d| Some((d, d.disk.as_ref()?))) else { continue };
             // In this order a stop in between leaves everything as if ours had never been there.
             let ours_gone = !exists(&self.root.join(&disk.path))? || self.remove_file(doc, disk)?;
             if ours_gone && self.store.still_there(name, path).is_ok() {
                 self.former.remove(at);
                 self.seen.remove(&disk.path);
-                self.identities.insert(id, file);
+                self.identities.insert(doc.id, file);
                 self.follow(doc, disk, path);
             }
         }
@@ -680,11 +681,11 @@ impl Folder {
     /// Takes in what was written into files after we had replaced them. None is given up before everything in it has been read.
     fn read_former_files(&mut self) {
         let files: HashSet<Identity> = self.seen.values().filter_map(|s| s.identity).collect();
-        // Those of a note that was removed for good are not among them any more.
-        let kept: Option<HashSet<Uuid>> =
-            if self.former.is_empty() { None } else { self.store.kept().ok().map(|all| all.into_iter().map(|k| k.name).collect()) };
+        // Nobody needs those of a note that was removed for good, except for what has just been written into them.
+        let kept = if self.former.is_empty() { Vec::new() } else { self.store.kept().unwrap_or_default() };
+        let useless: HashSet<Uuid> = kept.into_iter().filter(|k| k.id.is_none()).map(|k| k.name).collect();
         for mut former in std::mem::take(&mut self.former) {
-            if kept.as_ref().is_some_and(|kept| !kept.contains(&former.kept.name)) {
+            if useless.contains(&former.kept.name) {
                 former.until = 0;
             }
             let path = format!("{TEMP}/{}", former.kept.name);

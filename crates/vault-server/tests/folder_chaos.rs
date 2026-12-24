@@ -4,6 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -38,6 +39,15 @@ fn device(store: &Handle, id: Uuid, update: Option<Vec<u8>>) -> Note {
         }
     }
     Note::default()
+}
+
+/// Waits until the thread of the store has let go of its database.
+fn stop(store: Handle, database: &Path) {
+    drop(store);
+    let db = || rusqlite::Connection::open(database)?.execute_batch("BEGIN EXCLUSIVE; ROLLBACK");
+    while db().is_err() {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn ids(store: &Handle) -> Vec<Uuid> {
@@ -248,4 +258,49 @@ fn a_note_removed_for_good_is_neither_in_the_folder_nor_in_the_database() {
         folder.pass().unwrap();
     }
     assert!(!has("Zitronenverbene") && !has("Zitronenmelisse") && has("Pfefferminze"));
+}
+
+/// The server stops right after a note was removed for good, before the folder has looked at the files that were replaced.
+#[test]
+fn what_is_written_into_a_replaced_file_survives_the_removal_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Tee.md"), "eins\n").unwrap();
+    let database = dir.path().join("vault.db");
+    // Another program has it open, and goes on writing into what is not the file of the note any more.
+    let mut open = fs::OpenOptions::new().append(true).open(root.join("Tee.md")).unwrap();
+    let store = Handle::open(&database).unwrap();
+    let mut folder = Folder::open(&root, Box::new(store.clone())).unwrap();
+    let id = ids(&store)[0];
+    let note = device(&store, id, None);
+    device(&store, id, Some(note.edit("eins\nzwei\n")));
+    for _ in 0..3 {
+        folder.pass().unwrap();
+    }
+    store.wait(move |s| s.delete(id).map(drop)).unwrap();
+    for _ in 0..3 {
+        folder.pass().unwrap();
+    }
+    open.write_all("spät\n".as_bytes()).unwrap();
+    store.wait(move |s| s.purge(id).map(drop)).unwrap();
+    assert!(store.docs().unwrap().is_empty());
+    drop(folder);
+    stop(store, &database);
+
+    let store = Handle::open(&database).unwrap();
+    let mut folder = Folder::open(&root, Box::new(store.clone())).unwrap();
+    for _ in 0..6 {
+        folder.pass().unwrap();
+    }
+    let docs = store.docs().unwrap();
+    assert_eq!((docs.len(), docs[0].path.as_str()), (1, "Tee.md"));
+    assert_ne!(docs[0].id, id);
+    assert_eq!(device(&store, docs[0].id, None).text(), "eins\nspät\n");
+    // It goes on belonging to that one.
+    open.write_all("später\n".as_bytes()).unwrap();
+    for _ in 0..4 {
+        folder.pass().unwrap();
+    }
+    assert_eq!((ids(&store).len(), device(&store, docs[0].id, None).text().as_str()), (1, "eins\nspät\nspäter\n"));
 }

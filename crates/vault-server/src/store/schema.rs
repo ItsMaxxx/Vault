@@ -39,20 +39,25 @@ INSERT INTO meta VALUES ('schema', 1), ('seq', 0);
 /// `docs.purge`: to be removed for good as soon as the folder has nothing of it any more.
 /// `mark_docs.rev_id`: the text a note had, `NULL` if it was empty.
 /// `marks.missing`: how many of its notes are gone for good.
+/// `steps.after_rev`: the last version of any note at that time, to know what came first whatever the clock said.
+/// `authorship.begun_at`: when the first of it arrived. `written_at` comes from the clock of the device, which may be wrong.
+/// `kept.doc_id` is missing once the note is gone for good, until the folder is done with the file.
+/// The numbers of revisions, steps and marks are never given again: a window that is still open may know the old ones.
 const FOURTH: &str = "
 ALTER TABLE revisions RENAME TO old_revisions;
 CREATE TABLE revisions(
-    id INTEGER PRIMARY KEY, doc_id BLOB NOT NULL REFERENCES docs(id), created_at INTEGER NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
-    step INTEGER, base INTEGER, hash BLOB NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL
+    id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id BLOB NOT NULL REFERENCES docs(id), created_at INTEGER NOT NULL, kind TEXT NOT NULL,
+    path TEXT NOT NULL, step INTEGER, base INTEGER, hash BLOB NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL
 ) STRICT;
 CREATE TABLE steps(
-    id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, kind TEXT NOT NULL, user_id BLOB, device_id BLOB, doc_id BLOB REFERENCES docs(id),
-    from_path TEXT, to_path TEXT, links INTEGER NOT NULL, notes INTEGER NOT NULL, mark INTEGER, data BLOB, undone INTEGER NOT NULL DEFAULT 0
+    id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, kind TEXT NOT NULL, user_id BLOB, device_id BLOB,
+    doc_id BLOB REFERENCES docs(id), from_path TEXT, to_path TEXT, links INTEGER NOT NULL, notes INTEGER NOT NULL, mark INTEGER, after_rev INTEGER,
+    data BLOB, undone INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX steps_doc ON steps(doc_id, id);
 CREATE TABLE marks(
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, auto INTEGER NOT NULL, user_id BLOB, device_id BLOB,
-    missing INTEGER NOT NULL DEFAULT 0
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, auto INTEGER NOT NULL, user_id BLOB,
+    device_id BLOB, missing INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE mark_docs(
     mark_id INTEGER NOT NULL REFERENCES marks(id), doc_id BLOB NOT NULL REFERENCES docs(id), rev_id INTEGER, path TEXT NOT NULL,
@@ -61,6 +66,13 @@ CREATE TABLE mark_docs(
 CREATE INDEX mark_docs_doc ON mark_docs(doc_id);
 CREATE TABLE purged(doc_id BLOB PRIMARY KEY, seq INTEGER NOT NULL, at INTEGER NOT NULL) STRICT, WITHOUT ROWID;
 ALTER TABLE docs ADD COLUMN purge INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE authorship ADD COLUMN begun_at INTEGER;
+ALTER TABLE kept RENAME TO old_kept;
+CREATE TABLE kept(
+    name BLOB PRIMARY KEY, doc_id BLOB REFERENCES docs(id), path TEXT NOT NULL, hash BLOB NOT NULL, state BLOB NOT NULL
+) STRICT;
+INSERT INTO kept SELECT * FROM old_kept;
+DROP TABLE old_kept;
 ";
 
 const SCHEMA: i64 = 4;
@@ -137,7 +149,11 @@ fn pack_history(tx: &Transaction) -> Result<()> {
         let (id, doc, text): (i64, Uuid, String) = (row.get(0)?, row.get(1)?, row.get(5)?);
         let before = last.as_ref().filter(|(of, _)| *of == doc).map(|(_, version)| version);
         let (base, data) = encode(&text, before)?;
-        let (at, kind, path): (i64, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+        let (at, mut kind, path): (i64, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+        // It has the text before the links were adapted. Now `links` is the one after it.
+        if kind == "links" {
+            kind = "links_before".into();
+        }
         add.execute(params![id, doc, at, kind, path, base, hash_of(&text), text.len() as i64, data])?;
         let written = version(tx, id, before)?.context("a version is missing")?;
         ensure!(written.text == text, "a version is not the same");
@@ -253,7 +269,14 @@ mod tests {
             if at == 350 {
                 texts[n] = (0..4000).map(|i| format!("{:x}\n", i * 0x9e37_79b9_u64)).collect();
             }
-            all.push((at, notes[n].0, at * 3, ["edit", "outside"][at as usize % 2].to_owned(), notes[n].2.clone(), texts[n].clone()));
+            all.push((
+                at,
+                notes[n].0,
+                at * 3,
+                ["edit", "outside", "links"][at as usize % 3].to_owned(),
+                notes[n].2.clone(),
+                texts[n].clone(),
+            ));
         }
         for (id, doc, at, kind, path, text) in &all {
             db.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)", params![id, doc, at, kind, path, text]).unwrap();
@@ -266,10 +289,11 @@ mod tests {
         assert_eq!(count as usize, all.len());
         for (id, doc, at, kind, path, text) in all {
             assert!(version(db, *id, None).unwrap().unwrap().text == *text, "version {id}");
+            let kind = if kind == "links" { "links_before" } else { kind };
             let row = "SELECT doc_id, created_at, kind, path, size FROM revisions WHERE id = ?";
             let row: (Uuid, i64, String, String, i64) =
                 db.query_row(row, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
-            assert_eq!(row, (*doc, *at, kind.clone(), path.clone(), text.len() as i64));
+            assert_eq!(row, (*doc, *at, kind.into(), path.clone(), text.len() as i64));
         }
     }
 

@@ -1,12 +1,13 @@
 //! What was done in one go and can be undone in one go: renaming a note with all links to it. Resetting the vault is in `marks`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use vault_md::links::{self, Names, links, rename_links};
+use vault_md::links::{self, Link, Names, links, rename_links};
 use vault_md::path::{check_path, split_note};
 
 use super::{Store, authorship::Author};
@@ -61,8 +62,8 @@ impl Store {
         if row.path == path {
             return Ok(Ok(relinked));
         }
-        // The ending says what the note is.
-        if !check_path(path) || split_note(path).1 != split_note(&row.path).1 {
+        // One that came from the folder can have a name that nobody could give it here. The ending says what the note is.
+        if undo.is_none() && !check_path(path) || split_note(path).1 != split_note(&row.path).1 {
             return Ok(Err("path_invalid"));
         }
         if self.at_path(path)?.is_some_and(|other| other != id) {
@@ -84,14 +85,25 @@ impl Store {
             let found = links(&text);
             let targets = |text: &str| links(text).into_iter().map(|link| text[link.target].to_owned()).collect::<Vec<_>>();
             let was = undo.as_ref().and_then(|undo| undo.get(&other.id));
-            let changes = match was {
-                // Its links are still as the renaming left them.
-                Some((before, now)) if before.len() == now.len() && *now == targets(&text) => {
-                    let new = found.iter().zip(before).filter(|(link, before)| text[link.target.clone()] != **before);
-                    new.map(|(link, before)| (link.target.clone(), before.clone())).collect()
-                }
-                _ => rename_links(&text, &names, &row.path, path),
-            };
+            let mut changes = rename_links(&text, &names, &row.path, path);
+            // Its links are still as the renaming left them, so they become what they were. One that had the new name before stays.
+            if let Some((before, _)) = was.filter(|(before, now)| before.len() == now.len() && *now == targets(&text)) {
+                let differs = |(link, before): &(&Link, &String)| text[link.target.clone()] != **before;
+                let old: Vec<_> =
+                    found.iter().zip(before).filter(differs).map(|(link, before)| (link.target.clone(), before.clone())).collect();
+                let back = links::replace(&text, &old);
+                let then: Vec<_> = links(&back).iter().map(|link| after.resolve(&link.name(&back)).map(str::to_owned)).collect();
+                // By now the old name may be that of another note.
+                let right = |target: &Range<usize>| {
+                    let Some(n) = found.iter().position(|link| link.target == *target) else { return false };
+                    let meant = names.resolve(&found[n].name(&text));
+                    then.len() == found.len() && [Some(path), meant].contains(&then[n].as_deref())
+                };
+                let (right, wrong): (Vec<_>, Vec<_>) = old.into_iter().partition(|(target, _)| right(target));
+                changes.retain(|(target, _)| wrong.iter().any(|(wrong, _)| wrong == target));
+                changes.extend(right);
+                changes.sort_by_key(|(target, _)| target.start);
+            }
             if !changes.is_empty() || found.iter().any(|link| after.resolve(&link.name(&text)) == Some(path)) {
                 concerned.insert(other.id, (targets(&text), targets(&links::replace(&text, &changes))));
             }
@@ -102,7 +114,8 @@ impl Store {
             }
         }
         self.db.execute(
-            "UPDATE steps SET created_at = ?, doc_id = ?, from_path = ?, to_path = ?, links = ?, notes = ?, data = ? WHERE id = ?",
+            "UPDATE steps SET created_at = ?, doc_id = ?, from_path = ?, to_path = ?, links = ?, notes = ?, data = ?,
+             after_rev = (SELECT max(id) FROM revisions) WHERE id = ?",
             params![self.tick(), id, row.path, path, relinked.links as i64, relinked.notes as i64, pack(&concerned)?, step],
         )?;
         Ok(Ok(relinked))
@@ -137,16 +150,20 @@ impl Store {
         Ok(list.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A note is gone for good: nothing of it stays in what was done with it or with others.
-    pub(super) fn forget_in_steps(&self, id: Uuid) -> Result<()> {
-        self.db.execute("UPDATE revisions SET step = NULL WHERE step IN (SELECT id FROM steps WHERE doc_id = ?)", [id])?;
-        self.db.execute("DELETE FROM steps WHERE doc_id = ?", [id])?;
+    /// Notes are gone for good: nothing of them stays in what was done with them or with others. All at once, because this reads every step.
+    pub(super) fn forget_in_steps(&self, ids: &HashSet<Uuid>) -> Result<()> {
+        for id in ids {
+            self.db.execute("UPDATE revisions SET step = NULL WHERE step IN (SELECT id FROM steps WHERE doc_id = ?)", [id])?;
+            self.db.execute("DELETE FROM steps WHERE doc_id = ?", [id])?;
+        }
         let mut query = self.db.prepare("SELECT id, data FROM steps WHERE data IS NOT NULL")?;
         let all = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, Vec<u8>)>>>()?;
         for (step, data) in all {
             // What cannot be read any more might still hold something of it.
             let mut targets = unpack(&data);
-            if targets.as_mut().is_none_or(|t| t.remove(&id).is_some()) {
+            let had = targets.as_ref().map(Targets::len);
+            targets.iter_mut().for_each(|t| t.retain(|id, _| !ids.contains(id)));
+            if had.is_none() || targets.as_ref().map(Targets::len) != had {
                 let rest = targets.map(|t| pack(&t)).transpose()?;
                 self.db.execute("UPDATE steps SET data = ? WHERE id = ?", params![rest, step])?;
             }
@@ -157,7 +174,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{note, open, text_of};
+    use super::super::tests::{note, open, text_of, write};
     use super::*;
 
     #[test]
@@ -194,6 +211,44 @@ mod tests {
         );
         let undone: Vec<_> = store.steps().unwrap().as_array().unwrap().iter().map(|s| s["undone"].as_bool().unwrap()).collect();
         assert_eq!(undone, [false, true, true]);
+    }
+
+    /// The old name means another note by now. The links that lead here must not lead there afterwards.
+    #[test]
+    fn undoing_a_renaming_keeps_what_the_links_mean() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let tea = note(&mut store, "Ordner/Tee.md", "");
+        let list = note(&mut store, "Liste.md", "[[Tee]], [[Ordner/Tee|so]] und [Tee](Tee.md)");
+        store.rename(tea, "Ordner/Chai.md", None).unwrap().unwrap();
+        assert_eq!(text_of(&store, list), "[[Chai]], [[Ordner/Chai|so]] und [Tee](Chai.md)");
+        let other = note(&mut store, "Tee.md", "");
+        assert_eq!(store.undo_rename(tea, None, None).unwrap(), Ok(Relinked { links: 3, notes: 1 }));
+        assert_eq!(text_of(&store, list), "[[Ordner/Tee]], [[Ordner/Tee|so]] und [Tee](Ordner/Tee.md)");
+
+        // Here the new name was taken by another note, and the link means that one. It gets back what it was.
+        store.delete(other).unwrap();
+        write(&mut store, list, "[[Tee]]");
+        store.rename(tea, "Ordner/Mate.md", None).unwrap().unwrap();
+        note(&mut store, "Mate.md", "");
+        assert_eq!(text_of(&store, list), "[[Mate]]");
+        store.undo_rename(tea, None, None).unwrap().unwrap();
+        assert_eq!(text_of(&store, list), "[[Tee]]");
+    }
+
+    #[test]
+    fn a_name_from_the_folder_can_be_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        for (n, name) in ["Liste #1.md", "a [b].md"].into_iter().enumerate() {
+            let file = vault_md::file::TextFile { text: format!("{n}"), bom: false, crlf: false };
+            store.found(name, &file, [n as u8; 32], super::super::Times { created: 1, edited: 1 }).unwrap();
+            let id = store.at_path(name).unwrap().unwrap();
+            store.rename(id, &format!("{n}.md"), None).unwrap().unwrap();
+            assert_eq!(store.rename(id, name, None).unwrap(), Err("path_invalid"), "nobody can give it here");
+            store.undo_rename(id, None, None).unwrap().unwrap();
+            assert_eq!(store.row(id).unwrap().unwrap().path, name);
+        }
     }
 
     #[test]

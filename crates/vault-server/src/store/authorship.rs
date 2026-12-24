@@ -56,8 +56,8 @@ impl Store {
             if extended == 0 {
                 self.db
                     .prepare_cached(
-                        "INSERT INTO authorship(doc_id, client, start, until, source, user_id, device_id, written_at, received_at, offline)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO authorship(doc_id, client, start, until, source, user_id, device_id, written_at, begun_at, received_at, offline)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                     )?
                     .execute(params![doc, i.client, i.start, i.until, author.source, user, device, at, now, offline])?;
             }

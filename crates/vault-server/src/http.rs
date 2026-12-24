@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::accounts::Who;
 use crate::attachments::{MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
-use crate::store::{Damaged, HEAD, MAX_UPDATE, PART, now};
+use crate::store::{Damaged, HEAD, MAX_UPDATE, PART, Store, now};
 use crate::vaults::{Vault, Vaults};
 
 /// Once an hour, measured in half minutes.
@@ -520,6 +520,27 @@ async fn rename_vault(
     Ok(done.map_or_else(|reason| auth::refuse(StatusCode::BAD_REQUEST, reason), |()| Json(json!({})).into_response()))
 }
 
+/// Changes the notes of a vault in the name of a device, unless that was signed out while its request waited for others.
+async fn change<T: Send + 'static>(
+    vaults: &Vaults,
+    vault: &Vault,
+    who: Option<Extension<Who>>,
+    f: impl FnOnce(&mut Store, Option<Who>) -> Result<T> + Send + 'static,
+) -> Result<T, Failed> {
+    let accounts = vaults.accounts().clone();
+    let done = vault.store.ask(move |s| {
+        let who = who.map(|Extension(who)| who);
+        // The accounts never wait for a vault.
+        if let Some(who) = who
+            && !accounts.wait(move |a| a.active(who))?
+        {
+            return Ok(None);
+        }
+        f(s, who).map(Some)
+    });
+    done.await?.ok_or(Failed::SignedOut)
+}
+
 async fn make_mark(
     State(vaults): State<Vaults>,
     Extension(access): Extension<Access>,
@@ -531,7 +552,7 @@ async fn make_mark(
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
     }
-    let made = vault.store.ask(move |s| s.make_mark(&form.name, who.map(|Extension(who)| who))).await?;
+    let made = change(&vaults, &vault, who, move |s, who| s.make_mark(&form.name, who)).await?;
     Ok(made.map_or_else(|reason| done(Some(reason)), |id| Json(json!({ "id": id })).into_response()))
 }
 
@@ -548,7 +569,7 @@ async fn rename_mark(
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
     }
-    Ok(done(vault.store.ask(move |s| s.rename_mark(mark, &form.name)).await?))
+    Ok(done(change(&vaults, &vault, who, move |s, _| s.rename_mark(mark, &form.name)).await?))
 }
 
 async fn delete_mark(
@@ -562,7 +583,7 @@ async fn delete_mark(
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
     }
-    Ok(done(vault.store.ask(move |s| s.delete_mark(mark)).await?))
+    Ok(done(change(&vaults, &vault, who, move |s, _| s.delete_mark(mark)).await?))
 }
 
 async fn reset(
@@ -576,7 +597,7 @@ async fn reset(
     if let Err(refused) = still_allowed(&vaults, &access, who, &headers).await {
         return Ok(refused);
     }
-    Ok(found(vault.store.ask(move |s| s.reset(mark, who.map(|Extension(who)| who))).await?))
+    Ok(found(change(&vaults, &vault, who, move |s, who| s.reset(mark, who)).await?))
 }
 
 /// Whether all databases still take transactions.

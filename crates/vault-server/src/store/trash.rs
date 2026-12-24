@@ -1,10 +1,11 @@
 //! Deleted notes, and how they go for good: docs/speichern-und-abgleich.md, "Papierkorb".
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -14,9 +15,14 @@ const DAY: i64 = 24 * 60 * MINUTE;
 const TRASH_DAYS: i64 = 30;
 /// Copies of the database from before its tables changed still have what has been removed since.
 const COPY_DAYS: i64 = 30;
+/// If the last clean-up is longer ago or still to come, the server was off, somebody has set the clock, or this database is an older copy.
+const REGULAR: i64 = 2 * DAY;
+/// So long everything in the trash stays after that.
+const LEFT_DAYS: i64 = 7;
 /// Notes removed in one go, so that nobody has to wait long.
 const AT_ONCE: usize = 100;
-/// From when the days of a note in the trash count. A database from before there was a limit begins with the day it was taken over.
+/// From when the days of a note in the trash count. A database from before there was a limit begins with the day it was taken over, and
+/// `clean_up` moves it on if it cannot trust the clock.
 const SINCE: &str = "max(deleted_at, ifnull((SELECT value FROM meta WHERE key = 'trash_since'), 0))";
 
 impl Store {
@@ -40,38 +46,66 @@ impl Store {
         if !row.deleted {
             return Ok(Some("not_deleted"));
         }
-        self.db.execute("UPDATE docs SET purge = 1 WHERE id = ?", [id])?;
-        self.finish_purge(id)?;
+        self.purge_all(&[id])?;
         Ok(None)
     }
 
+    fn purge_all(&mut self, ids: &[Uuid]) -> Result<()> {
+        for id in ids {
+            self.db.execute("UPDATE docs SET purge = 1 WHERE id = ?", [id])?;
+        }
+        self.finish_purge(ids)
+    }
+
     /// As long as the folder has a file of the note or is just writing one, somebody may still have changed that, and an edit wins.
-    pub(super) fn finish_purge(&mut self, id: Uuid) -> Result<()> {
-        let ready = "SELECT EXISTS (SELECT 1 FROM docs WHERE id = ? AND purge = 1 AND disk_path IS NULL AND write_path IS NULL)";
-        if !self.db.query_row(ready, [id], |r| r.get::<_, bool>(0))? {
+    pub(super) fn finish_purge(&mut self, ids: &[Uuid]) -> Result<()> {
+        let mut ready = HashSet::new();
+        for id in ids {
+            let done = "SELECT EXISTS (SELECT 1 FROM docs WHERE id = ? AND purge = 1 AND disk_path IS NULL AND write_path IS NULL)";
+            if self.db.query_row(done, [id], |r| r.get(0))? {
+                ready.insert(*id);
+            }
+        }
+        if ready.is_empty() {
             return Ok(());
         }
-        self.forget_in_steps(id)?;
-        self.db.execute("UPDATE marks SET missing = missing + 1 WHERE id IN (SELECT mark_id FROM mark_docs WHERE doc_id = ?)", [id])?;
-        for table in ["mark_docs", "revisions", "authorship", "kept"] {
-            self.db.execute(&format!("DELETE FROM {table} WHERE doc_id = ?"), [id])?;
+        self.forget_in_steps(&ready)?;
+        for id in ready {
+            self.db.execute("UPDATE marks SET missing = missing + 1 WHERE id IN (SELECT mark_id FROM mark_docs WHERE doc_id = ?)", [id])?;
+            for table in ["mark_docs", "revisions", "authorship"] {
+                self.db.execute(&format!("DELETE FROM {table} WHERE doc_id = ?"), [id])?;
+            }
+            // The folder still has to look whether somebody has written into these files.
+            self.db.execute("UPDATE kept SET doc_id = NULL, state = x'' WHERE doc_id = ?", [id])?;
+            self.db.execute("DELETE FROM docs WHERE id = ?", [id])?;
+            self.db.execute("INSERT OR REPLACE INTO purged VALUES (?, ?, ?)", params![id, self.next_seq()?, self.tick()])?;
+            self.cache.remove(&id);
         }
-        self.db.execute("DELETE FROM docs WHERE id = ?", [id])?;
-        self.db.execute("INSERT OR REPLACE INTO purged VALUES (?, ?, ?)", params![id, self.next_seq()?, self.tick()])?;
-        self.cache.remove(&id);
         self.wipe_log = true;
         Ok(())
     }
 
     /// Removes what has been in the trash for too long, and old copies of the database.
     pub fn clean_up(&mut self, now: i64) -> Result<()> {
-        remove_old_copies(&self.file, now);
+        let meta = |key: &str| self.db.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get::<_, i64>(0)).optional();
+        let (last, since) = (meta("cleaned_at")?, meta("trash_since")?.unwrap_or(0));
+        let set = "INSERT OR REPLACE INTO meta VALUES (?, ?)";
+        self.db.execute(set, params!["cleaned_at", now])?;
+        if !last.is_some_and(|last| (last..=last + REGULAR).contains(&now)) {
+            // Nobody knows how long anything has been in the trash.
+            self.db.execute("UPDATE docs SET deleted_at = ?1 WHERE deleted_at > ?1", [now])?;
+            self.db.execute(set, params!["trash_since", since.clamp(now - (TRASH_DAYS - LEFT_DAYS) * DAY, now)])?;
+            return Ok(());
+        }
+        if since <= now - COPY_DAYS * DAY {
+            remove_old_copies(&self.file, now);
+        }
         let mut query =
             self.db.prepare(&format!("SELECT id FROM docs WHERE deleted_at IS NOT NULL AND purge = 0 AND {SINCE} <= ? LIMIT ?"))?;
         let old = query.query_map(params![now - TRASH_DAYS * DAY, AT_ONCE as i64], |r| r.get(0))?;
         let old = old.collect::<rusqlite::Result<Vec<Uuid>>>()?;
         drop(query);
-        old.into_iter().try_for_each(|id| self.purge(id).map(drop))
+        self.purge_all(&old)
     }
 }
 
@@ -121,13 +155,56 @@ mod tests {
         store.db.execute("UPDATE docs SET deleted_at = deleted_at - ? WHERE id = ?", params![10 * DAY, old]).unwrap();
         let trash = store.trash().unwrap();
         assert_eq!(trash[1]["until"].as_i64().unwrap(), trash[1]["at"].as_i64().unwrap() + 30 * DAY);
-        store.clean_up(now() + 19 * DAY).unwrap();
+        let daily = |store: &mut Store, days: std::ops::Range<i64>| days.for_each(|n| store.clean_up(now() + n * DAY).unwrap());
+        daily(&mut store, 0..20);
         assert_eq!(trashed(&store).len(), 2);
-        store.clean_up(now() + 21 * DAY).unwrap();
+        daily(&mut store, 20..22);
         assert_eq!(trashed(&store), [new]);
         assert!(!exists(&store, old) && exists(&store, live));
-        store.clean_up(now() + 31 * DAY).unwrap();
+        daily(&mut store, 22..32);
         assert!(trashed(&store).is_empty() && !exists(&store, new) && exists(&store, live));
+    }
+
+    /// It cannot be told apart from a server that was off for a while, or from a backup that somebody has brought back.
+    #[test]
+    fn a_wrong_clock_does_not_empty_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let copy = dir.path().join("vault-schema-3.db");
+        File::create(&copy).unwrap();
+        let [old, new] = ["alt.md", "neu.md"].map(|path| note(&mut store, path, "x"));
+        store.clean_up(now()).unwrap();
+        store.delete(old).unwrap();
+        store.db.execute("UPDATE docs SET deleted_at = deleted_at - ?", [29 * DAY]).unwrap();
+        let until = |store: &Store, at: usize| store.trash().unwrap()[at]["until"].as_i64().unwrap();
+        // Ahead by ten years. Whatever is in the trash stays for another week from now on.
+        let ahead = now() + 3650 * DAY;
+        store.clean_up(ahead).unwrap();
+        store.clean_up(ahead + DAY).unwrap();
+        assert!(copy.exists());
+        assert_eq!((trashed(&store), until(&store, 0)), (vec![old], ahead + 7 * DAY));
+        // Set right again. What was deleted meanwhile seems to come from the future.
+        store.delete(new).unwrap();
+        assert!(store.trash().unwrap()[0]["at"].as_i64().unwrap() >= ahead);
+        (0..30).for_each(|day| store.clean_up(now() + day * DAY).unwrap());
+        assert!(trashed(&store).len() == 2 && copy.exists());
+        assert!((0..2).all(|n| until(&store, n) <= now() + 30 * DAY));
+        (30..32).for_each(|day| store.clean_up(now() + day * DAY).unwrap());
+        assert!(trashed(&store).is_empty() && !copy.exists());
+    }
+
+    #[test]
+    fn a_note_deleted_while_the_clock_was_behind_keeps_its_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let id = note(&mut store, "a.md", "x");
+        // As if it was years later until a moment ago.
+        let before = now() + 3650 * DAY;
+        store.clean_up(before).unwrap();
+        store.delete(id).unwrap();
+        store.clean_up(before + DAY).unwrap();
+        assert_eq!(trashed(&store), [id]);
+        assert_eq!(store.trash().unwrap()[0]["until"].as_i64().unwrap(), before + 30 * DAY);
     }
 
     #[test]
@@ -152,7 +229,9 @@ mod tests {
         assert_eq!(store.db.query_row("SELECT seq FROM purged WHERE doc_id = ?", [tea], |r| r.get::<_, i64>(0)).unwrap(), before + 1);
         // The step of the other note does not know it any more, but can still be undone.
         assert_eq!(store.steps().unwrap().as_array().unwrap().len(), 1);
-        assert_eq!(store.revisions(list).unwrap()[1]["step"], Value::Null, "the links changed with a step that is gone");
+        let links = &store.revisions(list).unwrap()[1];
+        assert_eq!((&links["kind"], &links["step"]), (&json!("links"), &Value::Null), "the links changed with a step that is gone");
+        assert_eq!(store.revision(links["id"].as_i64().unwrap()).unwrap().unwrap(), "[[Chai]]", "it still has the text after that");
         store.undo_rename(list, None, None).unwrap().unwrap();
         let changes = store.changes(mark).unwrap().unwrap();
         assert_eq!((&changes["missing"], &changes["renamed"][0]["to"]), (&json!(1), &json!("Plan.md")));
@@ -185,7 +264,9 @@ mod tests {
         store.delete(id).unwrap();
         assert_eq!(trashed(&store), [id]);
         store.purge(id).unwrap();
-        assert!(!exists(&store, id) && store.kept().unwrap().is_empty());
+        // Of its replaced file only the place is left, until the folder has looked at it.
+        let left = store.kept().unwrap();
+        assert!(!exists(&store, id) && left.len() == 1 && (left[0].id, left[0].size) == (None, 0));
 
         // Somebody still has the old file open and goes on writing. That is a note of its own, and only one.
         for text in ["eins drei", "eins drei vier"] {
@@ -195,6 +276,52 @@ mod tests {
         assert_eq!((docs.len(), docs[0].path.as_str()), (1, "a.md"));
         assert_eq!(super::super::tests::text_of(&store, docs[0].id), "eins drei vier");
         assert_ne!(docs[0].id, id);
+        assert_eq!(store.kept().unwrap()[0].id, Some(docs[0].id));
+    }
+
+    /// Only an edit brings it back. Everybody was told that nothing else does.
+    #[test]
+    fn a_note_that_waits_for_the_folder_to_go_is_gone_for_everybody() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let id = with_file(&mut store, "a.md", "eins");
+        let mark = store.make_mark("Stand", None).unwrap().unwrap();
+        let rev = store.revisions(id).unwrap()[0]["id"].as_i64().unwrap();
+        store.delete(id).unwrap();
+        store.purge(id).unwrap();
+        assert!(exists(&store, id));
+        assert_eq!((store.restore(id).unwrap(), store.revert(id, rev, None).unwrap()), (Some("unknown"), Some("unknown")));
+        let changes = store.changes(mark).unwrap().unwrap();
+        assert_eq!((&changes["back"], &changes["missing"]), (&json!([]), &json!(1)));
+        let answer = store.reset(mark, None).unwrap().unwrap();
+        assert_eq!((&answer["back"], &answer["missing"]), (&json!(0), &json!(1)));
+        store.forget_file(id).unwrap();
+        assert!(!exists(&store, id));
+        assert_eq!(store.changes(mark).unwrap().unwrap()["missing"], 1);
+    }
+
+    #[test]
+    fn many_notes_are_removed_in_one_go_with_everything_in_the_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let notes: Vec<Uuid> = (0..20).map(|n| note(&mut store, &format!("{n}.md"), "")).collect();
+        let list = note(&mut store, "Liste.md", &(0..20).map(|n| format!("[[{n}]]\n")).collect::<String>());
+        for round in 0..2 {
+            for (n, id) in notes.iter().enumerate() {
+                store.rename(*id, &format!("{n} {round}.md"), None).unwrap().unwrap();
+            }
+        }
+        for id in &notes[..15] {
+            store.delete(*id).unwrap();
+        }
+        store.clean_up(now()).unwrap();
+        store.db.execute("UPDATE docs SET deleted_at = 1 WHERE deleted_at IS NOT NULL", []).unwrap();
+        store.db.execute("UPDATE meta SET value = 1 WHERE key = 'trash_since'", []).unwrap();
+        store.clean_up(now()).unwrap();
+        assert!(trashed(&store).is_empty() && notes[..15].iter().all(|id| !exists(&store, *id)));
+        assert_eq!(store.steps().unwrap().as_array().unwrap().len(), 10);
+        assert_eq!(store.undo_rename(notes[19], None, None).unwrap().unwrap().links, 1);
+        assert!(super::super::tests::text_of(&store, list).ends_with("[[18 1]]\n[[19 0]]\n"));
     }
 
     #[test]

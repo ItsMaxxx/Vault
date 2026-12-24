@@ -114,16 +114,20 @@ impl Store {
         let last = "SELECT id, hash FROM revisions WHERE doc_id = ? ORDER BY id DESC LIMIT 1";
         let last: Option<(i64, Vec<u8>)> = self.db.query_row(last, [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let hash = hash_of(text);
-        if last.as_ref().map_or(text.is_empty(), |(_, last)| *last == hash) {
+        // After a damaged one starts a whole one again, also with the same text: this may be the last moment that somebody still has it.
+        let known = last.as_ref().map(|(id, _)| unless_damaged(version(&self.db, *id, None))).transpose()?.flatten();
+        let same = last.as_ref().map_or(text.is_empty(), |(_, last)| *last == hash);
+        if same && known.is_some() == last.is_some() {
             return Ok(());
         }
-        // After a damaged one starts a whole one again.
-        let last = last.map(|(id, _)| unless_damaged(version(&self.db, id, None))).transpose()?.flatten();
-        let (base, data) = encode(text, last.as_ref())?;
+        let (base, data) = encode(text, known.as_ref())?;
         self.db.execute(
             "INSERT INTO revisions(doc_id, created_at, kind, path, step, base, hash, size, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, self.tick(), kind, path, step, base, hash, text.len() as i64, data],
         )?;
+        if let Some((damaged, _)) = last.filter(|_| same) {
+            self.db.execute("UPDATE mark_docs SET rev_id = ? WHERE rev_id = ?", [self.db.last_insert_rowid(), damaged])?;
+        }
         Ok(())
     }
 
@@ -144,10 +148,10 @@ impl Store {
         Ok(())
     }
 
-    /// The versions of a note and when it was renamed, the newest first.
+    /// The versions of a note and when it was renamed, the newest first. What came first is said by the numbers: somebody may have set the clock.
     pub fn revisions(&self, id: Uuid) -> Result<Value> {
         let mut writers = self.db.prepare(
-            "SELECT iif(offline IS 1, received_at, written_at), received_at, source, device_id, offline FROM authorship WHERE doc_id = ? ORDER BY id",
+            "SELECT ifnull(begun_at, iif(offline IS 1, received_at, written_at)), received_at, source, device_id, offline FROM authorship WHERE doc_id = ? ORDER BY id",
         )?;
         let writers = writers.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, by(r.get(2)?, r.get(3)?, r.get(4)?))))?;
         let writers = writers.collect::<rusqlite::Result<Vec<(i64, i64, Value)>>>()?;
@@ -156,11 +160,13 @@ impl Store {
              WHERE r.doc_id = ? ORDER BY r.id",
         )?;
         let mut rows = query.query([id])?;
-        let mut list = Vec::new();
-        let mut since = i64::MIN;
+        let mut list: Vec<(i64, Value)> = Vec::new();
+        let mut times = Vec::new();
         while let Some(r) = rows.next()? {
             let (at, step): (i64, Option<i64>) = (r.get(1)?, r.get(5)?);
-            let mut entry = json!({ "id": r.get::<_, i64>(0)?, "at": at, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?,
+            let since = times.iter().copied().filter(|before| *before < at).max().unwrap_or(i64::MIN);
+            let id: i64 = r.get(0)?;
+            let mut entry = json!({ "id": id, "at": at, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?,
                 "size": r.get::<_, i64>(4)? });
             let mut authors: Vec<Value> = Vec::new();
             if let Some(step) = step {
@@ -174,17 +180,17 @@ impl Store {
                 }
             }
             entry["by"] = authors.into();
-            list.push((at, entry));
-            since = at;
+            times.push(at);
+            list.push((id, entry));
         }
         let mut query = self.db.prepare(
-            "SELECT id, created_at, kind, from_path, to_path, links, notes, undone, device_id FROM steps
-             WHERE doc_id = ? AND kind IN ('rename', 'undo')",
+            "SELECT id, created_at, kind, from_path, to_path, links, notes, undone, device_id, ifnull(after_rev, 0) FROM steps
+             WHERE doc_id = ? AND kind IN ('rename', 'undo') ORDER BY id",
         )?;
         let renamed = query.query_map([id], |r| {
             let at: i64 = r.get(1)?;
             Ok((
-                at,
+                r.get(9)?,
                 json!({ "step": r.get::<_, i64>(0)?, "at": at, "kind": r.get::<_, String>(2)?, "from": r.get::<_, String>(3)?,
                     "to": r.get::<_, String>(4)?, "links": r.get::<_, i64>(5)?, "notes": r.get::<_, i64>(6)?, "undone": r.get::<_, bool>(7)?,
                     "by": [by("device".into(), r.get(8)?, None)] }),
@@ -193,9 +199,8 @@ impl Store {
         for entry in renamed {
             list.push(entry?);
         }
-        list.reverse();
-        list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        Ok(list.into_iter().map(|(_, entry)| entry).collect())
+        list.sort_by_key(|(rev, _)| *rev);
+        Ok(list.into_iter().rev().map(|(_, entry)| entry).collect())
     }
 
     /// Fails with `Damaged` rather than returning a wrong text.
@@ -206,7 +211,7 @@ impl Store {
     pub fn revert(&mut self, id: Uuid, rev: i64, who: Option<Who>) -> Result<Refused> {
         let own: bool =
             self.db.query_row("SELECT EXISTS (SELECT 1 FROM revisions WHERE id = ? AND doc_id = ?)", params![rev, id], |r| r.get(0))?;
-        let Some(row) = self.row(id)?.filter(|_| own) else { return Ok(Some("unknown")) };
+        let Some(row) = self.row(id)?.filter(|row| own && !row.purge) else { return Ok(Some("unknown")) };
         let Some(old) = unless_damaged(version(&self.db, rev, None))? else { return Ok(Some("damaged")) };
         if row.deleted {
             self.revive(&row)?;
@@ -399,6 +404,61 @@ mod tests {
         let all: i64 = authors.as_array().unwrap().iter().map(|a| a["until"].as_i64().unwrap() - a["start"].as_i64().unwrap()).sum();
         assert_eq!((authors.as_array().unwrap().len(), all), (3, 14));
         assert!(authors[0]["client"].is_i64() && authors[0]["at"].is_i64() && authors[0]["device"] == json!(first.device));
+    }
+
+    #[test]
+    fn a_device_whose_clock_is_slow_did_not_write_what_was_there_before() {
+        let (_dir, mut store, first, second) = with_two_devices();
+        let id = Uuid::now_v7();
+        store.create(1, id, "Tee.md").unwrap();
+        let copy = Note::default();
+        for (conn, slow, text) in [(1, 0, "eins"), (2, 60 * MINUTE, "eins zwei")] {
+            let at = super::super::now() - slow;
+            let head = [&[3u8], &id.as_bytes()[..], &7i64.to_be_bytes(), &at.to_be_bytes(), &[0]].concat();
+            store.receive(conn, &[head, copy.edit(text)].concat()).unwrap();
+            store.keep_texts(&[id], "edit").unwrap();
+        }
+        let list = store.revisions(id).unwrap();
+        let by = |n: usize| list[n]["by"].as_array().unwrap().iter().map(|b| b["device"].clone()).collect::<Vec<_>>();
+        assert_eq!((by(0), by(1)), (vec![json!(second.device)], vec![json!(first.device)]));
+    }
+
+    #[test]
+    fn versions_stay_in_their_order_when_the_clock_is_set_back() {
+        let (_dir, mut store, _, second) = with_two_devices();
+        let id = Uuid::now_v7();
+        store.create(1, id, "Tee.md").unwrap();
+        let copy = Note::default();
+        store.receive(1, &push_message(id, &copy.edit("eins"))).unwrap();
+        store.keep_texts(&[id], "edit").unwrap();
+        store.rename(id, "Chai.md", None).unwrap().unwrap();
+        // Until now it was an hour later.
+        for table in
+            ["revisions SET created_at = created_at", "steps SET created_at = created_at", "authorship SET received_at = received_at"]
+        {
+            store.db.execute(&format!("UPDATE {table} + ?"), [60 * MINUTE]).unwrap();
+        }
+        store.db.execute("UPDATE authorship SET begun_at = received_at", []).unwrap();
+        store.receive(2, &push_message(id, &copy.edit("eins zwei"))).unwrap();
+        store.keep_texts(&[id], "edit").unwrap();
+        let list = store.revisions(id).unwrap();
+        assert_eq!([0, 1, 2].map(|n| list[n]["size"].as_i64()), [Some(9), None, Some(4)]);
+        assert_eq!(list[0]["by"], json!([{ "source": "device", "device": second.device }]));
+    }
+
+    #[test]
+    fn time_goes_on_also_when_much_is_written_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir.path().join("vault.db"));
+        let mut last = 0;
+        for _ in 0..100_000 {
+            let at = store.tick();
+            assert!(at > last);
+            last = at;
+        }
+        // Set back by an hour.
+        store.last.set((last + 60 * MINUTE, super::super::now() + 60 * MINUTE));
+        assert!(store.tick() <= super::super::now());
     }
 
     #[test]

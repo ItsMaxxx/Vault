@@ -134,7 +134,7 @@ impl Db {
 
     fn kept(&self, name: Uuid) -> Kept {
         let (id, disk) = &self.kept[&name];
-        Kept { name, id: *id, path: disk.path.clone(), hash: disk.hash, size: disk.file.text.len() }
+        Kept { name, id: Some(*id), path: disk.path.clone(), hash: disk.hash, size: disk.file.text.len() }
     }
 
     /// A note without a file at this path gets another one.

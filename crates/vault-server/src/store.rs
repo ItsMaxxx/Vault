@@ -132,8 +132,10 @@ pub struct Store {
     attachment_folder: String,
     /// Always as in the database, so everything goes when a transaction is taken back.
     cache: HashMap<Uuid, Note>,
-    /// When something was last written down, see `tick`.
-    last: Cell<i64>,
+    /// When something was last written down, and what the clock said then, see `tick`.
+    last: Cell<(i64, i64)>,
+    /// Notes that a device has brought back after they were removed for good, until their text comes: nobody knows any more who wrote that.
+    returned: HashSet<Uuid>,
     /// Something was removed for good and is still in the file beside the database.
     wipe_log: bool,
 }
@@ -143,6 +145,8 @@ struct Row {
     path: String,
     seq: i64,
     deleted: bool,
+    /// In the trash no more, only the folder is not done with it. Nothing but an edit brings it back.
+    purge: bool,
     bom: bool,
     crlf: bool,
     state: Vec<u8>,
@@ -159,7 +163,8 @@ impl Store {
             attachments: None,
             attachment_folder: "Anhänge".into(),
             cache: HashMap::new(),
-            last: Cell::new(0),
+            last: Cell::new((0, 0)),
+            returned: HashSet::new(),
             wipe_log: false,
         })
     }
@@ -265,21 +270,27 @@ impl Store {
 
     /// Now, but later than everything that was written down before: only then the history can tell what came first.
     fn tick(&self) -> i64 {
-        let (now, last) = (now(), self.last.get());
+        let (now, (last, clock)) = (now(), self.last.get());
         // Unless somebody has set the clock.
-        let at = if (last - 1000..=last).contains(&now) { last + 1 } else { now };
-        self.last.set(at);
+        let at = if now > last || now < clock - 1000 { now } else { last + 1 };
+        self.last.set((at, now));
         at
     }
 
     // ---- reading and changing notes
 
     fn row(&self, id: Uuid) -> Result<Option<Row>> {
-        let mut query = self.db.prepare_cached("SELECT path, seq, deleted_at IS NOT NULL, bom, crlf, state FROM docs WHERE id = ?")?;
+        let mut query =
+            self.db.prepare_cached("SELECT path, seq, deleted_at IS NOT NULL, purge, bom, crlf, state FROM docs WHERE id = ?")?;
         let row = query.query_row([id], |r| {
-            Ok(Row { id, path: r.get(0)?, seq: r.get(1)?, deleted: r.get(2)?, bom: r.get(3)?, crlf: r.get(4)?, state: r.get(5)? })
+            let (path, seq, deleted, purge) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok(Row { id, path, seq, deleted, purge, bom: r.get(4)?, crlf: r.get(5)?, state: r.get(6)? })
         });
         Ok(row.optional()?)
+    }
+
+    fn seq(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?)
     }
 
     fn next_seq(&self) -> Result<i64> {
@@ -305,7 +316,9 @@ impl Store {
             "INSERT INTO docs(id, path, path_key, bom, crlf, seq, created_at, edited_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, path, path_key(path), file.bom, file.crlf, seq, times.created, times.edited, note.state()],
         )?;
-        self.db.execute("DELETE FROM purged WHERE doc_id = ?", [id])?;
+        if self.db.execute("DELETE FROM purged WHERE doc_id = ?", [id])? == 1 {
+            self.returned.insert(id);
+        }
         // Only files bring a text with them.
         self.record(id, &check(&update)?, Author::FOLDER)?;
         self.announce(id)
@@ -396,7 +409,10 @@ impl Store {
     fn delete_note(&mut self, row: &Row) -> Result<()> {
         self.add_revision(row.id, "delete", &row.path, &Note::load(&row.state)?.text(), None)?;
         let seq = self.next_seq()?;
-        self.db.execute("UPDATE docs SET deleted_at = ?, seq = ? WHERE id = ?", params![now(), seq, row.id])?;
+        // The clock may be far behind, then the days in the trash would be over at once when somebody sets it.
+        let delete =
+            "UPDATE docs SET deleted_at = max(?, ifnull((SELECT value FROM meta WHERE key = 'cleaned_at'), 0)), seq = ? WHERE id = ?";
+        self.db.execute(delete, params![now(), seq, row.id])?;
         self.broadcast(None, Message::text(gone_message(row.id).to_string()));
         Ok(())
     }
@@ -406,7 +422,7 @@ impl Store {
     /// List and subscription in one step, so that nothing is lost in between.
     pub fn connect(&mut self, conn: u64, queue: mpsc::Sender<Message>, who: Option<Who>) -> Result<()> {
         let vault = self.vault_id()?;
-        let seq: i64 = self.db.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
+        let seq = self.seq()?;
         let mut query = self.db.prepare(&format!("SELECT {LISTED} FROM docs WHERE deleted_at IS NULL"))?;
         let docs: Value = query.query_map([], listed)?.collect::<rusqlite::Result<_>>()?;
         drop(query);
@@ -487,7 +503,9 @@ impl Store {
                     self.revive(&row)?;
                 }
                 seq = self.save(id, note, text_changed)?;
-                self.record(id, &new, Author { source: "device", who: self.who(conn), written })?;
+                if !self.returned.remove(&id) {
+                    self.record(id, &new, Author { source: "device", who: self.who(conn), written })?;
+                }
                 // Also for a deleted note: a device that keeps it because of its own changes must not miss this one.
                 self.broadcast(Some(conn), frame(UPDATE, id, seq, update));
             }
@@ -555,7 +573,7 @@ impl Store {
     }
 
     pub fn restore(&mut self, id: Uuid) -> Result<Refused> {
-        let Some(row) = self.row(id)? else { return Ok(Some("unknown")) };
+        let Some(row) = self.row(id)?.filter(|row| !row.purge) else { return Ok(Some("unknown")) };
         if row.deleted {
             self.revive(&row)?;
         }
@@ -665,14 +683,16 @@ impl Store {
 
     fn late(&mut self, name: Uuid, path: &str, file: &TextFile, hash: Hash) -> Result<()> {
         let query = "SELECT doc_id, state FROM kept WHERE name = ?";
-        let known: Option<(Uuid, Vec<u8>)> = self.db.query_row(query, [name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((id, base)) = known else {
+        let (id, base): (Option<Uuid>, Vec<u8>) = self.db.query_row(query, [name], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let Some(id) = id else {
             // Its note was removed for good, but somebody still writes. From now on that is a note of its own.
             let id = Uuid::now_v7();
             let path = free(path, &self.live_keys()?);
             self.insert(id, &path, file, Times { created: now(), edited: now() })?;
             self.add_revision(id, "import", &path, &file.text, None)?;
-            self.db.execute("INSERT INTO kept SELECT ?, id, path, ?, state FROM docs WHERE id = ?", params![name, hash, id])?;
+            let own =
+                "UPDATE kept SET doc_id = docs.id, path = docs.path, hash = ?, state = docs.state FROM docs WHERE docs.id = ? AND name = ?";
+            self.db.execute(own, params![hash, id, name])?;
             return Ok(());
         };
         let state = self.merge_file(id, &base, file)?;
@@ -680,15 +700,17 @@ impl Store {
         Ok(())
     }
 
-    fn still_there(&self, name: Uuid, path: &str) -> Result<()> {
+    fn still_there(&mut self, name: Uuid, path: &str) -> Result<()> {
         let back = "UPDATE docs SET disk_path = ?, disk_hash = kept.hash, disk_seq = NULL, disk_state = nullif(kept.state, docs.state)
                     FROM kept WHERE docs.id = kept.doc_id AND kept.name = ?";
         ensure!(self.db.execute(back, params![path, name])? == 1, "this file is not kept");
         self.release(name)
     }
 
-    fn release(&self, name: Uuid) -> Result<()> {
-        self.db.execute("DELETE FROM kept WHERE name = ?", [name])?;
+    fn release(&mut self, name: Uuid) -> Result<()> {
+        let gone = "DELETE FROM kept WHERE name = ? RETURNING doc_id IS NULL";
+        // Its path was the last that was left of a note.
+        self.wipe_log |= self.db.query_row(gone, [name], |r| r.get(0)).optional()?.unwrap_or(false);
         Ok(())
     }
 
@@ -733,7 +755,7 @@ impl Store {
 
     fn forget_file(&mut self, id: Uuid) -> Result<()> {
         self.db.execute("UPDATE docs SET disk_path = NULL, disk_hash = NULL, disk_seq = NULL, disk_state = NULL WHERE id = ?", [id])?;
-        self.finish_purge(id)
+        self.finish_purge(&[id])
     }
 
     fn occupied(&mut self, id: Uuid) -> Result<()> {
@@ -776,7 +798,7 @@ impl Store {
 
     fn abort_write(&mut self, id: Uuid) -> Result<()> {
         self.db.execute("UPDATE docs SET write_path = NULL, write_hash = NULL, write_seq = NULL, write_state = NULL WHERE id = ?", [id])?;
-        self.finish_purge(id)
+        self.finish_purge(&[id])
     }
 
     fn set_problems(&mut self, list: Vec<String>) {

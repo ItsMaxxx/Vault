@@ -616,7 +616,8 @@ async fn a_vault_is_reset_to_a_named_state_and_that_is_undone() {
     // The versions of that state, to compare with.
     let rev = |list: &str| changes[list][0]["rev"].clone();
     let expected = json!({ "changed": [{ "id": tea, "path": "Chai.md", "rev": rev("changed") }], "back": [{ "id": list, "path": "Liste.md", "rev": rev("back") }],
-        "trash": [{ "id": new, "path": "Tee.md" }], "renamed": [{ "id": tea, "from": "Chai.md", "to": "Tee.md" }], "missing": 0 });
+        "trash": [{ "id": new, "path": "Tee.md" }], "renamed": [{ "id": tea, "from": "Chai.md", "to": "Tee.md" }], "missing": 0,
+        "seq": changes["seq"] });
     assert_eq!(changes, expected);
     for (list, text) in [("changed", "eins"), ("back", "[[Tee]]")] {
         assert_eq!(get_text(server.port, &server.at(&format!("revisions/{}", rev(list)))).await.as_deref(), Some(text));
@@ -630,6 +631,14 @@ async fn a_vault_is_reset_to_a_named_state_and_that_is_undone() {
     let heard: Vec<_> = b.rest().await.into_iter().map(|m| if let In::Json(m) = m { m["t"].clone() } else { json!("text") }).collect();
     assert_eq!(heard, ["gone", "doc", "doc", "text", "text"]);
     assert_eq!((b.pull(tea).await.1, b.pull(list).await.1), ("eins".into(), "[[Tee]]".into()));
+
+    // The number tells whether anything has changed since then.
+    let back = format!("marks/{}/changes", done["mark"]);
+    assert_eq!(call(&server, "GET", &back, Value::Null).await.1["seq"], done["seq"]);
+    a.rest().await;
+    let other = a.write("Dazu.md", "x").await.0;
+    assert!(call(&server, "GET", &back, Value::Null).await.1["seq"].as_i64() > done["seq"].as_i64());
+    a.ask(json!({ "t": "delete", "id": other })).await;
 
     // The history shows it as one step in every note, and the state before takes it back.
     let history = call(&server, "GET", &format!("docs/{list}/revisions"), Value::Null).await.1;

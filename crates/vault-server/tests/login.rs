@@ -643,3 +643,41 @@ async fn the_history_names_the_devices_and_a_reset_ends_with_the_session() {
     assert_eq!(owner.get(&server.at("marks")).await.1.as_array().unwrap().len(), 2);
     assert_eq!(owner.post(&reset, json!({})).await.0, 200);
 }
+
+/// `still_allowed` has let it in already, but the vault is busy with something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_for_the_vault_is_not_done_for_a_device_that_was_signed_out() {
+    let (server, mut owner, secret, _) = server_with_account().await;
+    let mut other = Browser::new(server.port);
+    let own = other.sign_in(PASSWORD, &code(&secret, 1)).await.1["device"].clone();
+    let (mut desk, _) = owner.device().await;
+    let (id, note) = desk.write("Tee.md", "eins").await;
+    let mark = owner.post(&server.at("marks"), json!({ "name": "Stand" })).await.1["id"].clone();
+    desk.send(PUSH, id, 1, &note.edit("eins zwei")).await;
+    desk.next().await.frame(ACK);
+
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let store = server.store.clone();
+    let busy = tokio::spawn(async move { store.ask(move |_| Ok(wait.recv()?)).await });
+    let paths = [("", "POST"), ("/reset", "POST"), ("", "DELETE")];
+    let waiting = paths.map(|(end, method)| {
+        let (mut other, path) = (other.clone(), server.at(&format!("marks/{mark}{end}")));
+        tokio::spawn(async move { other.request(method, &path, r#"{"name":"Fremd"}"#).await })
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // This waits for the vault as well, to have it close the windows. The device is out before that.
+    let mut second = owner.clone();
+    let end = tokio::spawn(async move { second.post("/api/v1/account/devices/end", json!({ "id": own })).await });
+    while other.state().await != "out" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    go.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+    for request in waiting {
+        assert_eq!(request.await.unwrap().0, 401);
+    }
+    assert_eq!(end.await.unwrap().0, 200);
+    assert_eq!(desk.pull(id).await.1, "eins zwei");
+    let marks = owner.get(&server.at("marks")).await.1;
+    assert_eq!((marks.as_array().unwrap().len(), &marks[0]["name"]), (1, &json!("Stand")));
+}

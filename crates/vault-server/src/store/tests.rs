@@ -206,6 +206,23 @@ fn every_letter_belongs_to_the_device_that_wrote_it() {
     assert_eq!(store.authorship(list), [("folder".into(), None, 7, None), ("server".into(), Some(second.device), 4, None)]);
 }
 
+/// The device sends everything it has, also what others wrote. Nobody knows any more who that was.
+#[test]
+fn a_note_that_comes_back_does_not_belong_to_the_device_that_brings_it() {
+    let (_dir, mut store, _, second) = with_two_devices();
+    let (id, note) = (Uuid::now_v7(), Note::default());
+    store.create(1, id, "Tee.md").unwrap();
+    store.receive(1, &push_message(id, &note.edit("von allen"))).unwrap();
+    store.delete(id).unwrap();
+    store.purge(id).unwrap();
+    store.create(2, id, "Tee.md").unwrap();
+    note.edit("von allen und mir");
+    store.receive(2, &push_message(id, &note.state())).unwrap();
+    assert_eq!(store.authorship(id), []);
+    store.receive(2, &push_message(id, &note.edit("von allen und mir, neu"))).unwrap();
+    assert_eq!(store.authorship(id), [("device".into(), Some(second.device), 5, None)]);
+}
+
 #[test]
 fn what_was_written_without_a_connection_keeps_its_time() {
     let (_dir, mut store, who, _) = with_two_devices();
