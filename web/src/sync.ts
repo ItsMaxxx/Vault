@@ -24,6 +24,8 @@ export interface Note {
   storing: number
   /** IndexedDB lacks something of it, because a write failed. */
   unstored: boolean
+  /** The edit in IndexedDB that has the whole text, because another window has removed the rest. */
+  base?: IDBValidKey
   /** Updates kept until someone needs the text. */
   waiting: Uint8Array<ArrayBuffer>[]
   text?: Y.Text
@@ -315,6 +317,39 @@ async function storeEdits(edits: Edit[]): Promise<boolean> {
   return ok
 }
 
+/**
+ * Another window may have removed the note, because it was deleted elsewhere, while this one has no connection and does not know. Without the
+ * rest of the text nobody could read the edit any more, not even the server if the note is gone for good. This comes after the edit was
+ * stored: reading first would take too long directly before a reload.
+ */
+async function keepBase(note: Note, edit: Edit) {
+  try {
+    const tx = db!.transaction(['docs', 'updates'])
+    const [row, base] = await Promise.all([
+      result(tx.objectStore('docs').count(note.id)), note.base === undefined ? 0 : result(tx.objectStore('updates').count(note.base))
+    ])
+    if (row || base) return
+  } catch { return }
+  if (await save(w => rebase(w, note, edit.key!), 'strict')) note.base = edit.key
+}
+/** Puts the whole text in the place of an edit that has not been confirmed. */
+async function rebase(w: Write, note: Note, key: IDBValidKey) {
+  const entry = await result<Entry | undefined>(w.updates.get(key))
+  if (entry) w.updates.put({ ...entry, data: whole(note) })
+}
+
+/** An edit whose rest is nowhere any more. What can be read of it goes to the end of the text, or it could never be sent. */
+async function rescue(note: Note) {
+  const { doc } = textOf(note)
+  const lost = doc!.store.pendingStructs
+  if (!lost) return
+  const [first, ...rest] = unsent().filter(e => e.id === note.id && e.key !== undefined).map(e => e.key!)
+  doc!.store.pendingStructs = doc!.store.pendingDs = null
+  const words = Y.decodeUpdateV2(lost.update).structs.map(s => s instanceof Y.Item && s.content instanceof Y.ContentString ? s.content.str : '').join('')
+  if (words) note.text!.insert(note.text!.length, words)
+  if (first !== undefined) await save(async w => { for (const key of rest) w.updates.delete(key); await rebase(w, note, first) }, 'strict')
+}
+
 function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   const now = notes.get(note.id)
   // Deleted elsewhere a moment ago: the edit wins.
@@ -326,7 +361,7 @@ function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   textChanged(note)
   sync.onStatus()
   const edit: Edit = { id: note.id, data, at: Date.now(), offline: sync.state !== 'online' }
-  storeEdits([edit]).then(() => {
+  storeEdits([edit]).then(ok => ok ? keepBase(note, edit) : undefined).then(() => {
     note.storing--
     outbox.push(edit)
     outboxTimer ||= window.setTimeout(flush, 80)
@@ -830,6 +865,7 @@ async function control(m: any) {
       // The server answers in order, so this is about the oldest one.
       const [number, { edits }] = [...inflight].find(([, p]) => p.id === note.id)!
       inflight.delete(number)
+      await rescue(note)
       send({ t: 'create', id: note.id, path: note.path })
       push(note.id, [whole(note)], edits)
     }

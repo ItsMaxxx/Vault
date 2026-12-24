@@ -649,10 +649,13 @@ test('the history says on which device something was written', async ({ page, br
   const entries = page.locator('#info .versions > *:not(h2)')
   const own = /Chrome auf (Windows|Android|Linux|Mac)/
   await expect(entries.nth(0)).toContainText('Vor dem Löschen')
+  // Not that they have deleted it.
+  await expect(entries.nth(0)).toContainText('geschrieben: ')
   await expect(entries.nth(0)).toContainText('Safari auf iPhone, ohne Verbindung')
   await expect(entries.nth(0)).toContainText(own)
   await expect(entries.nth(1)).toContainText('Umbenannt')
   await expect(entries.nth(1)).toContainText(own)
+  await expect(entries.nth(1)).not.toContainText('geschrieben: ')
   await entries.last().click()
   // Off until somebody wants to know.
   await expect(page.locator('#compare .by')).toHaveCount(0)
@@ -664,6 +667,22 @@ test('the history says on which device something was written', async ({ page, br
   await expect(parts.filter({ hasText: 'Zu Hause' })).toHaveText(/^ Zu Hause ergänzt\.\d$/)
   await expect(parts.filter({ hasText: 'Unterwegs' })).toHaveText(/^Unterwegs 🍵 notiert\.\d$/)
   expect(await parts.filter({ hasText: 'Zu Hause' }).getAttribute('title')).toMatch(own)
+
+  // The window with the account does not come up instead of what was opened after it.
+  await page.locator('#compare-close').click()
+  await page.locator('#info-close').click()
+  let go = () => {}
+  const wait = new Promise<void>(ok => { go = ok })
+  await page.route(/\/api\/v1\/account$/, async route => { await wait; await route.continue() })
+  if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
+  await page.locator('#account-open').click()
+  await page.locator('#trash-open').click()
+  await expect(page.locator('#info-title')).toHaveText('Papierkorb')
+  const answer = page.waitForResponse(/\/api\/v1\/account$/)
+  go()
+  await answer
+  await page.waitForTimeout(300)
+  await expect(page.locator('#info-title')).toHaveText('Papierkorb')
 
   // Signed out while the window is open.
   await meanwhile(server, 'DELETE FROM devices')

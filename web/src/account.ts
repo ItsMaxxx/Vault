@@ -1,7 +1,7 @@
 import { leftFiles, waitingCount } from './files'
 import { lookElsewhere, unsentElsewhere } from './others'
 import { forgetDevice, hold, leftovers, notes, ready, signedIn, sync, unsentCount } from './sync'
-import { $, button, date, drop, el, explain, info, layers, lift, online, openDialog, showInfo, toast, uncover } from './ui'
+import { $, button, chosen, date, drop, el, explain, info, layers, lift, online, openDialog, same, showInfo, toast, uncover } from './ui'
 
 // Signing in, setting up and the account. Rules: docs/anmeldung.md.
 
@@ -342,18 +342,18 @@ const deviceStates = {
   wiped: 'gesperrt und gelöscht'
 }
 
-/** `again`: only if the window is still there. Whoever has closed it while the answer was on its way does not want it back. */
-async function showAccount(again = false) {
+async function showAccount(still = chosen(info)) {
   if (!online()) return
   const answer = await fetch('/api/v1/account').catch(() => undefined)
   if (!answer?.ok) return explain(answer?.status === 401 ? 'signedout' : 'offline')
   const account: Account = await answer.json()
-  if (again && !info.open) return
+  if (!still()) return
   /** Does something and shows the result, or says what went wrong. */
   const act = (what: () => Promise<unknown>, message = '') => async () => {
+    const still = same(info)
     try {
       await what()
-      if (info.open) await showAccount(true)
+      if (still()) await showAccount(still)
       if (message) toast(message)
     } catch (error) {
       if (!(error instanceof Refused) || error.reason !== 'unconfirmed') toast(say(error))

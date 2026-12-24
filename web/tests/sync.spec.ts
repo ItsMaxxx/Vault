@@ -297,19 +297,11 @@ test('an offline edit wins against a deletion', async ({ page, browser, server }
   await expect.poll(() => text(page, 'Schlafdruck')).toBeUndefined()
 })
 
-test('an offline edit survives that its note was removed for good', async ({ page, browser, server }) => {
-  await server.start()
-  const line = await wire(page)
-  await openAt(page, server)
-  await openNote(page, 'Koffein')
-  await saved(page)
-  const before = await text(page, 'Koffein')
-  await line.cut()
-  await type(page, 'Nur hier')
-  const other = await device(browser, server, 'Koffein')
-  const [vault, id] = new URL(other.url()).hash.slice(1).split(/[/:]/)
+/** Removes the open note for good, and waits until the server has forgotten it. */
+async function purge(page: Page, name: string) {
+  const [vault, id] = new URL(page.url()).hash.slice(1).split(/[/:]/)
   /** What the server answers to these orders, all about this note. */
-  const order = (...kinds: string[]) => other.evaluate(async ([vault, id, kinds]) => {
+  const order = (...kinds: string[]) => page.evaluate(async ([vault, id, kinds]) => {
     const socket = new WebSocket(`ws://${location.host}/api/v1/vaults/${vault}/sync`, 'vault-sync.v1')
     const answers: string[] = []
     await new Promise<void>(ok => {
@@ -329,12 +321,82 @@ test('an offline edit survives that its note was removed for good', async ({ pag
   expect(await order('delete', 'purge')).toEqual(['gone', 'gone'])
   // Its file has to go first.
   await expect.poll(() => order('delete')).toEqual(['unknown'])
-  await expect.poll(() => text(other, 'Koffein')).toBeUndefined()
+  await expect.poll(() => text(page, name)).toBeUndefined()
+}
+
+test('an offline edit survives that its note was removed for good', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await openNote(page, 'Koffein')
+  await saved(page)
+  const before = await text(page, 'Koffein')
+  await line.cut()
+  await type(page, 'Nur hier')
+  const other = await device(browser, server, 'Koffein')
+  await purge(other, 'Koffein')
   await line.join()
   await saved(page)
   await has(other, 'Koffein', 'Nur hier')
   expect(await text(other, 'Koffein')).toBe(before + 'Nur hier')
   expect(await text(page, 'Koffein')).toBe(before + 'Nur hier')
+})
+
+test('a second window without a connection keeps the whole text of a note that was removed for good', async ({ page, browser, server }) => {
+  await server.start()
+  await openAt(page, server)
+  const second = await page.context().newPage()
+  const line = await wire(second)
+  await openAt(second, server, 'Koffein')
+  await saved(second)
+  const before = await text(second, 'Koffein')
+  await line.cut()
+  const other = await device(browser, server, 'Koffein')
+  await purge(other, 'Koffein')
+  // The first window has removed what both have stored, and the second one does not know.
+  await expect.poll(() => text(page, 'Koffein')).toBeUndefined()
+  await type(second, 'Nur hier')
+  await second.close()
+  for (const p of [page, other]) await expect.poll(() => text(p, 'Koffein'), { timeout: 15_000 }).toBe(before + 'Nur hier')
+  await saved(page)
+})
+
+test('an edit without the text it was made in still arrives', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server, 'Koffein')
+  await saved(page)
+  await line.cut()
+  await type(page, 'Nur hier 🍵')
+  const other = await device(browser, server, 'Koffein')
+  await purge(other, 'Koffein')
+  // As an earlier version of this website has left it.
+  await page.evaluate(async () => {
+    const answer = <T>(r: IDBRequest<T>) => new Promise<T>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = no })
+    let removed = 0
+    for (const { name } of await indexedDB.databases()) {
+      const db = await answer(indexedDB.open(name!))
+      if (db.objectStoreNames.contains('updates')) {
+        const tx = db.transaction(['docs', 'updates'], 'readwrite')
+        for (const e of await answer(tx.objectStore('updates').getAll())) {
+          if (!e.pending && e.path === 'Koffein.md' || !e.pending && e.doc === location.hash.slice(1).split(/[/:]/)[1]) { tx.objectStore('updates').delete(e.key); removed++ }
+        }
+        tx.objectStore('docs').delete(location.hash.slice(1).split(/[/:]/)[1])
+        await new Promise(ok => { tx.oncomplete = ok })
+      }
+      db.close()
+    }
+    if (!removed) throw new Error('nothing stored')
+  })
+  line.connected = true
+  await page.goto('about:blank')
+  await page.goto(server.url)
+  await saved(page)
+  for (const p of [page, other]) await expect.poll(() => text(p, 'Koffein')).toBe('Nur hier 🍵')
+  // Also for this device alone.
+  await page.reload()
+  await saved(page)
+  expect(await text(page, 'Koffein')).toBe('Nur hier 🍵')
 })
 
 test('an older database stops the sync and throws nothing away', async ({ page, server }) => {

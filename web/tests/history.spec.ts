@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from './fixture'
-import { create, device, editor, has, openAt, openNote, saved, status, text, type, wake, write } from './page'
+import { create, device, editor, has, openAt, openNote, saved, status, text, type, wake, wire, write } from './page'
 
 // docs/speichern-und-abgleich.md, "Verlauf" and "Papierkorb".
 
@@ -30,7 +30,7 @@ async function history(page: Page) {
 }
 /** Keeps a state, and with it a version of every note that has changed. */
 async function keep(page: Page, name: string) {
-  await menu(page, 'vault-history')
+  if (!await page.locator('#info').isVisible()) await menu(page, 'vault-history')
   await page.locator('#info input').fill(name)
   await page.getByRole('button', { name: 'Festhalten' }).click()
   await expect(toast(page)).toContainText(`„${name}“ ist festgehalten.`)
@@ -57,7 +57,8 @@ test('the history says why there is a version, and the back button closes one wi
   const file = join(server.notes, 'Tee.md')
   await expect.poll(() => readFile(file, 'utf8')).toContain('zwei')
   await writeFile(file, 'eins\nzwei\ndrei')
-  await has(page, 'Tee', 'drei')
+  // The folder is read every two seconds, and a file has to stay the same for a while.
+  await expect.poll(() => text(page, 'Tee'), { timeout: 10_000 }).toContain('drei')
   await type(page, '\nvier')
   await keep(page, 'Stand')
   await closeAll(page)
@@ -160,12 +161,13 @@ test('a renaming is taken back from the history after the server has started aga
   const row = versions(page).filter({ hasText: 'Umbenannt' })
   await expect(row).toContainText('2 Links in 1 Notiz angepasst')
   await row.getByRole('button').click()
-  await expect(sure(page)).toContainText('heißt dann wieder „Tee“. 2 Links in 1 Notiz werden mit zurückgeändert.')
+  await expect(sure(page)).toContainText('heißt dann wieder „Tee“. Alle Links zu ihr werden mit zurückgeändert, auch später dazugekommene.')
   await page.locator('#sure-close').click()
   await expect(sure(page)).toBeHidden()
   await expect(page.locator('#title')).toContainText('Chai')
   await row.getByRole('button').click()
   await page.locator('#sure-ok').click()
+  await expect(toast(page)).toContainText('Die Notiz heißt wieder „Tee“. 2 Links in 1 Notiz angepasst.')
   await expect(page.locator('#title')).toContainText('Tee')
   await expect.poll(() => text(page, 'Liste')).toBe('[[Tee]] und noch einmal [[Tee]]')
   await expect(versions(page).filter({ hasText: 'Umbenannt' })).toContainText('rückgängig gemacht')
@@ -257,7 +259,7 @@ test('the vault is reset to a state, and that is undone', async ({ page, browser
   await saved(other)
   await page.getByRole('button', { name: 'Vault zurücksetzen' }).click()
   for (const part of ['2 Notizen bekommen ihren Text von damals', '1 gelöschte Notiz kommt zurück', '1 Notiz kommt in den Papierkorb', '1 Notiz heißt wieder wie damals',
-    'Bilder und andere Anhänge bleiben, wie sie sind.', 'später rückgängig machen']) await expect(sure(page)).toContainText(part)
+    'Bilder und andere Anhänge bleiben, wie sie sind.', 'später rückgängig machen', 'löscht Vault aber nach 30 Tagen endgültig']) await expect(sure(page)).toContainText(part)
   await page.locator('#sure-ok').click()
   await expect(toast(page)).toContainText('auf „Vorher“ zurückgesetzt')
   await expect(page.locator('dialog[open]')).toHaveCount(0)
@@ -317,7 +319,7 @@ test('a note removed for good comes back with what another device has not sent y
   await expect(page.locator('#info')).toContainText('bleiben 30 Tage hier')
   await expect(row).toContainText(`wird am ${until.toLocaleDateString('de', { dateStyle: 'medium' })} endgültig gelöscht`)
   await row.getByRole('button', { name: 'Endgültig löschen' }).click()
-  for (const part of ['„Tee“ lässt sich danach nicht wiederherstellen', 'Geräte ohne Verbindung', 'Backups und Sicherungskopien']) await expect(sure(page)).toContainText(part)
+  for (const part of ['„Tee“ lässt sich danach nicht wiederherstellen', 'festgehaltene Stände bringen sie nicht zurück', 'Anhänge bleiben im Ordner liegen', 'Geräte ohne Verbindung', 'Backups und Sicherungskopien']) await expect(sure(page)).toContainText(part)
   await page.locator('#sure-close').click()
   await expect(row).toBeVisible()
   await row.getByRole('button', { name: 'Endgültig löschen' }).click()
@@ -529,4 +531,348 @@ test('everything works with the keyboard', async ({ page, server }, info) => {
   await page.keyboard.press('Enter')
   await expect(page.locator('#info')).toContainText('Der Papierkorb ist leer.')
   await focused('Schließen')
+})
+
+/** Holds back what the server answers to these requests until the test lets it go. */
+async function late(page: Page, url: RegExp) {
+  let go = () => {}
+  const wait = new Promise<void>(ok => { go = ok })
+  let answered = 0
+  await page.route(url, async route => { await wait; await route.continue(); answered++ })
+  return async () => {
+    go()
+    await expect.poll(() => answered).toBeGreaterThan(0)
+    await page.waitForTimeout(300)
+  }
+}
+const written = (page: Page, name: string, what: string) => page.evaluate(([name, what]) => (window as any).vault.getNote(name).insert(0, what), [name, what])
+
+test('the second of two quick taps does not answer the question', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await type(page, 'Mehr')
+  await keep(page, 'Stand')
+  await closeAll(page)
+  await type(page, 'Noch mehr')
+  await openNote(page, 'Koffein')
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('Papierkorb')
+  /** The question comes up under the finger, however slow this computer is. */
+  const twice = (name: string) => page.evaluate(async name => {
+    const b = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(b => b.textContent!.startsWith(name))!
+    b.click()
+    const sure = document.querySelector<HTMLDialogElement>('#sure')!
+    while (!sure.open) await new Promise(ok => setTimeout(ok))
+    document.querySelector('#sure-ok')!.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }))
+    return sure.open
+  }, name)
+  await menu(page, 'trash-open')
+  expect(await twice('Papierkorb leeren')).toBe(true)
+  // A message from before does not lie on the question.
+  await expect(toast(page)).toBeHidden()
+  await page.locator('#sure-close').click()
+  await expect(sure(page)).toBeHidden()
+  await expect(page.locator('#info .row')).toHaveCount(1)
+  await closeAll(page)
+
+  await menu(page, 'vault-history')
+  await page.getByRole('button', { name: 'Vergleichen: Stand' }).click()
+  await expect(page.locator('#state')).toBeVisible()
+  for (const name of ['Vault zurücksetzen', 'Stand löschen']) {
+    expect(await twice(name)).toBe(true)
+    await page.locator('#sure-close').click()
+    await expect(sure(page)).toBeHidden()
+  }
+  // Whoever has read it can answer, with a finger as well as with the keyboard.
+  await page.getByRole('button', { name: 'Stand löschen' }).click()
+  await page.locator('#sure-ok').click()
+  await expect(page.locator('#info')).toContainText('Noch keiner.')
+})
+
+test('what a window says about its end comes late, and does not count for the next one', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await keep(page, 'Stand')
+  await page.getByRole('button', { name: 'Vergleichen: Stand' }).click()
+  await expect(page.locator('#state')).toBeVisible()
+  // All in one go, before the browser gets to say it.
+  await page.evaluate(() => {
+    const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click()
+    click('#state .actions button')
+    click('#sure-close')
+    click('#state .actions button')
+  })
+  await page.waitForTimeout(700)
+  await page.locator('#sure-ok').click()
+  await expect(page.locator('#info')).toContainText('Noch keiner.')
+  await keep(page, 'Noch einer')
+  await page.getByRole('button', { name: 'Vergleichen: Noch einer' }).click()
+  await expect(page.locator('#state')).toBeVisible()
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('#state-close')!.click()
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  })
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+  // Going back still leads to where it should.
+  await menu(page, 'vault-history')
+  await page.goBack()
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
+test('a state says what it cannot bring back', async ({ page, server }) => {
+  await write(server, 'Tee.md', 'eins')
+  await write(server, 'Weg.md', 'weg')
+  await server.start()
+  await openAt(page, server, 'Weg')
+  await keep(page, 'Stand')
+  await closeAll(page)
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('Papierkorb')
+  await menu(page, 'trash-open')
+  await page.getByRole('button', { name: 'Endgültig löschen' }).click()
+  await page.locator('#sure-ok').click()
+  await expect(toast(page)).toContainText('endgültig gelöscht')
+  await closeAll(page)
+  await menu(page, 'vault-history')
+  const state = page.locator('#state')
+  await page.getByRole('button', { name: 'Vergleichen: Stand' }).click()
+  await expect(state).toContainText('1 Notiz von damals lässt sich nicht zurückholen')
+  await expect(state).toContainText('Sonst hat sich seither nichts geändert.')
+  await page.locator('#state-close').click()
+
+  // What the window still shows is the same again by now.
+  await written(page, 'Tee', 'zwei ')
+  await saved(page)
+  await page.getByRole('button', { name: 'Vergleichen: Stand' }).click()
+  await expect(state).toContainText('Text geändert (1)')
+  await page.evaluate(() => (window as any).vault.getNote('Tee').delete(0, 5))
+  await saved(page)
+  await page.getByRole('button', { name: 'Vault zurücksetzen' }).click()
+  await expect(toast(page)).toContainText('Sonst ist alles schon wie in diesem Stand. 1 Notiz von damals lässt sich nicht zurückholen')
+  await expect(sure(page)).toBeHidden()
+})
+
+test('a note that is still loading is not compared with nothing', async ({ page, server }) => {
+  await server.start()
+  const line = await wire(page)
+  let held = true
+  // Only this one, or the list would not know what is in the notes.
+  line.fromServer = m => typeof m === 'string' || m[0] !== 17 || !held || !m.includes('Schlafdruck ist das')
+  await page.goto(server.url)
+  if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
+  await page.locator('#entries a', { hasText: 'Schlafdruck' }).click()
+  await expect(page.locator('#editor')).toHaveText('Wird geladen …')
+  await history(page)
+  await versions(page).last().click()
+  await expect(toast(page)).toContainText('Diese Notiz wird noch geladen.')
+  await expect(compare(page)).toBeHidden()
+  held = false
+  await line.cut()
+  await line.join()
+  await saved(page)
+  await versions(page).last().click()
+  await expect(page.locator('#compare-about')).toContainText('Kein Unterschied zwischen')
+})
+
+test('emptying the trash says how far it came without a connection, and goes on', async ({ page, server }) => {
+  const names = ['Eins', 'Zwei', 'Drei']
+  for (const name of names) await write(server, `${name}.md`, name)
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  for (const name of names) {
+    await openNote(page, name)
+    await page.locator('#delete').click()
+    await expect(toast(page)).toContainText(`„${name}“ ist im Papierkorb`)
+  }
+  await menu(page, 'trash-open')
+  const rows = page.locator('#info .row')
+  let purges = 0
+  line.fromPage = m => {
+    if (typeof m !== 'string' || JSON.parse(m).t !== 'purge' || ++purges !== 2) return true
+    line.connected = false
+    void line.socket!.close()
+    return false
+  }
+  const all = page.getByRole('button', { name: 'Papierkorb leeren' })
+  await all.click()
+  await page.locator('#sure-ok').click()
+  await expect(toast(page)).toContainText('1 von 3 Notizen gelöscht, dann ist die Verbindung abgebrochen.')
+  await expect(rows).toHaveCount(2)
+  await expect(all).toBeEnabled()
+  // Drawn anew as soon as there is a connection again.
+  await rows.first().evaluate(e => { e.id = 'old' })
+  await line.join()
+  await expect(page.locator('#old')).toHaveCount(0)
+  await expect(rows).toHaveCount(2)
+  await all.click()
+  await expect(sure(page)).toContainText('2 Notizen werden endgültig gelöscht')
+  await page.locator('#sure-ok').click()
+  await expect(toast(page)).toContainText('Der Papierkorb ist leer.')
+  await expect(rows).toHaveCount(0)
+})
+
+test('an answer that comes late does not replace what was opened since', async ({ page, server }) => {
+  await server.start()
+  await openAt(page, server)
+  await type(page, 'Mehr')
+  await keep(page, 'Eins')
+  await closeAll(page)
+  await type(page, 'Noch mehr')
+  await keep(page, 'Zwei')
+  await closeAll(page)
+  const title = page.locator('#info-title')
+  const answer = await late(page, /\/trash$/)
+  if (!await page.locator('#list').isVisible()) await page.locator('#menu').click()
+  await page.locator('#trash-open').click()
+  await menu(page, 'vault-history')
+  await expect(title).toHaveText('Verlauf des Vaults')
+  await answer()
+  await expect(title).toHaveText('Verlauf des Vaults')
+
+  // Two states, one after the other. The first one takes longer.
+  const first = Number(/marks\/(\d+)/.exec((await Promise.all([
+    page.waitForRequest(/\/changes$/), page.getByRole('button', { name: 'Vergleichen: Eins' }).click()
+  ]))[0].url())![1])
+  await expect(page.locator('#state-title')).toHaveText('Eins')
+  await page.locator('#state-close').click()
+  const changes = await late(page, new RegExp(`marks/${first}/changes$`))
+  await page.getByRole('button', { name: 'Vergleichen: Eins' }).click()
+  await page.getByRole('button', { name: 'Vergleichen: Zwei' }).click()
+  await expect(page.locator('#state-title')).toHaveText('Zwei')
+  await changes()
+  await expect(page.locator('#state-title')).toHaveText('Zwei')
+  await closeAll(page)
+
+  // The same with two versions.
+  await history(page)
+  await versions(page).last().click()
+  await expect(compare(page)).toBeVisible()
+  const oldest = await page.locator('#compare-title').textContent()
+  await page.locator('#compare-close').click()
+  await expect(compare(page)).toBeHidden()
+  const ids = await page.evaluate(async () => {
+    const [vault, id] = location.hash.slice(1).split(/[/:]/)
+    return (await (await fetch(`/api/v1/vaults/${vault}/docs/${id}/revisions`)).json()).map((v: any) => v.id) as number[]
+  })
+  const version = await late(page, new RegExp(`/revisions/${ids.at(-1)}$`))
+  await versions(page).last().click()
+  await versions(page).first().click()
+  await expect(compare(page)).toBeVisible()
+  await expect(page.locator('#compare-title')).not.toHaveText(oldest!)
+  const shown = await page.locator('#compare-title').textContent()
+  await version()
+  await expect(page.locator('#compare-title')).toHaveText(shown!)
+})
+
+test('taking a reset back asks first if somebody has gone on writing', async ({ page, browser, server }) => {
+  await write(server, 'Tee.md', 'eins')
+  await server.start()
+  await openAt(page, server, 'Tee')
+  const other = await device(browser, server, 'Koffein')
+  await keep(page, 'Vorher')
+  await closeAll(page)
+  await type(page, ' zwei')
+  const reset = async () => {
+    await menu(page, 'vault-history')
+    await page.getByRole('button', { name: 'Vergleichen: Vorher' }).click()
+    await page.getByRole('button', { name: 'Vault zurücksetzen' }).click()
+    await page.locator('#sure-ok').click()
+    await expect(toast(page).getByText('Rückgängig')).toBeVisible()
+    await expect(toast(page)).toContainText('auf „Vorher“ zurückgesetzt')
+    await expect.poll(() => text(page, 'Tee')).toBe('eins')
+  }
+  await reset()
+  await type(other, 'Von jemand anderem')
+  await saved(other)
+  await toast(page).getByText('Rückgängig').click()
+  await expect(sure(page)).toContainText('2 Notizen bekommen ihren Text von damals')
+  await page.locator('#sure-close').click()
+  await expect(sure(page)).toBeHidden()
+  await has(other, 'Koffein', 'Von jemand anderem')
+  await expect.poll(() => text(page, 'Tee')).toBe('eins')
+
+  // Also if it was written here, a moment ago.
+  await type(page, ' drei')
+  await reset()
+  await page.evaluate(() => {
+    (window as any).vault.getNote('Tee').insert(0, 'Eben ')
+    document.querySelector<HTMLElement>('#toast button')!.click()
+  })
+  // Both notes have changed since the state that would come back.
+  await expect(sure(page)).toContainText('Notizen bekommen ihren Text von damals')
+  expect(await text(page, 'Tee')).toBe('Eben eins')
+})
+
+test('a comparison with now says that now has changed', async ({ page, browser, server }) => {
+  await write(server, 'Tee.md', 'eins')
+  await server.start()
+  await openAt(page, server, 'Tee')
+  const other = await device(browser, server, 'Tee')
+  await keep(page, 'Stand')
+  await closeAll(page)
+  await type(page, ' zwei')
+  await saved(page)
+  await history(page)
+  await versions(page).last().click()
+  const stale = page.locator('#compare-stale')
+  await expect(lines(page, 'new').locator('ins')).toHaveText(' zwei')
+  await expect(stale).toBeHidden()
+  const back = page.getByRole('button', { name: 'Diese Fassung wiederherstellen' })
+  await expect(back).toBeVisible()
+  await has(other, 'Tee', 'zwei')
+  await type(other, ' drei')
+  await expect(stale).toContainText('Der Text hat sich inzwischen geändert.')
+  // Nothing moves by itself.
+  await expect(lines(page, 'new').locator('ins')).toHaveText(' zwei')
+  await stale.getByRole('button', { name: 'Neu vergleichen' }).click()
+  await expect(lines(page, 'new').locator('ins')).toHaveText('eins zwei drei')
+  await expect(stale).toBeHidden()
+  // Now it is as it was then, and there is nothing to bring back.
+  await other.evaluate(() => { const t = (window as any).vault.getNote('Tee'); t.delete(4, t.length - 4) })
+  await expect(back).toBeHidden()
+  await other.locator('#delete').click()
+  await expect(stale).toContainText('Diese Notiz ist inzwischen gelöscht.')
+  await expect(stale.getByRole('button')).toBeHidden()
+  await closeAll(page)
+})
+
+test('versions of the same minute can be told apart, and links from before say so', async ({ page, server }) => {
+  await write(server, 'Tee.md', 'eins')
+  await server.start()
+  await openAt(page, server, 'Tee')
+  const at = new Date(2026, 0, 5, 9, 30, 10, 100).getTime()
+  await page.route(/\/revisions$/, async route => {
+    const list = await (await route.fetch()).json()
+    const like = (kind: string, at: number) => ({ ...list[0], kind, at, step: null })
+    await route.fulfill({ json: [like('links', at + 9_000), like('links_before', at + 200), like('edit', at), like('edit', at - 3_600_000)] })
+  })
+  await history(page)
+  await expect(versions(page)).toHaveText([/Links angepasst/, /Vor dem Anpassen von Links/, /Geschrieben/, /Geschrieben/])
+  await versions(page).nth(1).click()
+  const title = page.locator('#compare-title')
+  await expect(title).toHaveText(/09:30:10 \(Vor dem Anpassen von Links\)$/)
+  await page.locator('#compare-close').click()
+  await versions(page).first().click()
+  await expect(title).toHaveText(/09:30:19$/)
+  await page.locator('#compare-close').click()
+  await versions(page).last().click()
+  await expect(title).toHaveText(/08:30$/)
+})
+
+test('a reset whose answer got lost is shown as done', async ({ page, server }) => {
+  await write(server, 'Tee.md', 'eins')
+  await server.start()
+  await openAt(page, server, 'Tee')
+  await keep(page, 'Stand')
+  await closeAll(page)
+  await type(page, ' zwei')
+  await menu(page, 'vault-history')
+  await page.getByRole('button', { name: 'Vergleichen: Stand' }).click()
+  await expect(page.locator('#state')).toContainText('Text geändert (1)')
+  await page.route(/\/reset$/, async route => { await route.fetch(); await route.abort() })
+  await page.getByRole('button', { name: 'Vault zurücksetzen' }).click()
+  await page.locator('#sure-ok').click()
+  await expect(page.locator('#state')).toContainText('Seither hat sich nichts geändert.')
+  expect(await text(page, 'Tee')).toBe('eins')
 })

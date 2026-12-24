@@ -1,10 +1,17 @@
 import { compareTexts, Line, Part } from './diff'
+import { Note, notes, onNames, onText, textNow } from './sync'
 import { $, button, count, date, drop, el, fill, storage } from './ui'
-import type { Written } from './writers'
+import { textAndWriters, Written } from './writers'
 
 // The window that shows what is different between two texts of a note, or one of them as it is.
 
-export interface Side { name: string; text: string; writers?: () => Promise<Written[] | undefined> }
+export interface Side {
+  name: string
+  text: string
+  writers?: () => Promise<Written[] | undefined>
+  /** The text of now, which goes on changing. */
+  note?: string
+}
 interface Pair {
   older: Side
   newer: Side
@@ -19,6 +26,7 @@ interface Pair {
 }
 
 export const NOW = 'jetzt'
+export const nowOf = (note: Note): Side => ({ name: NOW, note: note.id, ...textAndWriters(note) })
 
 const dialog = $<HTMLDialogElement>('compare')
 const body = $('compare-body')
@@ -32,16 +40,44 @@ let pair: Pair | undefined
 let turn = 0
 
 const chosenView = (): View => storage(() => localStorage.getItem('compare')) === 'beside' ? 'beside' : 'under'
-export function openCompare(title: string, tools: HTMLElement[], first: Omit<Pair, 'parts' | 'written'>) {
+/** `changed`: called when any note has another text or is gone. */
+export function openCompare(title: string, tools: HTMLElement[], first: Omit<Pair, 'parts' | 'written'>, changed = () => {}) {
   view = chosenView()
+  onChange = changed
   $('compare-tools').replaceChildren(...tools)
   showPair(first)
   fill(dialog, title, ...body.childNodes)
   dialog.scrollTop = 0
 }
-export function showPair(now: Omit<Pair, 'parts' | 'written'>) {
-  pair = now
+export function showPair({ older, newer, chosen, hint, same }: Omit<Pair, 'parts' | 'written'>) {
+  pair = { older, newer, chosen, hint, same }
+  look()
   void draw()
+}
+
+// Whoever reads does not want everything to move, so the window only says that it is not up to date any more.
+const stale = $('compare-stale')
+let onChange = () => {}
+let looking = 0
+function look() {
+  const id = pair?.newer.note
+  const note = notes.get(id ?? '')
+  // It has just come back and is still on its way.
+  if (note && !note.loaded) return
+  stale.hidden = !id || note !== undefined && textNow(note) === pair!.newer.text
+  stale.querySelector('button')!.hidden = !note
+  stale.querySelector('span')!.textContent = stale.hidden ? '' : note ? 'Der Text hat sich inzwischen geändert.' : 'Diese Notiz ist inzwischen gelöscht.'
+}
+const soon = () => { if (pair) looking ||= window.setTimeout(() => { looking = 0; if (pair) { look(); onChange() } }, 300) }
+onText.add(soon)
+onNames.add(soon)
+stale.querySelector('button')!.onclick = () => {
+  const note = notes.get(pair?.newer.note ?? '')
+  if (!pair || !note) return
+  const newer = nowOf(note)
+  showPair({ ...pair, newer, chosen: pair.chosen === pair.newer ? newer : pair.chosen })
+  // The button is gone, and with it the place of the keyboard.
+  $('compare-close').focus({ preventScroll: true })
 }
 
 async function draw() {

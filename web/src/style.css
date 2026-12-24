@@ -195,6 +195,8 @@ dialog button.fold { display: block; width: 100%; min-height: 2.2rem; margin: .3
 @media (max-width: 600px) { .row.wide { flex-direction: column; align-items: stretch; } }
 
 #sure-body { white-space: pre-line; }
+#sure-ok { transition: opacity .2s; }
+#sure-ok[aria-disabled] { opacity: .5; }
 :is(#info-body, #state-body, #sure-body) > p { margin-block: .5rem; }
 
 /* Two texts compared. A sign and a line say what the colour says. */
@@ -205,6 +207,8 @@ dialog button.fold { display: block; width: 100%; min-height: 2.2rem; margin: .3
 .compare-view { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; align-items: center; padding-top: .75rem; }
 .compare-view [aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 #compare-about { margin: .75rem 0 .25rem; }
+#compare-stale { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; margin: .75rem 0 0; }
+#compare-stale[hidden] { display: none; }
 .legend { display: flex; flex-wrap: wrap; gap: .25rem .75rem; margin: 0 0 .5rem; }
 .legend span { padding: 0 .5rem; border-radius: 4px; color: light-dark(#1d2126, #e4e7ea); }
 .legend .old, .line.old { background: var(--old); }

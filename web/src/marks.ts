@@ -1,16 +1,16 @@
-import { NOW, openCompare } from './compare'
-import { nowOf, relinked, renamed, Renaming, textOfVersion, undoButton } from './history'
+import { NOW, nowOf, openCompare } from './compare'
+import { relinked, renamed, Renaming, textOfVersion, undoButton } from './history'
 import { baseName, stem } from './notes'
-import { change, get } from './server'
+import { change, get, sent, whenBack } from './server'
 import { notes } from './sync'
-import { $, askName, button, count, date, drop, el, fill, info, online, showInfo, sure, toast, uncover } from './ui'
+import { $, askName, button, chosen, count, date, drop, el, explain, fill, info, online, same, showInfo, sure, toast, uncover } from './ui'
 
 // Named states of the whole vault: docs/speichern-und-abgleich.md, "Stände".
 
 interface Mark { id: number; name: string; at: number; auto: boolean; notes: number; missing: number }
 /** The version with the text of that state. Without a number it was empty. */
 interface Then { id: string; path: string; rev: number | null }
-interface Changes { changed: Then[]; back: Then[]; trash: { id: string; path: string }[]; renamed: { id: string; from: string; to: string }[]; missing: number }
+interface Changes { changed: Then[]; back: Then[]; trash: { id: string; path: string }[]; renamed: { id: string; from: string; to: string }[]; missing: number; seq: number }
 type Step = Omit<Renaming, 'kind' | 'step'> & { id: number; kind: 'rename' | 'undo' | 'reset'; mark?: number; doc?: string }
 
 const dialog = $<HTMLDialogElement>('state')
@@ -19,11 +19,10 @@ $('state-close').onclick = () => drop(dialog)
 /** Steps that are drawn in one go. */
 const AT_ONCE = 10
 
-/** `again`: only if the window was not closed in the meantime. */
-async function show(again = false) {
+async function show(still = chosen(info)) {
   const marks: Mark[] | undefined = await (await get('marks'))?.json()
   const steps: Step[] | undefined = marks && await (await get('steps'))?.json()
-  if (!marks || !steps || again && !info.open) return
+  if (!marks || !steps || !still()) return
   const input = el('input', '')
   Object.assign(input, { required: true, maxLength: 100, autocomplete: 'off', placeholder: 'zum Beispiel: Vor dem Aufräumen' })
   const keep = el('button', 'main', 'Festhalten')
@@ -33,10 +32,11 @@ async function show(again = false) {
     const name = input.value.trim()
     if (keep.disabled || !name) return
     keep.disabled = true
+    const still = same(info)
     const made = await change('marks', { name })
     keep.disabled = false
     if (!made) return
-    await show(true)
+    await show(still)
     toast(`„${name}“ ist festgehalten.`)
   }
   const list = (from: number): HTMLElement[] => {
@@ -47,7 +47,7 @@ async function show(again = false) {
     return [...rows, more]
   }
   showInfo('Verlauf des Vaults',
-    el('p', 'muted', 'Ein Stand hält alle Notizen fest, wie sie gerade sind. Später kannst du damit vergleichen oder den ganzen Vault darauf zurücksetzen. Bilder und andere Anhänge gehören nicht dazu.'),
+    el('p', 'muted', 'Ein Stand hält alle Notizen fest, wie sie gerade sind. Später kannst du damit vergleichen oder den ganzen Vault darauf zurücksetzen. Nur was inzwischen endgültig gelöscht ist, kommt nicht zurück. Bilder und andere Anhänge gehören nicht dazu.'),
     form,
     el('h2', '', 'Festgehaltene Stände'),
     ...marks.length ? marks.map(m => {
@@ -67,7 +67,7 @@ function stepRow(s: Step, marks: Mark[]): HTMLElement {
   const row = (title: string, more: string, action: HTMLElement) => el('div', 'row', el('span', '', el('span', '', title), el('span', 'muted', [date(s.at), more].filter(Boolean).join(' · '))), action)
   if (s.kind !== 'reset') {
     const r = { ...s, kind: s.kind, step: s.id }
-    return row(renamed(r), relinked(r), undoButton(notes.get(s.doc ?? ''), r, () => show(true)))
+    return row(renamed(r), relinked(r), undoButton(notes.get(s.doc ?? ''), r, show))
   }
   const before = marks.find(m => m.id === s.mark)
   return row(`Zurückgesetzt auf „${s.to}“`, count(s.notes, 'Notiz', 'Notizen'),
@@ -76,12 +76,12 @@ function stepRow(s: Step, marks: Mark[]): HTMLElement {
 
 // --- One state
 
-const changesOf = async (m: Mark): Promise<Changes | undefined> => (await get(`marks/${m.id}/changes`))?.json()
+const changesOf = async (mark: number): Promise<Changes | undefined> => (await get(`marks/${mark}/changes`))?.json()
 
 async function open(mark: Mark) {
-  const now = await changesOf(mark)
-  // Closed while waiting.
-  if (!now || !info.open) return
+  const still = chosen(info)
+  const now = await changesOf(mark.id)
+  if (!now || !still()) return
   const section = (title: string, what: string, rows: HTMLElement[]) => rows.length ? [el('h2', '', `${title} (${rows.length})`), el('p', 'muted', what), el('div', 'versions', ...rows)] : []
   const entry = (path: string, onclick: () => void) => {
     const b = button(stem(path), onclick)
@@ -95,25 +95,27 @@ async function open(mark: Mark) {
     ...section('Seither umbenannt', 'Beim Zurücksetzen heißen sie wieder wie damals.', now.renamed.map(n => el('div', 'row', `„${stem(n.to)}“ → „${stem(n.from)}“`)))
   ]
   const rename = button('Umbenennen', async () => {
+    const [still, here] = [same(info), same(dialog)]
     if (!online()) return
     const name = await askName('Stand umbenennen', 'Umbenennen', mark.name, undefined, 'Höchstens 100 Zeichen.')
     if (!name || name === mark.name || !await change(`marks/${mark.id}`, { name })) return
-    drop(dialog)
-    await show(true)
+    if (here()) drop(dialog)
+    await show(still)
   })
   const remove = button('Stand löschen', async () => {
+    const [still, here] = [same(info), same(dialog)]
     if (!online() || !await sure('Stand löschen?', 'Stand löschen', `Auf „${mark.name}“ kannst du den Vault danach nicht mehr zurücksetzen.`, 'Die Notizen und ihr Verlauf bleiben, wie sie sind.')) return
     if (!await change(`marks/${mark.id}`, undefined, 'DELETE')) return
-    drop(dialog)
-    await show(true)
+    if (here()) drop(dialog)
+    await show(still)
   })
   const back = button('Vault zurücksetzen …', () => reset(mark))
   back.className = 'main'
   back.hidden = !sections.length
   fill(dialog, mark.name,
     el('p', 'muted', about(mark)),
-    el('p', '', sections.length ? 'Das hat sich seither geändert:' : 'Seither hat sich nichts geändert.'),
     ...lost(now.missing),
+    el('p', '', sections.length ? 'Das hat sich seither geändert:' : now.missing ? 'Sonst hat sich seither nichts geändert.' : 'Seither hat sich nichts geändert.'),
     ...sections,
     el('div', 'actions end', remove, rename, back))
   dialog.scrollTop = 0
@@ -122,10 +124,11 @@ const lost = (n: number) => n ? [el('p', '', `${count(n, 'Notiz', 'Notizen')} vo
 
 /** Shows one note: as it was in that state, and as it is now. */
 async function compare(mark: Mark, { id, path, rev }: Partial<Then> & { id: string; path: string }) {
+  const still = chosen(dialog)
   const note = notes.get(id)
   if (note && !note.loaded) return toast('Diese Notiz wird noch geladen.')
   const text = rev ? await textOfVersion(rev) : ''
-  if (text === undefined || !dialog.open) return
+  if (text === undefined || !still()) return
   const older = { name: `„${mark.name}“`, text }
   const newer = note ? nowOf(note) : { name: NOW, text: '' }
   openCompare(baseName(path), [], { older, newer, chosen: rev === undefined ? newer : older,
@@ -133,8 +136,9 @@ async function compare(mark: Mark, { id, path, rev }: Partial<Then> & { id: stri
 }
 
 async function reset(mark: Mark) {
+  const [inState, inList, still, listed] = [dialog.open, info.open, same(dialog), same(info)]
   // What the window shows may be from a while ago.
-  const now = await changesOf(mark)
+  const now = await changesOf(mark.id)
   if (!now) return
   const n = (list: unknown[], one: string, many: string) => list.length ? [`• ${count(list.length, one, many)}.`] : []
   const what = [
@@ -143,14 +147,32 @@ async function reset(mark: Mark) {
     ...n(now.trash, 'Notiz kommt in den Papierkorb, weil es sie damals noch nicht gab', 'Notizen kommen in den Papierkorb, weil es sie damals noch nicht gab'),
     ...n(now.renamed, 'Notiz heißt wieder wie damals', 'Notizen heißen wieder wie damals')
   ]
-  if (!what.length) return toast('Dieser Stand ist genau der von jetzt.')
+  if (!what.length) return toast(now.missing ? `Sonst ist alles schon wie in diesem Stand. ${lost(now.missing)[0].textContent}` : 'Dieser Stand ist genau der von jetzt.')
   if (!await sure(`Auf „${mark.name}“ zurücksetzen?`, 'Zurücksetzen', what.join('\n'), ...lost(now.missing).map(p => p.textContent!),
     'Bilder und andere Anhänge bleiben, wie sie sind.',
-    'Der Stand von jetzt wird vorher festgehalten. Du kannst das Zurücksetzen also später rückgängig machen.')) return
+    'Der Stand von jetzt wird vorher festgehalten. Du kannst das Zurücksetzen also später rückgängig machen.',
+    ...now.trash.length ? ['Was dabei in den Papierkorb kommt, löscht Vault aber nach 30 Tagen endgültig. Danach lässt es sich auch so nicht mehr zurückholen.'] : [])) return
   const done = await change(`marks/${mark.id}/reset`)
-  if (!done) return
+  if (!done) {
+    // Perhaps only the answer got lost. Then the window shows it.
+    if (inState) { if (await whenBack(still)) await open(mark) } else if (inList && await whenBack(listed)) await show(listed)
+    return
+  }
   await uncover(0)
-  toast(`Der Vault ist auf „${mark.name}“ zurückgesetzt.`, 'Rückgängig', async () => {
-    if (await change(`marks/${done.mark}/reset`)) toast('Der Vault ist wieder wie vor dem Zurücksetzen.')
-  })
+  toast(`Der Vault ist auf „${mark.name}“ zurückgesetzt.`, 'Rückgängig', () => undo(done))
+}
+
+/** Takes a reset back that was done a moment ago. */
+async function undo({ mark, seq }: { mark: number; seq: number }) {
+  // Also what somebody has just written here.
+  if (!online() || !await sent()) return
+  const now = await changesOf(mark)
+  if (!now) return
+  if (now.seq !== seq) {
+    // Somebody has gone on writing, and that would be gone as well.
+    const all: Mark[] | undefined = await (await get('marks'))?.json()
+    const before = all?.find(m => m.id === mark)
+    return before ? reset(before) : all && explain('unknown')
+  }
+  if (await change(`marks/${mark}/reset`)) toast('Der Vault ist wieder wie vor dem Zurücksetzen.')
 }

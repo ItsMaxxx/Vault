@@ -99,8 +99,24 @@ export function lift(dialog: HTMLDialogElement) {
   dialog.show()
   block()
 }
+/** Each stands for one content of a window, or for the window being closed. */
+const contents = new Map<HTMLDialogElement, object>()
+/** For whoever has to wait for the server before it fills or refreshes a window. Says afterwards whether that still shows the same. */
+export function same(dialog: HTMLDialogElement): () => boolean {
+  const content = contents.get(dialog)
+  return () => contents.get(dialog) === content
+}
+const choices = new Map<HTMLDialogElement, object>()
+/** The same for opening something, in this window or from it: only what was chosen last counts. */
+export function chosen(dialog: HTMLDialogElement): () => boolean {
+  const [still, choice] = [same(dialog), {}]
+  choices.set(dialog, choice)
+  return () => still() && choices.get(dialog) === choice
+}
+
 /** Frees what lies below at once: the event comes later, and until then nobody could type there. */
 export function drop(dialog: HTMLDialogElement) {
+  contents.set(dialog, {})
   block(dialog)
   dialog.close()
 }
@@ -124,7 +140,10 @@ for (const dialog of dialogs) {
   })
 }
 addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && layers.at(-1)?.dialog) uncover(layers.length - 1)
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !layers.at(-1)?.dialog) return
+  // The last one may be closed already, and only its event is still to come.
+  const top = layers.findLastIndex(l => l.dialog?.open)
+  if (top >= 0) uncover(top)
 })
 
 export const info = $<HTMLDialogElement>('info')
@@ -134,6 +153,7 @@ export function fill(dialog: HTMLDialogElement, title: string, ...body: (string 
   const lost = content.contains(document.activeElement)
   $(`${dialog.id}-title`).textContent = title
   content.replaceChildren(...body)
+  contents.set(dialog, {})
   if (!dialog.open) openDialog(dialog)
   // The button that was just pressed is gone, and with it the place of the keyboard.
   else if (lost) dialog.querySelector('button')!.focus({ preventScroll: true })
@@ -144,12 +164,27 @@ $('info-close').onclick = () => drop(info)
 /** Asks before something that many notes feel or that nobody can take back. */
 export function sure(title: string, ok: string, ...text: string[]): Promise<boolean> {
   const dialog = $<HTMLDialogElement>('sure')
-  $('sure-ok').textContent = ok
+  sureOk.textContent = ok
+  sureOk.ariaDisabled = 'true'
+  clearTimeout(sureTimer)
+  sureTimer = window.setTimeout(() => { sureOk.ariaDisabled = null }, 600)
+  // A message from before would cover the question, and its button belongs to something else.
+  $('toast').hidden = true
+  // The event of the last question may still be to come, and it must not answer this one.
+  answered()
   dialog.returnValue = ''
   fill(dialog, title, ...text.map(t => el('p', '', t)))
-  return new Promise(resolve => { dialog.onclose = () => resolve(dialog.returnValue === 'ok') })
+  return new Promise(resolve => {
+    answered = () => resolve(dialog.returnValue === 'ok')
+    dialog.onclose = () => { if (!dialog.open) answered() }
+  })
 }
+let answered = () => {}
 $('sure-close').onclick = () => drop($<HTMLDialogElement>('sure'))
+const sureOk = $('sure-ok')
+let sureTimer = 0
+/** The second of two quick taps lands on this button, nobody has read the question by then. A key cannot: it is on the other button. */
+sureOk.onclick = e => { if (sureOk.ariaDisabled && e.detail) e.preventDefault() }
 
 /** Asks for a name, usually of a note. Empty if somebody changed their mind. `problem` says what is wrong with a name, then the window stays. */
 export function askName(title: string, ok: string, value: string, problem?: (name: string) => string | undefined,
@@ -173,7 +208,7 @@ export function askName(title: string, ok: string, value: string, problem?: (nam
     if (why) e.preventDefault()
   }
   return new Promise(resolve => {
-    dialog.onclose = () => resolve(dialog.returnValue && name())
+    dialog.onclose = () => { if (!dialog.open) resolve(dialog.returnValue && name()) }
   })
 }
 $('name-close').onclick = () => drop($<HTMLDialogElement>('name'))
