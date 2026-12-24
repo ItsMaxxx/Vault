@@ -13,7 +13,7 @@ use file_id::{FileId, get_file_id};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_md::file::{NotANote, TextFile};
-use vault_md::path::{is_hidden, is_note, path_key, split_note};
+use vault_md::path::{free_path, is_hidden, is_note, path_key, split_note};
 
 /// SHA-256 of a file's bytes.
 pub type Hash = [u8; 32];
@@ -219,6 +219,8 @@ enum Place {
     Free,
     /// The next rounds will sort it out.
     Wait,
+    /// Several notes want each other's path, and this one has to begin.
+    Circle,
     Occupied,
 }
 
@@ -844,17 +846,12 @@ impl Folder {
                 Place::Free => {}
                 Place::Wait => return Ok(()),
                 Place::Occupied => return self.store.occupied(doc.id),
+                Place::Circle => return self.step_aside(doc, docs),
             }
             if let Some(disk) = &mut disk {
-                let old = self.root.join(&disk.path);
-                if !old.try_exists()? {
+                if !self.move_file(doc.id, &disk.path, &doc.path)? {
                     return Ok(());
                 }
-                fs::rename(&old, &target)?;
-                step();
-                sync_parent(&old)?;
-                sync_parent(&target)?;
-                self.store.file_at(doc.id, &doc.path)?;
                 disk.path = doc.path.clone();
             }
         }
@@ -898,6 +895,28 @@ impl Folder {
         self.store.end_write(doc.id)
     }
 
+    /// Returns whether it was there. The new place has to be free.
+    fn move_file(&self, id: Uuid, from: &str, to: &str) -> Result<bool> {
+        let (old, new) = (self.root.join(from), self.root.join(to));
+        if !old.try_exists()? {
+            return Ok(false);
+        }
+        fs::rename(&old, &new)?;
+        step();
+        sync_parent(&old)?;
+        sync_parent(&new)?;
+        self.store.file_at(id, to)?;
+        Ok(true)
+    }
+
+    /// Only the file gets another name for a round or two, until its own place is free. The note keeps its path.
+    fn step_aside(&self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<()> {
+        let Some(disk) = &doc.disk else { return Ok(()) };
+        let wanted: HashSet<String> = docs.iter().map(|d| path_key(&d.path)).collect();
+        let taken = |path: &str| wanted.contains(&path_key(path)) || exists(&self.root.join(path)).unwrap_or(true);
+        self.move_file(doc.id, &disk.path, &free_path(&disk.path, taken)).map(drop)
+    }
+
     /// Whether nobody else has been at a note's path since we last looked.
     fn untouched(&self, path: &str, disk: Option<&OnDisk>) -> io::Result<bool> {
         disk.map_or_else(|| Ok(!exists(&self.root.join(path))?), |disk| self.intact(disk))
@@ -915,10 +934,14 @@ impl Folder {
     /// Whether a note's file can be put at the note's path.
     fn place(&self, doc: &FolderDoc, docs: &[FolderDoc]) -> Result<Place> {
         let target = self.root.join(&doc.path);
-        if !exists(&target)? {
-            return Ok(Place::Free);
-        }
         let key = path_key(&doc.path);
+        if !exists(&target)? {
+            // If the database still has the file of another note there, we were stopped right after moving that. The next rounds find it.
+            // `docs` is from the beginning of the round, before others were moved.
+            let there =
+                |docs: &[FolderDoc]| docs.iter().any(|d| d.id != doc.id && d.disk.as_ref().is_some_and(|d| path_key(&d.path) == key));
+            return Ok(if there(docs) && there(&self.store.docs()?) { Place::Wait } else { Place::Free });
+        }
         // It exists but is not listed with this spelling: the file system ignores case, and this is the note's own file.
         if doc.disk.as_ref().is_some_and(|d| path_key(&d.path) == key) && !self.is_listed(&doc.path)? {
             return Ok(Place::Free);
@@ -931,11 +954,15 @@ impl Folder {
             docs.iter().find(|d| d.disk.as_ref().is_some_and(|d| path_key(&d.path) == key))
         };
         if let Some(mut other) = owner(&doc.path) {
-            // The other note is about to leave. If all wait for each other in a circle, one of them gives way.
+            // Its own file is spelled differently, and somebody else's lies in its place.
+            if other.id == doc.id {
+                return Ok(Place::Occupied);
+            }
+            // The other note is about to leave. If all wait for each other in a circle, the file of one of them gives way.
             let mut first = doc.id;
             for _ in docs {
                 if other.id == doc.id {
-                    return Ok(if first == doc.id { Place::Occupied } else { Place::Wait });
+                    return Ok(if first == doc.id { Place::Circle } else { Place::Wait });
                 }
                 first = first.min(other.id);
                 match owner(&other.path) {

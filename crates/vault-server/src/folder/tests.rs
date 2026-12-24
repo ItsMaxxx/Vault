@@ -1063,7 +1063,31 @@ fn notes_that_trade_names() {
     w.db().rename(b, "b.md");
     w.db().rename(a, "c.md");
     w.pass(4);
-    w.expect(&[("b.md", "B\n"), ("c 2.md", "A\n"), ("d.md", "C\n")]);
+    w.expect(&[("b.md", "B\n"), ("c.md", "A\n"), ("d.md", "C\n")]);
+}
+
+/// Resetting a vault can bring all of them back to where they were before. Every note gets exactly its own path, whatever happens meanwhile.
+#[test]
+fn a_crash_while_notes_trade_names_in_a_circle() {
+    for steps in 1.. {
+        let mut w = World::new(&[("a.md", "A\n"), ("b.md", "B\n"), ("Unter/c.md", "C\n")]);
+        let ids = [w.id("a.md"), w.id("b.md"), w.id("Unter/c.md")];
+        for (id, path) in ids.iter().zip(["x.md", "a.md", "b.md"]) {
+            w.db().rename(*id, path);
+        }
+        w.db().rename(ids[0], "Unter/c.md");
+        crash_after(steps);
+        let done = survives(|| w.pass(4));
+        HOOK.set(None);
+        w.start();
+        w.pass(5);
+        w.expect(&[("Unter/c.md", "A\n"), ("a.md", "B\n"), ("b.md", "C\n")]);
+        assert_eq!([w.id("Unter/c.md"), w.id("a.md"), w.id("b.md")], ids);
+        if done {
+            assert!(steps > 6);
+            break;
+        }
+    }
 }
 
 #[test]
