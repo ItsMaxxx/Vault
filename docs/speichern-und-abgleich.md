@@ -13,7 +13,8 @@ Festlegung für den Server, den Markdown-Ordner und die Website. Gilt, bis hier 
 ## Ordneraufteilung
 
 ```
-crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds. Ohne Ein-/Ausgabe.
+crates/vault-md/       Notizen lesen: Datei <-> Text, Pfade, Links und Embeds, Suche. Ohne Ein-/Ausgabe.
+crates/vault-facts/    führt server/facts.js der Website aus und sagt, welche Links, Tags und Eigenschaften eine Notiz hat
 crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenführen
                        store.rs   Datenbank eines Vaults und alle Regeln; läuft in genau einem Thread
                        store/authorship.rs  wer was geschrieben hat
@@ -31,10 +32,14 @@ web/                   Website; darin src/
                        markdown.ts   Grammatik: Markdown mit den Zusätzen von Obsidian
                        preview.ts    zeigt Links, Tabellen, Checkboxen und Formeln statt ihres Textes
                        index.ts      Text, Links und Tags aller Notizen, für alles, was darin sucht
+                       facts.ts      was in einer Notiz steht: Links, Tags, weitere Namen, Eigenschaften;
+                                     server-facts.ts dasselbe für den Server
                        tags.ts       was ein Tag ist, auch im Kopfbereich
                        fold.ts       Vergleich ohne Groß/Klein und Akzente
+                       match.ts      welche Notiz zu einer Suche passt, nach denselben Regeln wie vault-md
                        search.ts     Suche in Texten und Namen, finder.ts die Liste neben der Notiz,
                                      quick.ts der Schnellöffner, reveal.ts zeigt eine Fundstelle
+                       paths.ts      was der Pfad einer Notiz sagt
                        names.ts      welche Notiz jemand meint, und der kürzeste Link zu ihr
                        suggest.ts    Vorschläge nach `[[`, `#` und `/`
                        format.ts     Formatieren, Listen, Tab; bar.ts die Leiste dazu und die Wörterzahl
