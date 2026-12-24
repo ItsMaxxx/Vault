@@ -12,7 +12,7 @@ use common::{PULL, PUSH, Random};
 use uuid::Uuid;
 use vault_server::crdt::Note;
 use vault_server::folder::{Folder, FolderStore};
-use vault_server::store::Handle;
+use vault_server::store::{Handle, Store};
 
 const PATHS: [&str; 6] = ["a.md", "A.md", "b.md", "c.md", "Unter/a.md", "Unter/b.md"];
 
@@ -44,12 +44,55 @@ fn ids(store: &Handle) -> Vec<Uuid> {
     store.docs().unwrap().iter().filter(|d| !d.deleted).map(|d| d.id).collect()
 }
 
-/// Adds lines, renames, deletes and brings back. Returns the lines.
-fn app(store: Handle, seed: u64) -> Vec<String> {
+/// All texts that these notes ever had.
+fn texts(s: &Store, ids: &[Uuid]) -> anyhow::Result<Vec<String>> {
+    let mut texts = Vec::new();
+    for id in ids {
+        // Renamings are in there as well, without a text.
+        for revision in s.revisions(*id)?.as_array().unwrap().iter().filter_map(|r| r["id"].as_i64()) {
+            texts.extend(s.revision(revision)?);
+        }
+    }
+    Ok(texts)
+}
+
+fn trash(s: &Store) -> anyhow::Result<Vec<Uuid>> {
+    Ok(s.trash()?.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().parse().unwrap()).collect())
+}
+
+/// Resets everything to some state, or removes a note for good. Returns the texts that are gone with it.
+fn upheaval(s: &mut Store, chance: usize) -> anyhow::Result<Vec<String>> {
+    let marks: Vec<i64> = s.marks()?.as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    let trash = trash(s)?;
+    let kind = chance % 4;
+    if kind == 0 || marks.is_empty() {
+        s.make_mark("Stand", None)?.unwrap();
+    } else if kind == 1 && !trash.is_empty() {
+        let id = trash[chance % trash.len()];
+        // What is not in a version yet was taken in by deleting it.
+        let gone = texts(s, &[id])?;
+        s.purge(id)?;
+        return Ok(gone);
+    } else {
+        s.reset(marks[chance % marks.len()], None)?.unwrap();
+    }
+    Ok(Vec::new())
+}
+
+/// Adds lines, renames, deletes and brings back. Returns the lines, and the texts that were removed for good.
+fn app(store: Handle, seed: u64, upheavals: bool) -> (Vec<String>, Vec<String>) {
     let mut random = Random(seed);
-    let mut lines = Vec::new();
+    let (mut lines, mut gone) = (Vec::new(), Vec::new());
     for n in 0..120 {
+        if upheavals && random.below(10) == 0 {
+            let chance = random.below(1000);
+            gone.extend(store.wait(move |s| upheaval(s, chance)).unwrap());
+        }
         let ids = ids(&store);
+        if ids.is_empty() {
+            store.wait(|s| s.create(1, Uuid::now_v7(), "Neu.md")).unwrap();
+            continue;
+        }
         let id = ids[random.below(ids.len())];
         match random.below(10) {
             0 => {
@@ -71,7 +114,7 @@ fn app(store: Handle, seed: u64) -> Vec<String> {
         }
         thread::sleep(Duration::from_millis(random.below(10) as u64));
     }
-    lines
+    (lines, gone)
 }
 
 fn files(root: &Path) -> BTreeMap<String, PathBuf> {
@@ -89,6 +132,15 @@ fn files(root: &Path) -> BTreeMap<String, PathBuf> {
 
 #[test]
 fn notes_and_files_agree_and_no_line_is_lost() {
+    chaos(false);
+}
+
+#[test]
+fn also_when_everything_is_reset_and_notes_are_removed_for_good() {
+    chaos(true);
+}
+
+fn chaos(upheavals: bool) {
     for seed in 0..std::env::var("CHAOS").map_or(3, |n| n.parse().unwrap()) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("notes");
@@ -102,7 +154,7 @@ fn notes_and_files_agree_and_no_line_is_lost() {
         let mut lines: Vec<String> = ["a", "b", "c"].map(|n| format!("Anfang {n}\n")).into();
         let writer = thread::spawn({
             let store = store.clone();
-            move || app(store, seed * 1000 + 1)
+            move || app(store, seed * 1000 + 1, upheavals)
         });
         for n in 0.. {
             if writer.is_finished() {
@@ -113,6 +165,9 @@ fn notes_and_files_agree_and_no_line_is_lost() {
                 folder.pass().unwrap();
             }
             let files = files(&root);
+            if files.is_empty() {
+                continue;
+            }
             let Some(file) = files.values().nth(random.below(files.len())) else { continue };
             let target = PATHS[random.below(PATHS.len())];
             match random.below(8) {
@@ -130,7 +185,8 @@ fn notes_and_files_agree_and_no_line_is_lost() {
                 }
             }
         }
-        lines.extend(writer.join().unwrap());
+        let (more, removed) = writer.join().unwrap();
+        lines.extend(more);
         for _ in 0..12 {
             folder.pass().unwrap();
         }
@@ -148,15 +204,8 @@ fn notes_and_files_agree_and_no_line_is_lost() {
         let live: Vec<Uuid> = docs.iter().map(|d| d.id).collect();
         let kept: Vec<String> = store
             .wait(|s| {
-                let trash = s.trash()?;
-                let trash = trash.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().parse().unwrap());
-                let mut kept = Vec::new();
-                for id in live.into_iter().chain(trash) {
-                    for revision in s.revisions(id)?.as_array().unwrap() {
-                        kept.extend(s.revision(revision["id"].as_i64().unwrap())?);
-                    }
-                }
-                Ok(kept)
+                let all: Vec<Uuid> = live.into_iter().chain(trash(s)?).collect();
+                texts(s, &all)
             })
             .unwrap();
         for text in notes.values() {
@@ -165,7 +214,38 @@ fn notes_and_files_agree_and_no_line_is_lost() {
             }
         }
         for line in lines {
-            assert!(notes.values().chain(&kept).any(|text| text.contains(&line)), "seed {seed}: lost {line}");
+            assert!(notes.values().chain(&kept).chain(&removed).any(|text| text.contains(&line)), "seed {seed}: lost {line}");
         }
     }
+}
+
+/// Everything below a folder, also what no program would show.
+fn bytes(dir: &Path) -> Vec<u8> {
+    let entries = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries.flat_map(|path| if path.is_dir() { bytes(&path) } else { fs::read(path).unwrap() }).collect()
+}
+
+#[test]
+fn a_note_removed_for_good_is_neither_in_the_folder_nor_in_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Zitronenverbene.md"), "Zitronenmelisse\n").unwrap();
+    fs::write(root.join("Bleibt.md"), "Pfefferminze\n").unwrap();
+    let store = Handle::open(&dir.path().join("vault.db")).unwrap();
+    let mut folder = Folder::open(&root, Box::new(store.clone())).unwrap();
+    let id = store.docs().unwrap().iter().find(|d| d.path == "Zitronenverbene.md").unwrap().id;
+    // Every one leaves a replaced file behind.
+    for n in 0..3 {
+        let note = device(&store, id, None);
+        device(&store, id, Some(note.edit(&format!("{}Zeile {n}\n", note.text()))));
+        folder.pass().unwrap();
+    }
+    let has = |word: &str| bytes(dir.path()).windows(word.len()).any(|w| w == word.as_bytes());
+    assert!(store.kept().unwrap().len() > 1 && has("Zitronenverbene") && has("Zitronenmelisse"));
+    store.wait(move |s| s.delete(id).and_then(|_| s.purge(id))).unwrap();
+    for _ in 0..3 {
+        folder.pass().unwrap();
+    }
+    assert!(!has("Zitronenverbene") && !has("Zitronenmelisse") && has("Pfefferminze"));
 }

@@ -95,6 +95,23 @@ pub async fn ask_json(port: u16, method: &str, path: &str, body: Value) -> (u16,
     (head[9..12].parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// `ask_json` for a server that may be killed meanwhile.
+pub async fn try_json(port: u16, method: &str, path: &str, body: Value) -> Option<Value> {
+    let (path, method) = (path.to_owned(), method.to_owned());
+    let answer = tokio::spawn(async move { ask_json(port, &method, &path, body).await }).await;
+    answer.ok().filter(|(status, _)| *status == 200).map(|(_, body)| body)
+}
+
+/// The text at this address, if there is one.
+pub async fn get_text(port: u16, path: &str) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    answer.starts_with(b"HTTP/1.1 200").then(|| String::from_utf8(answer[head + 4..].to_vec()).unwrap())
+}
+
 /// All vaults of a server without a login.
 pub async fn vaults(port: u16) -> Vec<Value> {
     ask_json(port, "GET", "/api/v1/session", Value::Null).await.1["vaults"].as_array().unwrap().clone()

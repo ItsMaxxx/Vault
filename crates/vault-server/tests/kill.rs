@@ -104,3 +104,93 @@ async fn nothing_confirmed_is_lost_when_the_program_is_killed() {
     println!("{} confirmed changes survived {ROUNDS} kills", confirmed.len());
     assert!(confirmed.len() > 500);
 }
+
+/// A state of the vault keeps the text of every note as a version. Each device knows what it had sent before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_is_exact_after_the_program_was_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["web", "notes"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let (first, port) = start(dir.path(), &["--notes", "notes"]);
+    let (mut device, welcome) = Device::hello(port).await;
+    let vault = welcome["vault"].as_str().unwrap().to_owned();
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        ids.push(device.create(&format!("{n}.md")).await.0);
+    }
+    drop(first);
+    // Version and text, as confirmed.
+    let mut known: Vec<(i64, String)> = Vec::new();
+    let mut random = Random(5);
+    for round in 0..=15 {
+        let (running, port) = start(dir.path(), &["--notes", "notes"]);
+        let at = |path: String| format!("/api/v1/vaults/{vault}/{path}");
+        let mut count = 0;
+        for id in &ids {
+            let (_, list) = ask_json(port, "GET", &at(format!("docs/{id}/revisions")), serde_json::Value::Null).await;
+            for rev in list.as_array().unwrap() {
+                let text = get_text(port, &at(format!("revisions/{}", rev["id"]))).await.expect("no version is damaged");
+                assert_eq!(text.len() as i64, rev["size"].as_i64().unwrap());
+                if let Some((_, right)) = known.iter().find(|(known, _)| rev["id"] == *known) {
+                    assert!(text == *right, "round {round}");
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, known.len(), "round {round}: every confirmed version is there");
+        if round == 15 {
+            break;
+        }
+        let mut writers = Vec::new();
+        for (n, id) in ids.iter().enumerate() {
+            let (id, vault, mut random) = (*id, vault.clone(), Random(round * 10 + n as u64));
+            let (mut device, _) = Device::hello(port).await;
+            writers.push(tokio::spawn(async move {
+                let mut confirmed = Vec::new();
+                device.send(PULL, id, 0, &[]).await;
+                // The others are writing already.
+                let note = loop {
+                    match device.try_next().await {
+                        None => return confirmed,
+                        Some(In::Frame { kind: DIFF, payload, .. }) => break Note::load(&payload).unwrap(),
+                        _ => {}
+                    }
+                };
+                for number in 0.. {
+                    if !device.send(PUSH, id, number, &random_edit(&mut random, &note)).await {
+                        break;
+                    }
+                    // Nobody else writes into this note, so its last version is this text.
+                    loop {
+                        match device.try_next().await {
+                            None => return confirmed,
+                            Some(In::Frame { kind: ACK, .. }) => break,
+                            _ => {}
+                        }
+                    }
+                    let at = |path: &str| format!("/api/v1/vaults/{vault}/{path}");
+                    let mark = try_json(port, "POST", &at("marks"), serde_json::json!({ "name": "Stand" })).await;
+                    let list = try_json(port, "GET", &at(&format!("docs/{id}/revisions")), serde_json::Value::Null).await;
+                    let (Some(_), Some(list)) = (mark, list) else { return confirmed };
+                    if let Some(rev) = list[0]["id"].as_i64() {
+                        confirmed.push((rev, note.text()));
+                    }
+                }
+                confirmed
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(150 + random.below(500) as u64)).await;
+        drop(running);
+        for writer in writers {
+            for (rev, text) in writer.await.unwrap() {
+                match known.iter().find(|(known, _)| *known == rev) {
+                    Some((_, before)) => assert_eq!(*before, text, "the text had not changed"),
+                    None => known.push((rev, text)),
+                }
+            }
+        }
+    }
+    println!("{} versions survived 15 kills", known.len());
+    assert!(known.len() > 100, "{}", known.len());
+}

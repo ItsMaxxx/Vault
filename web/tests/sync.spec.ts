@@ -297,6 +297,46 @@ test('an offline edit wins against a deletion', async ({ page, browser, server }
   await expect.poll(() => text(page, 'Schlafdruck')).toBeUndefined()
 })
 
+test('an offline edit survives that its note was removed for good', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await openNote(page, 'Koffein')
+  await saved(page)
+  const before = await text(page, 'Koffein')
+  await line.cut()
+  await type(page, 'Nur hier')
+  const other = await device(browser, server, 'Koffein')
+  const [vault, id] = new URL(other.url()).hash.slice(1).split(/[/:]/)
+  /** What the server answers to these orders, all about this note. */
+  const order = (...kinds: string[]) => other.evaluate(async ([vault, id, kinds]) => {
+    const socket = new WebSocket(`ws://${location.host}/api/v1/vaults/${vault}/sync`, 'vault-sync.v1')
+    const answers: string[] = []
+    await new Promise<void>(ok => {
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ t: 'hello', proto: 1 }))
+        kinds.forEach((t, re) => socket.send(JSON.stringify({ t, id, re })))
+      }
+      socket.onmessage = e => {
+        const m = JSON.parse(e.data)
+        if (m.re !== undefined) answers.push(m.reason ?? m.t)
+        if (answers.length === kinds.length) ok()
+      }
+    })
+    socket.close()
+    return answers
+  }, [vault, id, kinds] as const)
+  expect(await order('delete', 'purge')).toEqual(['gone', 'gone'])
+  // Its file has to go first.
+  await expect.poll(() => order('delete')).toEqual(['unknown'])
+  await expect.poll(() => text(other, 'Koffein')).toBeUndefined()
+  await line.join()
+  await saved(page)
+  await has(other, 'Koffein', 'Nur hier')
+  expect(await text(other, 'Koffein')).toBe(before + 'Nur hier')
+  expect(await text(page, 'Koffein')).toBe(before + 'Nur hier')
+})
+
 test('an older database stops the sync and throws nothing away', async ({ page, server }) => {
   await server.start()
   await server.stop()
