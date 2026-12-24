@@ -173,6 +173,8 @@ test('a password manager can be used while a dialog is open, the page behind it 
   await setUp(page, server)
   await press(page, 'Später, unter „Konto“')
   await expect.poll(() => reachable(behind)).toBe(true)
+  // The connection comes only now, and the account needs one.
+  await saved(page)
   // Two dialogs, one above the other. Closing them gives the focus back.
   await account(page)
   await row(page, 'meldet alle anderen').getByRole('button').click()
@@ -184,6 +186,21 @@ test('a password manager can be used while a dialog is open, the page behind it 
   await page.keyboard.press('Escape')
   await expect(page.locator('#info')).toBeHidden()
   await expect(page.locator('#account-open')).toBeFocused()
+  // A window that was closed while it asked for its content again does not come back.
+  await account(page)
+  let answer: (() => void) | undefined
+  await page.route('**/api/v1/account', async route => { await new Promise<void>(go => { answer = go }); await route.continue() })
+  await row(page, 'meldet alle anderen').getByRole('button').click()
+  await expect.poll(() => Boolean(answer)).toBe(true)
+  for (const id of ['#login', '#info']) {
+    await page.keyboard.press('Escape')
+    await expect(page.locator(id)).toBeHidden()
+  }
+  const answered = page.waitForResponse('**/api/v1/account')
+  answer!()
+  await answered
+  await page.waitForTimeout(200)
+  await expect(page.locator('#info')).toBeHidden()
   // A form closes its dialog by itself.
   await openNote(page, 'Schlafdruck')
   await page.locator('#rename').click()
@@ -602,4 +619,53 @@ test.describe('without a login', () => {
     await saved(page)
     for (const id of ['account-open', 'signin', 'login']) await expect(page.locator(`#${id}`)).toBeHidden()
   })
+})
+
+test('the history says on which device something was written', async ({ page, browser, server }) => {
+  test.slow()
+  const { app } = await owner(page, server)
+  const other = await (await browser.newContext({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Safari/604.1' })).newPage()
+  const line = await wire(other)
+  await other.goto(server.url)
+  await signIn(other, app.code())
+  await openNote(other, 'Schlafdruck')
+  await saved(other)
+  await line.cut()
+  await type(other, '\nUnterwegs 🍵 notiert.')
+  await line.join()
+  await saved(other)
+  await has(page, 'Schlafdruck', 'notiert.')
+  await type(page, ' Zu Hause ergänzt.')
+  await saved(page)
+  await page.locator('#rename').click()
+  await page.locator('#name-input').fill('Druck')
+  await page.locator('#name-ok').click()
+  await expect(page.locator('#title')).toContainText('Druck')
+  await page.locator('#delete').click()
+  await page.locator('#toast').getByText('Rückgängig').click()
+  await expect(editor(page)).toContainText('Zu Hause')
+
+  await page.locator('#history-open').click()
+  const entries = page.locator('#info .versions > *:not(h2)')
+  const own = /Chrome auf (Windows|Android|Linux|Mac)/
+  await expect(entries.nth(0)).toContainText('Vor dem Löschen')
+  await expect(entries.nth(0)).toContainText('Safari auf iPhone, ohne Verbindung')
+  await expect(entries.nth(0)).toContainText(own)
+  await expect(entries.nth(1)).toContainText('Umbenannt')
+  await expect(entries.nth(1)).toContainText(own)
+  await entries.last().click()
+  // Off until somebody wants to know.
+  await expect(page.locator('#compare .by')).toHaveCount(0)
+  await page.locator('#compare-who input').check()
+  await expect(page.locator('#compare .by')).toContainText('Safari auf iPhone, ohne Verbindung')
+  await expect(page.locator('#compare .by')).toContainText(own)
+  // Every part has the number of its writer, also behind a letter that counts as two.
+  const parts = page.locator('#compare .line.new ins')
+  await expect(parts.filter({ hasText: 'Zu Hause' })).toHaveText(/^ Zu Hause ergänzt\.\d$/)
+  await expect(parts.filter({ hasText: 'Unterwegs' })).toHaveText(/^Unterwegs 🍵 notiert\.\d$/)
+  expect(await parts.filter({ hasText: 'Zu Hause' }).getAttribute('title')).toMatch(own)
+
+  // Signed out while the window is open.
+  await meanwhile(server, 'DELETE FROM devices')
+  await expect(status(page)).toContainText('Abgemeldet', { timeout: 15_000 })
 })

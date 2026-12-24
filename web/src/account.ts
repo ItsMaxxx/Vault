@@ -342,16 +342,18 @@ const deviceStates = {
   wiped: 'gesperrt und gelöscht'
 }
 
-async function showAccount() {
+/** `again`: only if the window is still there. Whoever has closed it while the answer was on its way does not want it back. */
+async function showAccount(again = false) {
   if (!online()) return
   const answer = await fetch('/api/v1/account').catch(() => undefined)
   if (!answer?.ok) return explain(answer?.status === 401 ? 'signedout' : 'offline')
   const account: Account = await answer.json()
+  if (again && !info.open) return
   /** Does something and shows the result, or says what went wrong. */
   const act = (what: () => Promise<unknown>, message = '') => async () => {
     try {
       await what()
-      if (info.open) await showAccount()
+      if (info.open) await showAccount(true)
       if (message) toast(message)
     } catch (error) {
       if (!(error instanceof Refused) || error.reason !== 'unconfirmed') toast(say(error))
@@ -389,7 +391,7 @@ async function showAccount() {
     el('h2', '', 'Dieses Gerät'),
     row('Abmelden', 'entfernt auch die Notizen von diesem Gerät', button('Abmelden', signOut)))
 }
-$('account-open').onclick = showAccount
+$('account-open').onclick = () => showAccount()
 
 async function newPassword() {
   const [label, password, reveal] = newPasswordField()
