@@ -108,7 +108,11 @@ test('an old version can be read and brought back', async ({ page, browser, serv
   await page.getByText('Diese Fassung wiederherstellen').click()
   await expect.poll(() => text(page, 'Schlafdruck')).toBe(before)
   await expect.poll(() => text(other, 'Schlafdruck')).toBe(before)
-  // What was replaced is a version too, and its text is never read as HTML.
+  // What was replaced is a version too, and its text is never read as HTML. Renaming the note is in the history as well, but has no text.
+  await page.locator('#rename').click()
+  await page.locator('#name-input').fill('Druck')
+  await page.locator('#name-ok').click()
+  await expect(page.locator('#title')).toContainText('Druck')
   await page.locator('#history-open').click()
   await page.locator('.versions button').first().click()
   await expect(page.locator('#info pre')).toContainText('<b>Unfug</b>')

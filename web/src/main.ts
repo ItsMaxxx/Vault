@@ -284,8 +284,10 @@ $('trash-open').onclick = async () => {
 
 $('history-open').onclick = async () => {
   const note = current()
-  const list: { id: number; at: number }[] | undefined = note && await (await get(`docs/${note.id}/revisions`))?.json()
-  if (!note || !list) return
+  const all: { id?: number; at: number }[] | undefined = note && await (await get(`docs/${note.id}/revisions`))?.json()
+  if (!note || !all) return
+  // Renamings are in there as well, they have no text.
+  const list = all.filter(rev => rev.id)
   const versions = el('div', 'versions')
   const text = el('pre', '')
   const back = el('button', 'main', 'Diese Fassung wiederherstellen')
