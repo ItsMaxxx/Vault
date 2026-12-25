@@ -339,7 +339,13 @@ impl Device {
     pub async fn create(&mut self, path: &str) -> (Uuid, Value) {
         let id = Uuid::now_v7();
         self.json(json!({ "t": "create", "id": id, "path": path })).await;
-        (id, self.next().await.json())
+        loop {
+            // The index may have something to say in between. That confirms nothing.
+            let answer = self.next().await.json();
+            if answer["t"] != "facts" {
+                return (id, answer);
+            }
+        }
     }
 
     /// Creates a note with text; returns this device's copy.

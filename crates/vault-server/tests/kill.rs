@@ -313,7 +313,11 @@ async fn the_index_is_right_after_every_kill() {
         if round == 20 {
             break;
         }
-        let writers: Vec<_> = (0..2).map(async |n| write(Device::hello(port).await.0, ids.clone(), Random(round * 2 + n)).await).collect();
+        let mut writers = Vec::new();
+        for n in 0..2 {
+            let (device, _) = Device::hello(port).await;
+            writers.push(write(device, ids.clone(), Random(round * 2 + n)));
+        }
         let kill = async {
             tokio::time::sleep(Duration::from_millis(30 + random.below(900) as u64)).await;
             drop(running);
