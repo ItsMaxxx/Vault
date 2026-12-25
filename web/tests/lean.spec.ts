@@ -426,6 +426,8 @@ test('a server that knows nothing of this gets everything asked as before', asyn
   await status(page).click()
   await expect(page.locator('#info')).not.toContainText('Nur was ich brauche')
   await page.locator('#info-close').click()
+  // The window goes back in the history of the browser, and that would stop the loading.
+  await page.waitForTimeout(300)
   old = false
   await page.reload()
   await expect.poll(() => page.evaluate(() => (window as any).vault.sync.lean)).toBe(true)

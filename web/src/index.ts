@@ -168,7 +168,7 @@ function learn(note: Note, now: Content | undefined) {
   // Most changes are only in the text.
   const other = (list: (c: Content) => unknown[]) => !before || !now ? list((before ?? now)!).length > 0 : JSON.stringify(list(before)) !== JSON.stringify(list(now))
   if (!before && !now) return
-  if (other(c => c.links.map(l => l.name))) {
+  if (other(c => c.links.map(l => [l.name, l.embed]))) {
     for (const name of linkedNames(before)) {
       const from = linking.get(name)!
       from.delete(note)
@@ -184,9 +184,11 @@ function learn(note: Note, now: Content | undefined) {
   if (other(c => c.properties)) properties = undefined
 }
 
-/** The notes with a link to something of this name, see `lastName`. */
+/** Before the name of something that is embedded. No name has it. */
+const EMBED = '\n'
+/** The notes with a link to something of this name, see `lastName`. Those that embed it are there once more. */
 const linking = new Map<string, Set<Note>>()
-const linkedNames = (content: Content | undefined) => new Set(content?.links.filter(l => l.name).map(l => lastName(l.name)))
+const linkedNames = (content: Content | undefined) => new Set(content?.links.filter(l => l.name).flatMap(l => l.embed ? [lastName(l.name), EMBED + lastName(l.name)] : lastName(l.name)))
 /** The links of a note by `lastName`, as soon as somebody asks for them. A note with a list of all others has thousands. */
 const byLast = new WeakMap<Content, Map<string, Place[]>>()
 /** All notes with links that lead to this path, as far as `leads` says so. */
@@ -206,7 +208,7 @@ export function linkingTo(path: string, leads: (name: string) => boolean): { fro
 export const linksTo = (note: Note) => linkingTo(note.path, name => findNote(name) === note).filter(({ from }) => from !== note)
 /** All other notes with this one embedded in them. Much less work, because most links are not embeds. */
 export const embeddedIn = (note: Note): Note[] =>
-  [...linking.get(lastName(note.path)) ?? []].filter(from => from !== note && known.get(from)!.links.some(l => l.embed && l.name && findNote(l.name) === note))
+  [...linking.get(EMBED + lastName(note.path)) ?? []].filter(from => from !== note && known.get(from)!.links.some(l => l.embed && l.name && findNote(l.name) === note))
 /** What all notes say is known. */
 export const allRead = () => !unread.size && !stale.size && !reading && (known.size === notes.size || !undone.unloaded.size)
 

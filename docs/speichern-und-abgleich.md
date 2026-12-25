@@ -34,6 +34,8 @@ crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenf�
                        attachments.rs  Anhänge herausgeben und neue ablegen
 web/                   Website; darin src/
                        sync.ts       Abgleich und Speicherung im Browser
+                       lean.ts       welche Notizen auf diesem Gerät liegen und welche wieder gehen,
+                                     packed.ts die Liste und die Angaben aller Notizen in wenigen großen Stücken
                        vaults.ts     Vault wechseln, anlegen, umbenennen; place.ts liest die Adresse,
                                      own.ts Einstellungen je Vault, others.ts sendet, was in anderen Vaults wartet
                        links.ts      findet Links, nach denselben Regeln wie vault-md
@@ -45,7 +47,7 @@ web/                   Website; darin src/
                        tags.ts       was ein Tag ist, auch im Kopfbereich
                        fold.ts       Vergleich ohne Groß/Klein und Akzente
                        match.ts      welche Notiz zu einer Suche passt, nach denselben Regeln wie vault-md
-                       search.ts     Suche in Texten und Namen, finder.ts die Liste neben der Notiz,
+                       search.ts     Suche in Texten und Namen, far.ts fragt dafür den Server, finder.ts die Liste neben der Notiz,
                                      rows.ts zeichnet von langen Listen nur, was in der Nähe des Bildschirms ist,
                                      quick.ts der Schnellöffner, reveal.ts zeigt eine Fundstelle
                        history.ts    Verlauf einer Notiz, compare.ts das Fenster zum Vergleichen, diff.ts findet die Unterschiede,
@@ -219,7 +221,7 @@ In der Website nennt der Papierkorb zu jeder Notiz den Tag, an dem sie endgülti
 
 ## Abgleich
 
-Ein WebSocket pro Fenster: `/api/v1/vaults/{vault}/sync`, Unterprotokoll `vault-sync.v1`. Steuerung als JSON-Text, Notizinhalte binär. Jede Verbindung bekommt alle Notizen ihres Vaults. `/api/v1/sync` führt zum ersten Vault, damit auch eine Website von früher noch sendet, was sie hat.
+Ein WebSocket pro Fenster: `/api/v1/vaults/{vault}/sync`, Unterprotokoll `vault-sync.v1`. Steuerung als JSON-Text, Notizinhalte binär. Jede Verbindung bekommt die Liste aller Notizen ihres Vaults und jede Änderung daran. `/api/v1/sync` führt zum ersten Vault, damit auch eine Website von früher noch sendet, was sie hat.
 
 Binär: `Art (1 Byte) | Notiz-ID (16) | Zahl (8, big endian) | Nutzlast`
 
@@ -238,7 +240,7 @@ Nutzlasten über 16 KB werden zerlegt: beliebig viele PART mit je höchstens 16 
 
 JSON vom Gerät:
 
-- `{"t":"hello","proto":1,"run"?,"since"?,"seen"?}` als erste Nachricht. Die letzten drei nennt nur ein Gerät, das die Liste schon hat, siehe „Nur was sich geändert hat“.
+- `{"t":"hello","proto":1,"lean"?,"run"?,"since"?,"seen"?}` als erste Nachricht. `lean` sagt ein Gerät, das nur einen Teil der Texte hat; der Server tut deswegen nichts anders. Die letzten drei nennt nur ein Gerät, das die Liste schon hat, siehe „Nur was sich geändert hat“.
 - `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
 - `{"t":"rename","id","path"}`: nur mit Verbindung. Passt alle Links auf die Notiz an, auch in ihr selbst.
 - `{"t":"undo","id","step"?}`: nimmt das letzte Umbenennen der Notiz zurück, mit `step` ein bestimmtes (oder ein Zurücknehmen).
@@ -266,7 +268,7 @@ JSON vom Server:
 **Nur was sich geändert hat.** Ein Gerät, das die Liste schon hat, muss sie nicht ganz noch einmal bekommen. Es merkt sich `run` und `seq` des letzten `welcome`, das es vollständig gespeichert hat, und nennt sie als `run` und `since`; dazu als `seen` die höchste `seq`, die es überhaupt schon gesehen hat (in `welcome`, `doc`, `gone`, UPDATE, DIFF oder ACK). Kennt der Server diesen Stand, enthält `welcome` `"partial":true`, in `docs` nur, was seither anders ist, und in `gone` die Nummern der Notizen, die seither in den Papierkorb kamen oder endgültig gelöscht wurden. Danach weiß das Gerät genau dasselbe wie nach einer vollständigen Liste.
 
 - Im Zweifel ist die Liste vollständig: wenn eine der drei Angaben fehlt, `run` unbekannt ist oder eine Zahl höher ist als alles, was es bis zum Ende dieses Laufs gab. Eine zurückgespielte ältere Kopie kann mit ihren Nummern schon weiter sein als das Gerät und trotzdem nichts von dem wissen, was es gesehen hat; an der Zahl allein wäre das nicht zu erkennen.
-- Eine Website von früher schickt nur `hello` mit `proto` und bekommt immer alles.
+- Eine Website von früher schickt nur `hello` mit `proto` und bekommt immer alles. Ein Gerät mit allen Notizen tut das ebenso.
 
 Regeln des Servers:
 
@@ -306,7 +308,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api
 
 ## Gerät
 
-IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew, created, edited}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und die höchste gesehene `seq`. In `vault-meta` stehen nur der zuletzt benutzte Vault, die Liste der Vaults und die Nummer dieses Geräts.
+IndexedDB `vault-<vault>` (mit Anmeldung `vault-<vault>-<Nutzer>`): `docs {id, path, seq, isNew, created, edited}`, `updates {doc, data, pending}` (nur anhängen; mit `pending: 1` auch `path`, falls die Zeile in `docs` schon weg ist, und `at` und `offline` für WRITTEN) und in `meta` die höchste gesehene `seq`. Was dort noch steht, sobald ein Gerät nicht mehr alle Notizen hat, steht unter „Nur was gebraucht wird“. In `vault-meta` stehen nur der zuletzt benutzte Vault, die Liste der Vaults und die Nummer dieses Geräts.
 
 Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Einträge, noch keine Yjs-Dokumente). Danach zählt für das Fenster nur, was es selbst im Speicher hat; andere Fenster teilen sich mit ihm die IndexedDB, aber nicht den Speicher.
 
@@ -316,11 +318,12 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 
 **Vollständig** ist eine Notiz in einer Verbindung, wenn die `seq` im Speicher des Fensters der im `welcome` gleicht oder ein DIFF eingetroffen ist. Das gilt auch für selbst angelegte: Nach der Antwort auf `create` folgt immer ein PULL, denn ein anderes Fenster kann sie schon gefüllt haben.
 
-- Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann alle nicht vollständigen Notizen mit PULL holen. So sind alle Notizen auch ohne Netz da.
+- Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann alle nicht vollständigen Notizen mit PULL holen. So sind alle Notizen auch ohne Netz da. Hat das Gerät nur, was es braucht, gilt das nur für diese.
 - Höchstens 20 PULL sind gleichzeitig ohne Antwort, und die geöffnete Notiz kommt immer als nächste dran. So wartet sie auf einer langsamen Leitung nicht hinter allen anderen.
 - Unter dem Ausstehenden sind auch Änderungen anderer Fenster. Das Fenster nimmt sie zuerst in seinen Speicher auf, denn der Server schickt sie ihm nicht zurück.
 - Alle 2 Sekunden sieht jedes Fenster nach, ob andere etwas ausstehen haben: Änderungen oder neue Notizen. Steht dasselbe beim nächsten Mal noch da, ist das andere Fenster geschlossen oder ohne Verbindung, und dieses übernimmt es wie nach `welcome`. Dafür liest es nicht alle Notizen: Die Nummer einer Notiz beginnt mit der Zeit, zu der sie entstand, also reichen die Nummern seit dem letzten Mal, mit einer Minute Spielraum. Weil eine Uhr auch zurückgestellt werden kann, sieht es einmal in der Minute alle Nummern durch.
 - Bei `doc` für eine nicht vollständige Notiz: sofort PULL. `doc` erhöht nie die gespeicherte `seq` der Notiz, weil es keinen Inhalt bringt.
+- Reißt die Verbindung ab, während das Gerät noch etwas speichert, gilt danach nichts mehr als gefragt oder gesendet. Die nächste Verbindung fragt und sendet neu.
 - UPDATE für eine nicht vollständige Notiz wird verworfen. Das DIFF kommt später und enthält es.
 - Ein DIFF speichert nicht den Unterschied, sondern den ganzen Stand, den das Fenster danach hat, zusammen mit der `seq` in einer Transaktion. Eigene Änderungen, die noch nicht gespeichert sind, werden vorher mit `pending: 1` gespeichert; gelingt das nicht, bleibt der alte Stand. Kommen viele DIFF hintereinander, stehen mehrere Notizen in einer Transaktion: Während eine läuft, sammeln sich die nächsten, höchstens etwa 100. Dass alles geladen ist, sagt die Website erst, wenn es auch gespeichert ist.
 - UPDATE und ACK schreiben Eintrag und `seq` in einer Transaktion. Die `seq` steigt nur, wenn die Notiz vollständig ist und die Zeile in `docs` noch da ist und mindestens die `seq` hat, die das Fenster vorher im Speicher hatte; sonst bleibt sie, wie sie ist, und die Notiz wird beim nächsten Mal geholt.
@@ -330,6 +333,51 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 - Kommt auf eine Änderung zum zweiten Mal RESYNC, fehlt auch diesem Fenster der Vorgänger: Ein anderes Fenster konnte ihn nicht speichern und muss ihn selbst bringen. Die Änderung bleibt in der Schlange und wird wieder gesendet, sobald zu der Notiz etwas ankommt.
 - `refused` für `push` mit `too_large` oder `broken`: Die Änderungen bleiben in der Schlange, und bis zum nächsten Laden der Seite sendet das Fenster für diese Notiz nichts mehr. Die Website sagt das.
 - Zusammenfassen alter Einträge geschieht in einer Transaktion und nur mit Einträgen ohne `pending`.
+
+### Nur was gebraucht wird
+
+Ein kleiner Vault liegt ganz auf jedem Gerät, wie bisher und ohne eine einzige zusätzliche Frage an den Server. Ist er groß, hat ein Gerät von allen Notizen nur die Liste und die Angaben des Servers (Links, Tags, weitere Namen, Eigenschaften, siehe „Verzeichnis“), den Text aber nur von einem Teil.
+
+**Die Wahl** gilt je Vault und Gerät und steht im Fenster „Stand“: „Automatisch“, „Alle Notizen auf diesem Gerät“, „Nur was ich brauche“. Automatisch heißt: alle, bis der Vault größer ist als die Grenze (`LIMIT` in `lean.ts`, woher sie kommt, steht unten). Darüber räumt das Gerät auf. Erst unter 80 % der Grenze holt es wieder alle, damit es an der Grenze nicht hin und her wechselt. Umschalten geht jederzeit, auch ohne Verbindung und mitten im Laden, ohne die Seite neu zu laden. Andere Fenster desselben Browsers folgen nach höchstens 2 Sekunden. Kennt der Server das alles nicht (kein `size` im `welcome`), hat das Gerät alle Notizen und zeigt keine Wahl. Kennt er es, kann aber gerade nicht (`"lean":false`), bleibt ein Gerät, wie es ist: Alles auf einmal zu holen wäre das Letzte, was ein Server mit einem kaputten Verzeichnis braucht.
+
+**Geholt** wird ein Text, wenn ihn jemand öffnet, wenn er in der offenen Notiz eingebettet ist (so tief, wie die Seite Embeds zeigt), wenn eine Vorlage, ein Vergleich, der Verlauf oder Vorschläge für Überschriften ihn brauchen, und für alles unter „Offline behalten“. Das sind einzelne Notizen oder Ordner, immer mit dem, was darin eingebettet ist; eine neue Notiz im Ordner kommt von selbst dazu. Die offene Notiz ist immer als nächste dran, danach das, worauf jemand wartet.
+
+**Ein fehlender Text ist nie ein leerer.** Solange er nicht da ist, steht an seiner Stelle „Wird geladen …“ oder, ohne Verbindung, „Diese Notiz ist nicht auf diesem Gerät“, und es gibt keinen Editor. `textOf` und `textNow` werfen einen Fehler, statt einen leeren Text zu liefern. Wer schreiben will (Vorlage, neuer Name für einen Anhang), wartet vorher auf den Text.
+
+**Geräumt** wird, was am längsten nicht benutzt wurde, sobald mehr als 1000 Texte oder 20 Millionen Zeichen hier liegen (`KEEP`), und die Hälfte davon, wenn der Speicher voll ist. Es bleibt immer:
+
+- was noch nicht gesendet ist, gerade gespeichert oder gesendet wird, vom Server abgelehnt wurde oder ihm noch fehlt; auch wenn es aus einem anderen Fenster stammt,
+- was in diesem Fenster seit dem Laden der Seite offen war (Rückgängig soll weiter gehen), die offene Notiz und was sie einbettet,
+- was in irgendeinem Fenster in den letzten 10 Minuten benutzt wurde,
+- was auf „Offline behalten“ steht, und Notizen, auf die ein Anhang wartet, der noch hochgeladen wird.
+
+Geräumt wird nur mit Verbindung und nur, wenn der Text genau die `seq` hat, die der Server nennt. Zeile und Einträge verschwinden in einer Transaktion, die vorher nachsieht, ob inzwischen etwas aussteht oder jemand die Notiz benutzt hat. Schreibt ein Fenster ohne Verbindung in einer Notiz weiter, die ein anderes geräumt hat, bekommt der Eintrag den ganzen Text, wie bei einer entfernten Notiz.
+
+**Gespeichert** wird die Liste in 64 und die Angaben in 512 großen Stücken unter `['list', n]` und `['facts', n]` in `meta`, dazu `lean` (wie das Gerät arbeitet, zu welchem `welcome` und bis zu welcher Nummer `n` die Stücke gehören), `choice` und `used`. Einzelne Zeilen für 50.000 Notizen zu lesen dauert im Browser mehrere Sekunden, die Stücke eine Viertelsekunde. In `docs` stehen dann nur Notizen, deren Text hier ist, und neue. Die Datenbank behält die Nummer 1: Eine höhere würde ein Fenster mit der Website von früher mitten im Schreiben von seinem Speicher trennen, und zurück könnte niemand mehr. Eine Website von früher sieht nur, dass ihr Notizen fehlen, und holt sie. Was sie dabei anlegt, räumt die neue später weg. Hat ein Gerät wieder alle Texte, verschwinden die Stücke.
+
+**Neues** kommt mit jeder Verbindung: `welcome` mit `since` sagt, was an der Liste anders ist, `facts`, was in den Notizen anders ist. UPDATEs für Notizen, deren Text nicht hier ist, werden nicht gespeichert; der Server sagt das Ende davon beim nächsten Mal wieder. Dass alles bis zu einer Nummer da ist, merkt sich das Gerät erst, wenn es gespeichert ist. Sagt das Verzeichnis zu einer Notiz nichts, obwohl es fertig ist, holt das Gerät ihren Text, wenn es wenige sind, sonst einmal alle Angaben neu.
+
+**Die Grenze** liegt bei 5000 Notizen oder 25 MB (gezählt wie `size`; 5000 der erfundenen Notizen sind etwa so viel). Gemessen mit `measure.mjs` und erfundenen Notizen auf einem PC, auf dem nebenbei anderes lief; einzelne Zahlen können deshalb um die Hälfte zu hoch sein. „Vorher“ ist die Fassung vor der Arbeit an großen Vaults, „alle“ und „gebraucht“ sind die beiden Arten von heute. Handy heißt: Chrome am PC mit einem Viertel der Geschwindigkeit.
+
+| | 1000 | 5000 | 10.000 | 20.000 | 50.000 |
+|---|---:|---:|---:|---:|---:|
+| Handy, neues Gerät, bis alles gelesen ist (s): vorher (nur bis alles da ist) | 13 | 264 | über 900 | über 900 | über 900 |
+| … alle | 6,9 | 23 | 42 | 88 | 215 |
+| … gebraucht | 4,4 | 10 | 9,4 | 13 | 35 |
+| Handy, neu geöffnet, bis alles gelesen ist (s): vorher | 28 | 147 | 322 | 555 | über 858 |
+| … alle | 4,1 | 13 | 26 | 50 | 121 |
+| … gebraucht | 2,4 | 6,1 | 5,1 | 6,9 | 26 |
+| Handy, Arbeitsspeicher der Seite (MB): alle | 19 | 52 | 99 | 186 | 435 |
+| … gebraucht | 19 | 51 | 49 | 100 | 229 |
+| Handy, Suche nach zwei häufigen Wörtern (s): alle | 0,2 | 0,4 | 0,7 | 2,3 | 5,7 |
+| … gebraucht, bis der Server geantwortet hat und alles gezeichnet ist | 0,3 | 0,7 | 1,0 | 1,7 | 5,4 |
+| PC, neues Gerät, bis alles gelesen ist (s): vorher (nur bis alles da ist) | 3,0 | 28 | 133 | 509 | über 894 |
+| … alle | 1,7 | 4,9 | 8,9 | 17 | 37 |
+| … gebraucht | 1,1 | 1,8 | 3,9 | 4,4 | 12 |
+| Neu verbunden, empfangen (MB): alle | 0,17 | 0,8 | 1,6 | 3,3 | 8,3 |
+| … gebraucht | 0,03 | 0,03 | 0,04 | 0,03 | 0,03 |
+
+Alle Notizen zu haben ist besser, solange es niemand merkt: Dann geht auch ohne Verbindung alles. Der Preis dafür wächst mit jeder Notiz und fällt bei jedem Öffnen an, denn das Gerät liest jedes Mal alle Texte. Bis 5000 Notizen ist selbst das gebremste Handy nach 13 Sekunden fertig und braucht so viel Arbeitsspeicher wie mit einem Teil. Mit 10.000 dauert es bei jedem Öffnen doppelt so lange und fünfmal so lange wie mit einem Teil, bei doppeltem Speicher. Deshalb liegt die Grenze dort, wo der Unterschied anfängt. Sie zählt auch die Menge, weil das Lesen davon abhängt und nicht von der Zahl der Notizen. Auf echten Handys und in Safari ist das nicht gemessen.
 
 **Lebenszeichen.** Alle 20 Sekunden und bei jedem Auftrag sendet das Gerät `ping`. Kommt danach 10 Sekunden lang keine Nachricht, gilt die Verbindung als tot. Bricht sie nach einem Auftrag ab, sagt die Website, dass sein Ergebnis offen ist, statt „geht nur mit Verbindung“.
 
@@ -345,26 +393,29 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 
 **Links.** Ein Klick oder Tipp öffnet, wohin der Link führt. Steht die Schreibmarke darin, ist er Text: dann mit Strg oder mit Alt+Enter. Führt er zu einer Notiz, die es nicht gibt, bietet die Website an, sie anzulegen; von allein geschieht das nie. Ins Internet führen nur `http`, `https`, `mailto`, `tel` und `obsidian`, immer in einem neuen Tab, der nichts über Vault erfährt. Eine Überschrift wird wie in Obsidian auch gefunden, wenn im Link Satzzeichen fehlen.
 
-**Verlinkt von.** Unter jeder Notiz steht, welche anderen hierher verlinken, mit der Zeile um den Link. Das berechnet jedes Gerät selbst aus den Notizen, die es hat, also auch ohne Verbindung.
+**Verlinkt von.** Unter jeder Notiz steht, welche anderen hierher verlinken, mit der Zeile um den Link. Das berechnet jedes Gerät selbst, also auch ohne Verbindung: aus den Texten, die es hat, und für alle anderen aus den Angaben des Servers.
 
 **Alle Notizen zusammen.** Was über alle Notizen gefragt wird (Namen, Reihenfolge, wer wohin verlinkt, Tags), rechnet das Gerät nicht jedes Mal neu aus, sondern hält es mit jeder Änderung aktuell. Es muss immer dasselbe sein wie neu gezählt; das prüft ein Test mit zufälligen Änderungen (`kept.spec.ts`). Namen gelten sofort, der Inhalt eines Textes nach etwa einer halben Sekunde. Gelesen werden die Texte in kurzen Stücken, damit die Seite dabei benutzbar bleibt, und jede Notiz nur einmal, auch wenn noch weitere ankommen.
 
 **Lange Listen.** Bis 500 Einträge steht die ganze Liste in der Seite. Darüber sind es nur die Einträge auf dem Bildschirm, etwa eine Bildschirmhöhe darüber und darunter, der erste, der letzte und die Nachbarn des Eintrags mit dem Tastaturfokus (`rows.ts`). Tab führt deshalb durch alle, und ein Vorleseprogramm erfährt die Nummer des Eintrags und wie viele es sind. Was oben auf dem Bildschirm steht, bleibt dort, wenn darüber Notizen dazukommen oder verschwinden, und die Liste ist beim nächsten Öffnen an derselben Stelle.
 
-**Suchen.** Gesucht wird auf dem Gerät, denn es hat alle Notizen; der Server hat damit nichts zu tun, und ohne Verbindung geht dasselbe. Sollte ein Gerät einmal nicht mehr alle Notizen bekommen (Rechte, fremder Rechner), sucht es nur in denen, die es hat. Neues ist nach etwa einer halben Sekunde auffindbar, in sehr langen Notizen nach ein paar Sekunden. Fehlen noch Notizen, sagt die Liste, wie viele.
+**Suchen.** Hat das Gerät alle Notizen, sucht es selbst; der Server hat damit nichts zu tun, und ohne Verbindung geht dasselbe. Hat es nur einen Teil, fragt es dazu den Server, siehe unten. Neues ist nach etwa einer halben Sekunde auffindbar, in sehr langen Notizen nach ein paar Sekunden. Fehlen noch Notizen, sagt die Liste, wie viele.
 
 - Mehrere Wörter müssen alle vorkommen, im Text, im Namen, im Ordner oder in einem weiteren Namen (`aliases` im Kopfbereich). `"…"` (auch „…“) hält Wörter zusammen, `-` schließt aus, `OR` trennt Möglichkeiten und bindet schwächer als das Leerzeichen. `tag:` oder `#`, `path:` (Ordner und Name) und `file:` (Name) schränken ein. Klammern, reguläre Ausdrücke, `section:`, `line:` und Eigenschaften gibt es nicht.
 - Groß und klein ist gleich, ß und ss auch. Ohne Akzente getippt findet ein Wort auch die Schreibung mit; mit Umlaut getippt findet es nur diese.
 - Durchsucht wird der Text, wie er in der Datei steht: `fett gedruckt` findet `**fett** gedruckt` nicht als zusammenhängende Wörter.
 - Zuerst kommt eine Notiz, die genau so heißt, dann eine mit genau so einem weiteren Namen, dann Teile von Namen, Treffer in Überschriften und im Text. Ein einzelner Buchstabe wird nur in Namen gesucht.
 - „Nur auf dieser Seite“ (Strg+F) sucht genau das, was im Feld steht, in der offenen Notiz und in allem, was sie einbettet, und führt zur Stelle in der Seite. Die Suche des Browsers kann das nicht, weil nur gezeichnet ist, was auf dem Bildschirm steht; ein zweites Strg+F im Feld öffnet sie trotzdem. Die Suche endet, wenn eine andere Notiz geöffnet wird.
+- Fehlen Texte auf diesem Gerät, steht sofort da, was es selbst findet: in seinen Texten und in Namen, Ordnern, weiteren Namen und Tags aller Notizen. Nach 150 ms ohne Tippen fragt es den Server und setzt beides zu einer Liste zusammen, in derselben Reihenfolge wie auf einem Gerät mit allen Notizen. Für eine Notiz, deren Text hier ist, gilt das Gerät, denn es kennt auch, was noch nicht gesendet ist. Ein einzelner Buchstabe braucht den Server nicht.
+- Ohne Verbindung sagt die Liste: „Ohne Verbindung: Im Text durchsucht sind nur die X von Y Notizen auf diesem Gerät.“ Sie sagt auch, wenn der Server nicht antwortet oder selbst noch nicht alles gelesen hat. Kommt etwas Neues dazu, fragt eine offene Suche höchstens alle 3 Sekunden noch einmal.
+- „Nur auf dieser Seite“ fragt nie den Server. Fehlt der Text einer eingebetteten Notiz, sagt die Liste, wie viele das sind.
 - Die Stelle wird 5 Sekunden lang hervorgehoben. Das ist nur Anzeige und ändert die Notiz nie.
 
 **Tags.** Ein Tag ist `#` und danach alles bis zu einem Leerzeichen oder Satzzeichen; `/`, `-` und `_` gehören dazu, und mindestens ein Zeichen darf keine Ziffer sein. Davor steht ein Leerzeichen oder nichts. In Code, Formeln, Adressen und dem Text eines Links ist es keiner. Dazu kommen `tags` und `tag` im Kopfbereich, als Liste oder in einer Zeile. Groß und klein ist gleich, `#Tee` findet auch `#Tee/Grün`. Was gezählt wird, ist genau das, was der Editor als Tag zeigt: Beides liest dieselbe Grammatik. Tags umbenennen geht nicht, Tags aus eingebetteten Notizen zählen nur für diese. Ausnahme gegenüber Obsidian: `%%Kommentare%%` kennt Vault noch nicht und zählt Tags darin mit.
 
 **Schnellöffner.** Strg+O oder die Lupe: ein paar Buchstaben eines Namens oder weiteren Namens, auch mit Lücken, solange sie Wortanfänge treffen. Ohne Eingabe stehen dort die zuletzt geöffneten; der Browser merkt sich dafür nur ihre Nummern (`localStorage`). Von hier aus lässt sich auch in allen Texten suchen, ein Anhang öffnen und eine Notiz anlegen (Umschalt+Enter).
 
-**Vorschläge.** Beim Tippen von `[[` stehen Notizen (auch mit ihrem weiteren Namen) und Anhänge zur Wahl, nach `[[Notiz#` deren Überschriften, nach `[[Notiz#^` markierte Absätze, nach `#` die vorhandenen Tags, nach `/` am Zeilenanfang oder hinter einem Leerzeichen, was sich einfügen lässt. In Code, Formeln und für `#` und `/` auch im Kopfbereich bleibt es still. Enter, Tab oder ein Tipp übernimmt, Esc schließt, und ohne Auswahl bleibt der Text, wie er getippt ist. Die Reihenfolge ist die des Schnellöffners.
+**Vorschläge.** Beim Tippen von `[[` stehen Notizen (auch mit ihrem weiteren Namen) und Anhänge zur Wahl, nach `[[Notiz#` deren Überschriften, nach `[[Notiz#^` markierte Absätze, nach `#` die vorhandenen Tags, nach `/` am Zeilenanfang oder hinter einem Leerzeichen, was sich einfügen lässt. In Code, Formeln und für `#` und `/` auch im Kopfbereich bleibt es still. Enter, Tab oder ein Tipp übernimmt, Esc schließt, und ohne Auswahl bleibt der Text, wie er getippt ist. Die Reihenfolge ist die des Schnellöffners. Überschriften und Absätze einer Notiz, deren Text nicht hier ist, holt das Gerät erst; ohne Verbindung gibt es dafür keine Vorschläge.
 
 - Geschrieben wird der kürzeste Link, der eindeutig zu dieser Notiz führt, nach derselben Regel, nach der Links gefunden werden. In Tabellen steht vor dem zweiten Namen `\|`. Ist der Link schon geschlossen, wird nur der Name ersetzt.
 - Gibt es eine Überschrift mehrmals, steht im Link auch die darüber: `[[Notiz#Oben#Kurz]]`.
@@ -373,7 +424,7 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 
 **Formatieren.** Am Touchscreen steht eine Leiste über der Tastatur, solange die Schreibmarke in einer Notiz steht, am PC nur, wenn sie mit „Formatieren“ eingeschaltet wurde (`localStorage`). Das Blatt für Embeds steht auf ihr. Fett und Ähnliches gilt für die Auswahl oder das Wort an der Schreibmarke, Zeile für Zeile und ohne Listenpunkt und `>`; noch einmal gedrückt nimmt es die Zeichen weg. Am Ende eines fetten Wortes führt der Knopf hinaus, damit es normal weitergeht. Tab rückt Listen mit einem Tabulator ein, wie Obsidian, und springt in Tabellen zur nächsten Zelle.
 
-**Vorlagen.** Jede Notiz in einem Ordner namens `Vorlagen`, `Vorlage`, `Templates` oder `Template` ist eine. Ersetzt werden `{{title}}`, `{{date}}` (TT.MM.JJJJ), `{{time}}` und beide mit eigenem Format wie `{{date:dddd, D. MMMM YYYY}}`; alles andere bleibt stehen. Eigenschaften der Vorlage kommen in den Kopfbereich der Notiz. Welche es dort schon gibt, bleiben, wie sie sind, auch Listen. Ist nur ein Abschnitt der Notiz offen, kommt nur der Text, und die Website sagt es.
+**Vorlagen.** Jede Notiz in einem Ordner namens `Vorlagen`, `Vorlage`, `Templates` oder `Template` ist eine. Ersetzt werden `{{title}}`, `{{date}}` (TT.MM.JJJJ), `{{time}}` und beide mit eigenem Format wie `{{date:dddd, D. MMMM YYYY}}`; alles andere bleibt stehen. Eigenschaften der Vorlage kommen in den Kopfbereich der Notiz. Welche es dort schon gibt, bleiben, wie sie sind, auch Listen. Ist nur ein Abschnitt der Notiz offen, kommt nur der Text, und die Website sagt es. Liegt der Text der Vorlage nicht auf diesem Gerät, holt es ihn zuerst; die Stelle bleibt dabei die, an der die Schreibmarke stand.
 
 **Auswahl als neue Notiz.** Strg+Umschalt+X oder der Knopf in der Leiste legt eine Notiz mit dem markierten Text an, vorgeschlagen im selben Ordner. Ganze Zeilen werden durch `![[Name]]` ersetzt, ein Stück einer Zeile oder eingerückte Punkte durch `[[Name]]`. Zuerst entsteht die neue Notiz, dann verschwindet der Text an der alten Stelle; bricht etwas ab, steht er doppelt da, nie nirgends. Das geht auch ohne Verbindung. Rückgängig bringt den Text zurück, die neue Notiz bleibt. Links im Text auf eine Überschrift, die zurückbleibt, bekommen den Namen der alten Notiz; Links aus anderen Notizen auf eine Überschrift, die mitgeht, zeigen danach ins Leere.
 
@@ -492,6 +543,8 @@ Mit `--demo` liegen Datenbank und Notizen in `<state>/demo/` und nirgends sonst;
 ## Tests
 
 Tests der Website laufen gegen den echten Server mit der gebauten Website. Jeder Test startet einen eigenen Server mit eigenem Temp-Ordner und Port 0. Mit `VAULT_IMAGE` laufen die Gesamttests gegen das Docker-Image, mit `VAULT_TESTDATA` zusätzlich gegen eine Kopie eines echten Notizordners. Die Notizen für den Großtest legt der Test selbst an, nicht die Website.
+
+Für Geräte mit einem Teil der Notizen (`lean*.spec.ts`): `SEEDS=4,5,6` gibt dem Zufallstest andere Startwerte, `VAULT_OLD_WEB` ist der Ordner einer Website von früher (gebaut mit `npx vite build --mode test`), die sich mit der neuen einen Browser teilt, `VAULT_LARGE` ein großer Vault aus `web/tests/load/make-vault.mjs`, mit dem ein gebremstes Handy bestimmte Zeiten einhalten muss (dazu `VAULT_SERVER=../target/release/vault-server`). Wie lange etwas dauert, misst `web/tests/load/measure.mjs`.
 
 ## Bewusst nicht dabei
 

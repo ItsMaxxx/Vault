@@ -58,6 +58,8 @@ function compare(whole: boolean): string[] {
   for (let i = 1; i < list.length; i++) if (steps(list[i - 1].key, list[i].key) > 0) wrong.push(`order of tags: ${list[i - 1].key}, ${list[i].key}`)
   for (const note of all) same(`linksTo ${note.path}`, v.linksTo(note).map((l: any) => [l.from.path, l.places.map((p: any) => p.name)]),
     known.filter(([from]) => from !== note).map(([from, { links }]) => [from.path, links.filter((l: any) => l.name && find(l.name) === note).map((l: any) => l.name)]).filter(([, places]) => places.length))
+  for (const note of all) same(`embeddedIn ${note.path}`, v.embeddedIn(note).map((n: any) => n.path).sort(),
+    known.filter(([from, { links }]) => from !== note && links.some((l: any) => l.embed && l.name && find(l.name) === note)).map(([from]) => from.path).sort())
   const uses: Record<string, number> = {}
   for (const [, { properties }] of known) for (const p of properties) uses[p.key.toLowerCase()] = (uses[p.key.toLowerCase()] ?? 0) + 1
   same('allProperties', [...v.allProperties()].map(([k, p]: any) => [k, p.count]).sort(), Object.entries(uses).sort())
