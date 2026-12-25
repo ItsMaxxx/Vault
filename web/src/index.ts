@@ -155,19 +155,23 @@ function learn(note: Note, now: Content | undefined) {
 /** The notes with a link to something of this name, see `lastName`. */
 const linking = new Map<string, Set<Note>>()
 const linkedNames = (content: Content | undefined) => new Set(content?.links.filter(l => l.name).map(l => lastName(l.name)))
-/** All notes with a link that may lead to this path. */
-export const mayLinkTo = (path: string): Note[] => [...linking.get(lastName(path)) ?? []].sort((a, b) => known.get(a)!.nth - known.get(b)!.nth)
+/** The links of a note by `lastName`, as soon as somebody asks for them. A note with a list of all others has thousands. */
+const byLast = new WeakMap<Content, Map<string, Place[]>>()
+/** All notes with links that lead to this path, as far as `leads` says so. */
+export function linkingTo(path: string, leads: (name: string) => boolean): { from: Note; places: Place[] }[] {
+  const last = lastName(path), found = []
+  for (const from of linking.get(last) ?? []) {
+    const content = known.get(from)!
+    let links = byLast.get(content)
+    if (!links) byLast.set(content, links = Map.groupBy(content.links.filter(l => l.name), l => lastName(l.name)))
+    const places = links.get(last)!.filter(l => leads(l.name))
+    if (places.length) found.push({ from, places, nth: content.nth })
+  }
+  return found.sort((a, b) => a.nth - b.nth)
+}
 
 /** All places in other notes that lead to this one. Empty while the notes are still being read for the first time. */
-export function linksTo(note: Note): { from: Note; places: Place[] }[] {
-  const found = []
-  for (const from of mayLinkTo(note.path)) {
-    if (from === note) continue
-    const places = known.get(from)!.links.filter(l => l.name && findNote(l.name) === note)
-    if (places.length) found.push({ from, places })
-  }
-  return found
-}
+export const linksTo = (note: Note) => linkingTo(note.path, name => findNote(name) === note).filter(({ from }) => from !== note)
 /** All notes are here and have been read. */
 export const allRead = () => !unread.size && !stale.size && !reading && !undone.unloaded.size
 

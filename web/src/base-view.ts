@@ -119,8 +119,9 @@ class BaseView {
     ].filter(Boolean)
     const most = whole.has(key) ? Infinity : MOST
 
-    // The definition, and everything that comes from the notes.
-    const now = JSON.stringify([this.read, widget.editAt, view.state.readOnly, problems, shown?.name, total, most, groups.map(g => [g.value === undefined ? 0 : signOf(g.value), g.rows.map(r => [r.file.path, signOf(r.image), r.values.map(signOf)])])])
+    // The definition, and everything that comes from the notes, as far as it is drawn.
+    const now = JSON.stringify([this.read, widget.editAt, view.state.readOnly, problems, shown?.name, total, most,
+      [...rowsOf(groups, most)].map(({ group: g, rows }) => [g.value === undefined ? 0 : signOf(g.value), g.rows.length, rows.map(r => [r.file.path, signOf(r.image), r.values.map(signOf)])])])
     if (now === this.drawn) return
     this.drawn = now
     this.notice.textContent = problems.join(' ')

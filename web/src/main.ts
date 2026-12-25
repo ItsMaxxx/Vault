@@ -10,6 +10,7 @@ import { askProperty, focusText } from './panel'
 import { remember } from './names'
 import './quick'
 import { showWords, wordsLater } from './bar'
+import * as probe from './probe'
 import { showHits } from './reveal'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
@@ -270,7 +271,7 @@ function showStatus() {
   const local = unsent ? `${count(unsent, 'Änderung', 'Änderungen')} nur auf diesem Gerät` : ''
   const missing = undone.incomplete.size
   const attached = waitingCount()
-  const { all: allFiles, here, full } = keptStatus()
+  const { all: allFiles, here, full } = sync.state === 'online' && !missing && keepsAll() ? keptStatus() : { all: 0, here: 0, full: false }
   const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused || old.length || oldFiles.length
   const text = [
     wrong || guard.breaches ? 'Fehler in der Anzeige, bitte neu laden' : '',
@@ -288,7 +289,7 @@ function showStatus() {
       return `„${v.name}“: ${count(notes + files, 'Änderung', 'Änderungen')} nur auf diesem Gerät`
     }),
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
-    sync.state === 'online' && !missing && keepsAll() && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
+    sync.state === 'online' && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
     sync.state === 'online' && !storing && !unsent && !attached && !missing && !bad && !elsewhere.size ? 'Alles auf dem Server' : '',
     sync.problems.length ? count(sync.problems.length, 'Hinweis zum Ordner', 'Hinweise zum Ordner') : '',
     import.meta.env.MODE === 'test' ? `geöffnet in ${openedIn} ms` : ''
@@ -387,4 +388,4 @@ async function lookBack() {
 for (const known of [onVault, onVaults]) known.add(() => { lookBack().catch(console.warn) })
 start().catch(error => { console.error(error); sync.broken = true; showStatus() })
 
-if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded } })
+if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded, ...probe } })
