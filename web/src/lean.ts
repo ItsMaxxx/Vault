@@ -11,7 +11,7 @@ import { live } from './views'
 // Here is decided which, and what goes again. Rules: docs/speichern-und-abgleich.md, "Nur was gebraucht wird".
 
 /** „Automatisch“ means only what is needed above one of these. How they were found stands in the contract. */
-export const LIMIT = { notes: 5000, bytes: 50e6 }
+export const LIMIT = { notes: 5000, bytes: 25e6 }
 /** Below this part of it all notes come again. In between everything stays as it is, so that a device does not change back and forth. */
 const BACK = .8
 /** So many texts stay on the device besides those that somebody wants to keep. What was used for less than `rests` does not go: another window may be about to write in it. */

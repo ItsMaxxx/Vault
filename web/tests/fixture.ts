@@ -10,6 +10,9 @@ import { join, resolve } from 'node:path'
 const image = process.env.VAULT_IMAGE
 const docker = (...args: string[]) => execFileSync('docker', args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
 
+/** For tests with a large vault: `cargo build --release`. */
+const program = process.env.VAULT_SERVER ?? '../target/debug/vault-server'
+
 /** Docker gives a container a new random port at every start, but a page must find its server again. */
 const freePort = () => new Promise<number>(ok => {
   const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address() as AddressInfo; s.close(() => ok(port)) })
@@ -35,7 +38,7 @@ export class Server {
     if (this.login && !this.url) this.url = `http://localhost:${await freePort()}`
     const options = { stdio: ['ignore', 'pipe', 'inherit'] as ['ignore', 'pipe', 'inherit'], windowsHide: true }
     const child = this.process = image ? spawn('docker', ['start', '--attach', this.container], options)
-      : spawn('../target/debug/vault-server', ['--state', this.state, '--web', web,
+      : spawn(program, ['--state', this.state, '--web', web,
         '--port', new URL(this.url || 'http://x:0').port || '0', ...this.demo ? ['--demo'] : ['--notes', this.notes], ...this.login ? ['--origin', this.url] : []], options)
     const url = await new Promise<string>((ok, no) => {
       let output = ''

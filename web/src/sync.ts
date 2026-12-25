@@ -388,7 +388,8 @@ async function load(id: string) {
   }
   adopt(entries.filter(e => e.pending))
   // The same without even a row.
-  const stray = packed ? [...settled.keys()].filter(doc => !rows.some(r => r.id === doc)) : []
+  const there = new Set(rows.map(r => r.id))
+  const stray = packed ? [...settled.keys()].filter(doc => !there.has(doc)) : []
   if (stray.length) void save(async w => { for (const doc of stray) if (!await result(w.docs.count(doc))) await dropSettled(w, doc) })
   for (const f of onVault) await f(id)
   namesChanged()
