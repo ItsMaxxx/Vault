@@ -425,6 +425,38 @@ async fn nothing_is_lost_between_list_and_updates() {
 }
 
 #[tokio::test]
+async fn a_device_that_was_here_before_gets_only_what_has_changed() {
+    let server = server(false).await;
+    let (mut a, welcome) = server.device_and_welcome().await;
+    assert!(welcome["run"].is_string() && welcome.get("partial").is_none() && welcome.get("gone").is_none(), "{welcome}");
+    assert_eq!(welcome["size"], json!({ "notes": 0, "bytes": 0 }));
+    let mut ids = Vec::new();
+    for path in ["Tee.md", "Kaffee.md", "Wasser.md"] {
+        ids.push(a.write(path, "x").await.0);
+    }
+    let (_, before) = server.device_and_welcome().await;
+    a.ask(json!({ "t": "rename", "id": ids[0], "path": "Grüner Tee.md" })).await;
+    let mut b = server.device().await;
+    a.ask(json!({ "t": "delete", "id": ids[1] })).await;
+    let seq = b.next().await.json()["seq"].clone();
+    let all = server.device_and_welcome().await.1;
+    assert_eq!(seq, all["seq"], "others know how far they are");
+
+    let hello = json!({ "t": "hello", "proto": 1, "lean": true, "run": before["run"], "since": before["seq"], "seen": before["seq"] });
+    let (_, part) = Device::hello_with(server.port, hello.clone()).await;
+    assert_eq!((&part["partial"], &part["gone"], part["docs"].as_array().unwrap().len()), (&json!(true), &json!([ids[1]]), 1));
+    assert_eq!((&part["docs"][0]["path"], &part["seq"], &part["size"]), (&json!("Grüner Tee.md"), &all["seq"], &all["size"]));
+
+    for (name, value) in
+        [("run", json!(Uuid::now_v7())), ("since", json!(99)), ("seen", json!(99)), ("run", Value::Null), ("seen", Value::Null)]
+    {
+        let mut other = hello.clone();
+        other[name] = value;
+        assert_eq!(Device::hello_with(server.port, other).await.1, all, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_device_may_ask_for_everything_at_once() {
     let server = server(false).await;
     let mut a = server.device().await;

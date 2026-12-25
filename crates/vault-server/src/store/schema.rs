@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::history::{Version, encode, hash_of, version};
-use super::{authorship, connect, now};
+use super::{authorship, connect, links, now, since};
 use crate::accounts;
 
 /// Schema 1. Schema 2 added `authorship` and the account, which schema 3 moved into a database of its own.
@@ -101,6 +101,8 @@ pub(super) fn open(database: &Path, id: Uuid) -> Result<Connection> {
         tx.execute("INSERT INTO meta VALUES ('vault', ?)", [id])?;
     }
     migrate(&tx, new)?;
+    tx.execute_batch(since::TABLES)?;
+    tx.execute_batch(links::TABLES)?;
     tx.commit()?;
     give_back_space(&db);
     // If the server was cut off right after a note was removed for good, it would still be in there.

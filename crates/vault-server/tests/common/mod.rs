@@ -195,8 +195,12 @@ pub struct Device {
 impl Device {
     /// The device and the welcome it got.
     pub async fn hello(port: u16) -> (Device, Value) {
+        Device::hello_with(port, json!({ "t": "hello", "proto": 1 })).await
+    }
+
+    pub async fn hello_with(port: u16, hello: Value) -> (Device, Value) {
         let mut device = Device::connect(port).await.unwrap();
-        device.json(json!({ "t": "hello", "proto": 1 })).await;
+        device.json(hello).await;
         let welcome = device.next().await.json();
         (device, welcome)
     }

@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::accounts::Who;
 use crate::attachments::{MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
-use crate::store::{Damaged, HEAD, MAX_UPDATE, PART, Store, now};
+use crate::store::{Damaged, HEAD, Known, MAX_UPDATE, PART, Store, now};
 use crate::vaults::{Vault, Vaults};
 
 /// Once an hour, measured in half minutes.
@@ -50,14 +50,44 @@ const PIECE: usize = 16_000;
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Command {
-    Hello { proto: u32 },
-    Create { id: Uuid, path: String },
-    Rename { id: Uuid, re: u64, path: String },
-    Undo { id: Uuid, re: u64, step: Option<i64> },
-    Delete { id: Uuid, re: u64 },
-    Restore { id: Uuid, re: u64 },
-    Purge { id: Uuid, re: u64 },
-    Revert { id: Uuid, re: u64, rev: i64 },
+    /// The rest only comes from a device that already knows the notes as they were, see `Known`.
+    Hello {
+        proto: u32,
+        run: Option<Uuid>,
+        since: Option<i64>,
+        seen: Option<i64>,
+    },
+    Create {
+        id: Uuid,
+        path: String,
+    },
+    Rename {
+        id: Uuid,
+        re: u64,
+        path: String,
+    },
+    Undo {
+        id: Uuid,
+        re: u64,
+        step: Option<i64>,
+    },
+    Delete {
+        id: Uuid,
+        re: u64,
+    },
+    Restore {
+        id: Uuid,
+        re: u64,
+    },
+    Purge {
+        id: Uuid,
+        re: u64,
+    },
+    Revert {
+        id: Uuid,
+        re: u64,
+        rev: i64,
+    },
     Ping,
 }
 
@@ -85,6 +115,7 @@ pub async fn serve(listener: TcpListener, vaults: Vaults, web: &Path, access: Ac
             sleep(Duration::from_secs(30)).await;
             for vault in regular.all() {
                 let _ = vault.store.ask(|s| s.save_revisions(now())).await;
+                while matches!(vault.store.ask(|s| s.prepare_links()).await, Ok(false)) {}
                 if round.is_multiple_of(CLEANING) {
                     let _ = vault.store.ask(|s| s.clean_up(now())).await;
                 }
@@ -241,10 +272,12 @@ async fn connection(mut socket: WebSocket, vaults: Vaults, vault: Arc<Vault>, wh
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     let Some(Ok(Message::Text(hello))) = timeout(PING, socket.recv()).await? else { bail!("no hello") };
-    let Command::Hello { proto: 1 } = serde_json::from_str(&hello)? else { bail!("no hello") };
+    let Command::Hello { proto: 1, run, since, seen } = serde_json::from_str(&hello)? else { bail!("no hello") };
+    // Without all of it nobody can tell whether the device means this very database.
+    let known = run.zip(since).map(|(run, seq)| Known { run, seq, seen: seen.unwrap_or(i64::MAX) });
     let (queue, mut waiting) = mpsc::channel(QUEUE);
     let window = queue.downgrade();
-    store.ask(move |s| s.connect(conn, queue, who)).await?;
+    store.ask(move |s| s.connect_since(conn, queue, who, known)).await?;
     if let Some(who) = who {
         // It was allowed in before, but that may have changed since then. Nothing has been sent yet.
         vaults.accounts().ask(move |a| a.enter(conn, who, window)).await?;

@@ -2,8 +2,10 @@
 
 mod authorship;
 mod history;
+mod links;
 mod marks;
 mod schema;
+mod since;
 mod steps;
 mod trash;
 
@@ -11,6 +13,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,6 +31,7 @@ use crate::crdt::{Applied, Note, check};
 use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, Times, WriteJob};
 use authorship::Author;
 pub use history::Damaged;
+pub use since::{Changed, Changes, Known};
 pub use steps::{Relinked, Renamed};
 
 /// Jobs that share a transaction, and jobs that may wait for the next one.
@@ -74,6 +78,11 @@ impl Handle {
         Ok(Handle(jobs))
     }
 
+    /// For somebody who must not keep the store alive.
+    pub fn downgrade(&self) -> Weak {
+        Weak(self.0.downgrade())
+    }
+
     /// The answer comes after the commit.
     pub async fn ask<T: Send + 'static>(&self, f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static) -> Result<T> {
         let (job, answer) = job(f);
@@ -101,6 +110,15 @@ impl Handle {
             Box::new(|| {})
         });
         self.0.send(job).await.map_err(|_| anyhow!("the store has stopped"))
+    }
+}
+
+/// A `Handle` that lets the store end when everybody else has gone.
+pub struct Weak(mpsc::WeakSender<Job>);
+
+impl Weak {
+    pub fn upgrade(&self) -> Option<Handle> {
+        self.0.upgrade().map(Handle)
     }
 }
 
@@ -138,6 +156,16 @@ pub struct Store {
     returned: HashSet<Uuid>,
     /// Something was removed for good and is still in the file beside the database.
     wipe_log: bool,
+    /// The number of this start, see `since`.
+    run: Uuid,
+    /// Whether there is an index, so that devices need not have all texts.
+    lean: bool,
+    /// Wakes the index after a commit that changed notes.
+    index: Option<SyncSender<()>>,
+    changed: Cell<bool>,
+    /// Renames as it was done before `links`, to compare with.
+    #[cfg(test)]
+    reads_all: bool,
 }
 
 struct Row {
@@ -154,8 +182,10 @@ struct Row {
 
 impl Store {
     fn open(database: &Path, id: Uuid) -> Result<Store> {
+        let db = schema::open(database, id)?;
         Ok(Store {
-            db: schema::open(database, id)?,
+            run: since::begin_run(&db)?,
+            db,
             file: database.to_owned(),
             conns: HashMap::new(),
             outbox: Vec::new(),
@@ -166,6 +196,11 @@ impl Store {
             last: Cell::new((0, 0)),
             returned: HashSet::new(),
             wipe_log: false,
+            lean: false,
+            index: None,
+            changed: Cell::new(false),
+            #[cfg(test)]
+            reads_all: false,
         })
     }
 
@@ -173,6 +208,12 @@ impl Store {
         while let Some(first) = jobs.blocking_recv() {
             match self.batch(first, &mut jobs) {
                 Ok(done) => {
+                    if self.changed.take()
+                        && let Some(index) = &self.index
+                    {
+                        // If it is still busy with the change before, it looks for more afterwards.
+                        let _ = index.try_send(());
+                    }
                     // If this does not work now, it does after the next change or at the next start.
                     if self.wipe_log && schema::empty_log(&self.db).is_ok() {
                         self.wipe_log = false;
@@ -294,12 +335,21 @@ impl Store {
     }
 
     fn next_seq(&self) -> Result<i64> {
+        self.changed.set(true);
         Ok(self.db.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?)
     }
 
-    fn live_keys(&self) -> Result<HashSet<String>> {
-        let mut query = self.db.prepare_cached("SELECT path_key FROM docs WHERE deleted_at IS NULL")?;
-        Ok(query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    /// This path or one like it that no living note has.
+    fn free(&self, wanted: &str) -> Result<String> {
+        let failed = Cell::new(None);
+        let path = free_path(wanted, |path| match self.at_path(path) {
+            Ok(note) => note.is_some(),
+            Err(e) => {
+                failed.set(Some(e));
+                false
+            }
+        });
+        failed.take().map_or(Ok(path), Err)
     }
 
     /// The living note at this path.
@@ -348,8 +398,7 @@ impl Store {
     }
 
     fn revive(&mut self, row: &Row) -> Result<()> {
-        let taken = self.live_keys()?;
-        let path = if taken.contains(&path_key(&row.path)) { free(&row.path, &taken) } else { row.path.clone() };
+        let path = if self.at_path(&row.path)?.is_some() { self.free(&row.path)? } else { row.path.clone() };
         self.put_at(row.id, &path)
     }
 
@@ -413,20 +462,39 @@ impl Store {
         let delete =
             "UPDATE docs SET deleted_at = max(?, ifnull((SELECT value FROM meta WHERE key = 'cleaned_at'), 0)), seq = ? WHERE id = ?";
         self.db.execute(delete, params![now(), seq, row.id])?;
-        self.broadcast(None, Message::text(gone_message(row.id).to_string()));
+        let mut message = gone_message(row.id);
+        message["seq"] = seq.into();
+        self.broadcast(None, Message::text(message.to_string()));
         Ok(())
     }
 
     // ---- devices
 
-    /// List and subscription in one step, so that nothing is lost in between.
     pub fn connect(&mut self, conn: u64, queue: mpsc::Sender<Message>, who: Option<Who>) -> Result<()> {
-        let vault = self.vault_id()?;
+        self.connect_since(conn, queue, who, None)
+    }
+
+    /// List and subscription in one step, so that nothing is lost in between. A device that knows the list as it was in this database at some
+    /// moment gets only what is different now.
+    pub fn connect_since(&mut self, conn: u64, queue: mpsc::Sender<Message>, who: Option<Who>, known: Option<Known>) -> Result<()> {
+        let since = match known {
+            Some(known) if self.knows(known)? => Some(known.seq),
+            _ => None,
+        };
+        let mut welcome = self.list(since)?;
+        let (notes, bytes) = self.size()?;
         let seq = self.seq()?;
-        let mut query = self.db.prepare(&format!("SELECT {LISTED} FROM docs WHERE deleted_at IS NULL"))?;
-        let docs: Value = query.query_map([], listed)?.collect::<rusqlite::Result<_>>()?;
-        drop(query);
-        let mut welcome = json!({ "t": "welcome", "vault": vault, "seq": seq, "docs": docs, "problems": self.problems });
+        for (name, value) in [
+            ("t", json!("welcome")),
+            ("vault", json!(self.vault_id()?)),
+            ("seq", json!(seq)),
+            ("run", json!(self.run)),
+            ("size", json!({ "notes": notes, "bytes": bytes })),
+            ("lean", json!(self.lean)),
+            ("problems", json!(self.problems)),
+        ] {
+            welcome[name] = value;
+        }
         welcome["files"] = json!(self.attachments.as_ref().map(|all| all.values().map(attachment_json).collect::<Vec<_>>()));
         welcome["attachments"] = json!(self.attachment_folder);
         if let Some(who) = who {
@@ -440,6 +508,22 @@ impl Store {
     /// Closes the windows of all devices that may not stay. What waits from them is not done any more.
     pub fn close(&mut self, stays: impl Fn(Who) -> bool) {
         self.conns.retain(|_, c| c.who.is_none_or(&stays));
+    }
+
+    /// Who wants to know about every change from now on. What was there before has to be asked for.
+    pub fn watch(&mut self) -> Receiver<()> {
+        let (wake, wakes) = sync_channel(1);
+        self.index = Some(wake);
+        wakes
+    }
+
+    pub fn set_lean(&mut self, lean: bool) {
+        self.lean = lean;
+    }
+
+    /// Where the database is.
+    pub fn file(&self) -> &Path {
+        &self.file
     }
 
     /// Tells every window something that is not about a note.
@@ -529,7 +613,7 @@ impl Store {
                 self.send_json(conn, message)
             }
             None => {
-                let path = free(path, &self.live_keys()?);
+                let path = self.free(path)?;
                 let times = Times { created: now(), edited: now() };
                 self.insert(id, &path, &TextFile { text: String::new(), bom: false, crlf: false }, times)?;
             }
@@ -626,7 +710,7 @@ impl Store {
         if file.is_some_and(|f| path_key(&f) == path_key(path)) {
             return Ok(Outcome::Taken);
         }
-        let new = free(&row.path, &self.live_keys()?);
+        let new = self.free(&row.path)?;
         self.put_at(id, &new)?;
         Ok(Outcome::Done)
     }
@@ -687,7 +771,7 @@ impl Store {
         let Some(id) = id else {
             // Its note was removed for good, but somebody still writes. From now on that is a note of its own.
             let id = Uuid::now_v7();
-            let path = free(path, &self.live_keys()?);
+            let path = self.free(path)?;
             self.insert(id, &path, file, Times { created: now(), edited: now() })?;
             self.add_revision(id, "import", &path, &file.text, None)?;
             let own =
@@ -760,7 +844,7 @@ impl Store {
 
     fn occupied(&mut self, id: Uuid) -> Result<()> {
         let row = self.row(id)?.context("a note is missing")?;
-        self.put_at(id, &free(&row.path, &self.live_keys()?))
+        self.put_at(id, &self.free(&row.path)?)
     }
 
     fn next_write(&self, id: Uuid) -> Result<Option<WriteJob>> {
@@ -957,10 +1041,6 @@ pub fn now() -> i64 {
 
 fn kept(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
     Ok(Kept { name: row.get(0)?, id: row.get(1)?, path: row.get(2)?, hash: row.get(3)?, size: row.get::<_, i64>(4)? as usize })
-}
-
-fn free(wanted: &str, taken: &HashSet<String>) -> String {
-    free_path(wanted, |path| taken.contains(&path_key(path)))
 }
 
 /// What devices get to know about a note without its content.

@@ -8,6 +8,9 @@ use std::{
     ops::Range,
 };
 
+/// Raise this whenever `links`, `Link::name` or `last_part` find something else than before: the server keeps what they have found.
+pub const RULES: i64 = 1;
+
 /// Fenced blocks whose content a plugin renders as Markdown.
 const MARKDOWN_BLOCKS: [&str; 2] = ["col", "col-md"];
 
@@ -418,6 +421,12 @@ fn target_key(target: &str) -> String {
 
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The last part of a path or of a link's name, as links are compared. A link can only mean a note with the same one.
+pub fn last_part(target: &str) -> String {
+    let key = target_key(target);
+    file_name(&key).to_owned()
 }
 
 fn matches(key: &str, target: &str) -> bool {

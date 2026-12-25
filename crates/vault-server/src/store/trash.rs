@@ -72,7 +72,7 @@ impl Store {
         self.forget_in_steps(&ready)?;
         for id in ready {
             self.db.execute("UPDATE marks SET missing = missing + 1 WHERE id IN (SELECT mark_id FROM mark_docs WHERE doc_id = ?)", [id])?;
-            for table in ["mark_docs", "revisions", "authorship"] {
+            for table in ["mark_docs", "revisions", "authorship", "doc_links"] {
                 self.db.execute(&format!("DELETE FROM {table} WHERE doc_id = ?"), [id])?;
             }
             // The folder still has to look whether somebody has written into these files.

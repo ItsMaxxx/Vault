@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -69,17 +69,22 @@ impl Store {
         if self.at_path(path)?.is_some_and(|other| other != id) {
             return Ok(Err("path_taken"));
         }
-        let mut query = self.db.prepare("SELECT id, path FROM docs WHERE deleted_at IS NULL")?;
-        let all = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(Uuid, String)>>>()?;
-        drop(query);
+        // Links with other names mean the same as before.
+        let mut linking = self.linking([&row.path, path])?;
+        linking.extend(undo.iter().flat_map(Targets::keys));
+        let mut linking: Vec<Uuid> = linking.into_iter().collect();
+        linking.sort();
+        let all = self.alike([&row.path, path])?;
+        #[cfg(test)]
+        let (all, linking) = if self.reads_all { self.everything()? } else { (all, linking) };
         let names = Names::new(all.iter().map(|(_, path)| path.as_str()));
         let after = Names::new(all.iter().map(|(other, was)| if *other == id { path } else { was.as_str() }));
         let step = self.begin_step(if undo.is_some() { "undo" } else { "rename" }, who)?;
         let mut concerned = Targets::new();
         self.put_at(id, path)?;
         // Also the note itself, it may link to its own headings.
-        for (id, _) in &all {
-            let other = self.row(*id)?.context("a note is missing")?;
+        for id in linking {
+            let Some(other) = self.row(id)?.filter(|other| !other.deleted) else { continue };
             let note = Note::load(&other.state)?;
             let text = note.text();
             let found = links(&text);

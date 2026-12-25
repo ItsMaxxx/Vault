@@ -20,6 +20,8 @@ crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenf�
                        store/schema.rs      Aufbau der Datenbank, Übernahme einer älteren
                        store/history.rs     Fassungen: speichern, prüfen, lesen
                        store/steps.rs       Umbenennen samt Links und wie man es zurücknimmt
+                       store/links.rs       welche Notizen ein Umbenennen angehen kann
+                       store/since.rs       was sich seit einem Moment geändert hat
                        store/marks.rs       Stände des ganzen Vaults
                        store/trash.rs       Papierkorb und endgültiges Löschen
                        store/authorship.rs  wer was geschrieben hat
@@ -116,6 +118,7 @@ Fehler: `name_invalid`, `name_taken`, `too_many`. Nach jeder Änderung bekommen 
 - Links sind `[[Ziel]]`, `![[Ziel]]`, `[Text](Ziel.md)` und `![Text](Ziel.md)`, auch im Kopfbereich, nicht in Code. Bei den letzten beiden ist das Ziel prozentkodiert oder steht in `<…>`; was einen Doppelpunkt hat oder mit `//` beginnt, führt ins Internet. `/`, `./` und `../` am Anfang zählen nirgends. Im Kopfbereich steht ein Apostroph in einem Text in einfachen Anführungszeichen doppelt, wie YAML es verlangt. Server und Website lesen Links mit eigenem Code, aber nach denselben Beispielen: `crates/vault-md/tests/links.json`.
 - Beim Umbenennen werden alle Links auf die Notiz angepasst, der Rest jeder Datei bleibt Zeichen für Zeichen gleich. Würde ein Link auf eine *andere* Notiz danach die umbenannte meinen, bekommt er so viele Ordner dazu, dass er weiter seine Notiz meint. Nur wenn so ein Ordner `#`, `|`, `[` oder `]` im Namen hat (das geht nur von außen), bleibt ein `[[…]]` stehen, denn dafür gibt es keine Schreibweise. Notizen im Papierkorb und Links hinter einem nie geschlossenen Codeblock werden nicht angepasst.
 - Auch im Yjs-Text ändert das Umbenennen nur die Ziele der Links. So bleibt, wo es ist, was jemand gleichzeitig daneben schreibt.
+- Der Server liest dafür nicht alle Notizen. Umbenennen kann nur Links ändern, deren Name so endet wie der alte oder der neue Pfad der Notiz; welche Notizen solche haben, steht in `doc_links`. Diese Liste entsteht nebenbei alle 30 Sekunden, was fehlt, holt das Umbenennen selbst nach. Das Ergebnis ist dasselbe, als läse er alle; ein Zufallstest vergleicht beides.
 
 ## Datenbank
 
@@ -137,6 +140,8 @@ Jeder Vault hat eine eigene Datenbank mit diesem Aufbau:
 - `purged(doc_id, seq, at)`: nur die Nummern der endgültig gelöschten Notizen.
 - `kept(name, doc_id, path, hash, state)`: ersetzte Dateien, in die noch jemand schreiben könnte (siehe „Aufheben“). Ohne `doc_id` ist die Notiz endgültig gelöscht.
 - `authorship`: siehe [anmeldung.md](anmeldung.md).
+- `runs(id, run, seq)`: jeder Start des Servers mit einer zufälligen Kennung und dem Stand von `seq` dabei, die letzten 1000. Daran erkennt der Server, ob jemand diese Datenbank meint, siehe „Nur was sich geändert hat“.
+- `doc_links(doc_id, names)`: zu jeder Notiz die letzten Teile der Namen, auf die sie verlinkt, je als Zahl mit 4 Byte. `meta.links_seq` sagt, bis wohin sie gelesen sind, `meta.links_rules`, nach welcher Fassung der Regeln (`RULES` in `links.rs`; steigt sie, werden alle neu gelesen).
 
 In `accounts.db` stehen `users`, `recovery_codes`, `passkeys`, `devices` (siehe [anmeldung.md](anmeldung.md)) und `vaults(number, id, name, folder)`.
 
@@ -217,7 +222,7 @@ Nutzlasten über 16 KB werden zerlegt: beliebig viele PART mit je höchstens 16 
 
 JSON vom Gerät:
 
-- `{"t":"hello","proto":1}` als erste Nachricht
+- `{"t":"hello","proto":1,"run"?,"since"?,"seen"?}` als erste Nachricht. Die letzten drei nennt nur ein Gerät, das die Liste schon hat, siehe „Nur was sich geändert hat“.
 - `{"t":"create","id","path"}`: anlegen. Gelingt immer: Der Server ersetzt verbotene Zeichen, kürzt und hängt bei belegtem Pfad ` 2`, ` 3` … an. Die Antwort ist immer `doc`, bei einer inzwischen gelöschten ID `gone`.
 - `{"t":"rename","id","path"}`: nur mit Verbindung. Passt alle Links auf die Notiz an, auch in ihr selbst.
 - `{"t":"undo","id","step"?}`: nimmt das letzte Umbenennen der Notiz zurück, mit `step` ein bestimmtes (oder ein Zurücknehmen).
@@ -233,13 +238,18 @@ Was `undo` tut, steht unter „Schritte“. Heißt die Notiz inzwischen anders o
 JSON vom Server:
 
 - `{"t":"signin","name"}`: Ein neues Gerät hat sich angemeldet.
-- `{"t":"welcome","vault","user","seq","docs":[{"id","path","seq","created","edited"}],"problems":[…],"files":[…],"attachments"}`: immer die vollständige Liste der nicht gelöschten Notizen. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
+- `{"t":"welcome","vault","user","seq","run","docs":[{"id","path","seq","created","edited"}],"partial"?,"gone"?,"size":{"notes","bytes"},"lean","problems":[…],"files":[…],"attachments"}`: die vollständige Liste der nicht gelöschten Notizen, mit `partial` nur die geänderten. `size` sagt immer, wie viele Notizen es gibt und wie groß sie zusammen sind (die Yjs-Zustände, also etwas mehr als der Text). `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
 - `{"t":"doc","id","path","seq","created","edited"}`: angelegt, umbenannt oder wiederhergestellt (`created` und `edited` in Millisekunden seit 1970); geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
-- `{"t":"gone","id"}`: gelöscht.
+- `{"t":"gone","id","seq"?}`: gelöscht. `seq` steht in der Meldung an alle.
 - `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `purge`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `not_deleted`, `damaged`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"files","all"?,"set":[{"path","v","size","w"?,"h"?}],"gone":[Pfade]}`: neue, geänderte und verschwundene Anhänge. Mit `all` gibt es keine anderen als die in `set`.
 - `{"t":"pong"}`
+
+**Nur was sich geändert hat.** Ein Gerät, das die Liste schon hat, muss sie nicht ganz noch einmal bekommen. Es merkt sich `run` und `seq` des letzten `welcome`, das es vollständig gespeichert hat, und nennt sie als `run` und `since`; dazu als `seen` die höchste `seq`, die es überhaupt schon gesehen hat (in `welcome`, `doc`, `gone`, UPDATE, DIFF oder ACK). Kennt der Server diesen Stand, enthält `welcome` `"partial":true`, in `docs` nur, was seither anders ist, und in `gone` die Nummern der Notizen, die seither in den Papierkorb kamen oder endgültig gelöscht wurden. Danach weiß das Gerät genau dasselbe wie nach einer vollständigen Liste.
+
+- Im Zweifel ist die Liste vollständig: wenn eine der drei Angaben fehlt, `run` unbekannt ist oder eine Zahl höher ist als alles, was es bis zum Ende dieses Laufs gab. Eine zurückgespielte ältere Kopie kann mit ihren Nummern schon weiter sein als das Gerät und trotzdem nichts von dem wissen, was es gesehen hat; an der Zahl allein wäre das nicht zu erkennen.
+- Eine Website von früher schickt nur `hello` mit `proto` und bekommt immer alles.
 
 Regeln des Servers:
 
