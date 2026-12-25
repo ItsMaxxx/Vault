@@ -47,7 +47,7 @@ async function show(still = chosen(info)) {
     return [...rows, more]
   }
   showInfo('Verlauf des Vaults',
-    el('p', 'muted', 'Ein Stand hält alle Notizen fest, wie sie gerade sind. Später kannst du damit vergleichen oder den ganzen Vault darauf zurücksetzen. Nur was inzwischen endgültig gelöscht ist, kommt nicht zurück. Bilder und andere Anhänge gehören nicht dazu.'),
+    el('p', 'muted', 'Ein Stand hält alle Notizen fest, wie sie gerade sind. Später kannst du damit vergleichen oder den ganzen Vault darauf zurücksetzen. Stände bleiben, bis du sie löschst, und solange bleiben auch gelöschte Notizen daraus im Papierkorb. Nur was du dort selbst endgültig löschst, kommt nicht zurück. Bilder und andere Anhänge gehören nicht dazu.'),
     form,
     el('h2', '', 'Festgehaltene Stände'),
     ...marks.length ? marks.map(m => {
@@ -104,7 +104,7 @@ async function open(mark: Mark) {
   })
   const remove = button('Stand löschen', async () => {
     const [still, here] = [same(info), same(dialog)]
-    if (!online() || !await sure('Stand löschen?', 'Stand löschen', `Auf „${mark.name}“ kannst du den Vault danach nicht mehr zurücksetzen.`, 'Die Notizen und ihr Verlauf bleiben, wie sie sind.')) return
+    if (!online() || !await sure('Stand löschen?', 'Stand löschen', `Auf „${mark.name}“ kannst du den Vault danach nicht mehr zurücksetzen.`, 'Die Notizen und ihr Verlauf bleiben, wie sie sind. Liegt eine davon im Papierkorb und braucht sie kein anderer Stand, gilt für sie wieder die Frist dort, mindestens aber 7 Tage.')) return
     if (!await change(`marks/${mark.id}`, undefined, 'DELETE')) return
     if (here()) drop(dialog)
     await show(still)
@@ -150,8 +150,7 @@ async function reset(mark: Mark) {
   if (!what.length) return toast(now.missing ? `Sonst ist alles schon wie in diesem Stand. ${lost(now.missing)[0].textContent}` : 'Dieser Stand ist genau der von jetzt.')
   if (!await sure(`Auf „${mark.name}“ zurücksetzen?`, 'Zurücksetzen', what.join('\n'), ...lost(now.missing).map(p => p.textContent!),
     'Bilder und andere Anhänge bleiben, wie sie sind.',
-    'Der Stand von jetzt wird vorher festgehalten. Du kannst das Zurücksetzen also später rückgängig machen.',
-    ...now.trash.length ? ['Was dabei in den Papierkorb kommt, löscht Vault aber nach 30 Tagen endgültig. Danach lässt es sich auch so nicht mehr zurückholen.'] : [])) return
+    'Der Stand von jetzt wird vorher festgehalten. Du kannst das Zurücksetzen also später rückgängig machen, solange du diesen Stand nicht löschst.')) return
   const done = await change(`marks/${mark.id}/reset`)
   if (!done) {
     // Perhaps only the answer got lost. Then the window shows it.
