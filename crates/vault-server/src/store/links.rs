@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS doc_links(doc_id BLOB PRIMARY KEY, names BLOB NOT NUL
 ";
 
 /// So many notes are read in one go.
-const PORTION: usize = 200;
+const PORTION: usize = 50;
 
 /// If two names have the same number, only a note more than needed is looked at. This must stay the same (FNV-1a).
 fn number(name: &str) -> [u8; 4] {

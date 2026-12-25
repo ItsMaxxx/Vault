@@ -137,6 +137,8 @@ async fn without_a_session_nothing_can_be_read_or_changed() {
         ("GET", server.at(&format!("docs/{id}/revisions"))),
         ("GET", server.at(&format!("docs/{id}/authors"))),
         ("GET", server.at("steps")),
+        ("GET", server.at("facts")),
+        ("GET", server.at("search?q=x")),
         ("GET", server.at("marks")),
         ("POST", server.at("marks")),
         ("POST", server.at("marks/1")),

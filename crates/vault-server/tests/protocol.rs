@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 use vault_server::crdt::{Applied, Note};
 use vault_server::folder::FolderStore;
+use vault_server::http::Access;
 
 fn ack_seq(message: In) -> u64 {
     u64::from_be_bytes(message.frame(ACK).1.try_into().unwrap())
@@ -538,6 +539,26 @@ async fn foreign_websites_are_refused() {
         ("evil.example", "http://evil.example"),
     ] {
         assert!(Device::connect_as(port, host, origin).await.is_err(), "{host} {origin}");
+    }
+}
+
+#[tokio::test]
+async fn the_index_is_as_closed_as_the_notes() {
+    let server = serve_with(Some("function facts() { return '{\"links\":[]}' }".into()), async |_| Access::Computer).await;
+    server.device().await.write("Tee.md", &"Wasser\n".repeat(500)).await;
+    while !get(&server, &server.at("search?q=wasser")).await.contains("\"total\":1") {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    for path in ["facts", "search?q=wasser"] {
+        let path = server.at(path);
+        assert_eq!(http(server.port, "evil.example", &path).await.0, 403);
+        let (status, head, _) = http(server.port, "localhost\r\nAccept-Encoding: gzip", &path).await;
+        assert_eq!(status, 200);
+        let expected =
+            ["content-encoding: gzip", "cache-control: no-store", "cross-origin-resource-policy: same-origin", "application/json"];
+        assert!(expected.iter().all(|line| head.contains(line)), "{head}");
+        let other = path.replace(&server.vault.to_string(), &Uuid::now_v7().to_string());
+        assert_eq!(http(server.port, "localhost", &other).await.0, 404);
     }
 }
 

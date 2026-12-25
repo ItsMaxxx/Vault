@@ -15,6 +15,7 @@ use vault_md::path::{check_path, path_key};
 use crate::accounts::{Accounts, Who};
 use crate::attachments::Attachments;
 use crate::folder::{Folder, FolderStore, exists, is_ours, real_dir};
+use crate::index::Index;
 use crate::store::Handle;
 
 /// Every vault looks through its folder all the time.
@@ -25,6 +26,8 @@ pub struct Vault {
     pub id: Uuid,
     pub store: Handle,
     pub attachments: Attachments,
+    /// Only if the website has brought what it takes to make one.
+    pub index: Option<Index>,
 }
 
 /// Why something was refused.
@@ -41,6 +44,8 @@ struct Inner {
     /// Their folders with notes.
     folders: PathBuf,
     demo: bool,
+    /// `server/facts.js` of the website.
+    script: Option<String>,
     /// Never empty while the server runs, the first one first.
     open: RwLock<Vec<Arc<Vault>>>,
     /// Held while the list of vaults changes.
@@ -50,12 +55,13 @@ struct Inner {
 }
 
 impl Vaults {
-    pub fn new(accounts: Accounts, state: &Path, folders: PathBuf, demo: bool) -> Vaults {
+    pub fn new(accounts: Accounts, state: &Path, folders: PathBuf, demo: bool, script: Option<String>) -> Vaults {
         Vaults(Arc::new(Inner {
             accounts,
             databases: state.join("vaults-db"),
             folders,
             demo,
+            script,
             open: RwLock::default(),
             changing: Mutex::default(),
             threads: Mutex::default(),
@@ -129,7 +135,8 @@ impl Vaults {
         let (stop, stopped) = mpsc::channel();
         let thread = thread::Builder::new().name("folder".into()).spawn(move || folder.run(stopped))?;
         self.0.threads.lock().unwrap_or_else(PoisonError::into_inner).push((stop, thread));
-        self.add(Vault { id, store, attachments });
+        let index = Index::start(&store, self.0.script.clone())?;
+        self.add(Vault { id, store, attachments, index });
         Ok(())
     }
 

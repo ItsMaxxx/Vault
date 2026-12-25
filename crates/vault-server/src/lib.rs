@@ -4,5 +4,6 @@ pub mod auth;
 pub mod crdt;
 pub mod folder;
 pub mod http;
+pub mod index;
 pub mod store;
 pub mod vaults;

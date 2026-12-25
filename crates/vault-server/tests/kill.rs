@@ -46,6 +46,7 @@ async fn write(mut device: Device, ids: Vec<Uuid>, mut random: Random) -> Confir
                         assert_ne!(note.apply(&payload).unwrap(), Applied::Missing);
                     }
                 }
+                Some(In::Json(message)) if message["t"] == "facts" => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -196,8 +197,8 @@ async fn a_history_is_exact_after_the_program_was_killed() {
 }
 
 /// Many files share a transaction. None may be missing or be there twice afterwards, and none may be touched.
-#[tokio::test(flavor = "multi_thread")]
-async fn reading_a_folder_for_the_first_time_survives_every_kill() {
+#[test]
+fn taking_in_a_folder_survives_every_kill() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("web")).unwrap();
     let mut random = Random(9);
@@ -209,38 +210,117 @@ async fn reading_a_folder_for_the_first_time_survives_every_kill() {
         std::fs::write(folder.join(format!("{n}.md")), &text).unwrap();
         files.insert(format!("{}/{n}.md", n % 7), text);
     }
+    let all = files.len() as i64;
+    let database = dir.path().join("state/vault.db");
     let count = || {
-        let database = Connection::open(dir.path().join("state/vault.db")).unwrap();
-        // The program may have been killed before it had made any table.
-        database.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+        // It may have been killed before it had made any table.
+        let count = Connection::open(&database).and_then(|db| db.query_row("SELECT count(*) FROM docs", [], |r| r.get(0)));
+        count.unwrap_or(0)
+    };
+    let written = || {
+        let size = |name: &str| std::fs::metadata(dir.path().join("state").join(name)).map_or(0, |m| m.len());
+        size("vault.db") + size("vault.db-wal")
     };
     let mut partly = 0;
-    for _ in 0..12 {
-        let mut running = begin(dir.path(), &["--notes", "notes"]);
-        tokio::time::sleep(Duration::from_millis(60 + random.below(500) as u64)).await;
-        running.kill().unwrap();
-        running.wait().unwrap();
-        partly += usize::from((1..files.len() as i64).contains(&count()));
-    }
-    // What is still missing comes once a file has been the same for two rounds.
-    for _ in 0..10 {
-        let running = start(dir.path(), &["--notes", "notes"]);
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        drop(running);
-        if count() >= files.len() as i64 {
-            break;
+    for _ in 0..4 {
+        let _ = std::fs::remove_dir_all(dir.path().join("state"));
+        let _ = std::fs::remove_dir_all(dir.path().join("notes/.vault"));
+        // The first time it reads everything at once, later a file has to be the same for two rounds.
+        for _ in 0..3 {
+            let (before, limit) = (written() + 150_000, random.below(1_500_000) as u64);
+            let mut running = begin(dir.path(), &["--notes", "notes"]);
+            let begun = std::time::Instant::now();
+            while written() < before + limit && begun.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            running.kill().unwrap();
+            running.wait().unwrap();
+            partly += usize::from((1..all).contains(&count()));
         }
-    }
-    let database = Connection::open(dir.path().join("state/vault.db")).unwrap();
-    let mut query = database.prepare("SELECT path, state, (SELECT count(*) FROM revisions WHERE doc_id = docs.id) FROM docs").unwrap();
-    let docs = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-    let docs: Vec<(String, Vec<u8>, i64)> = docs.map(Result::unwrap).collect();
-    assert_eq!(docs.len(), files.len());
-    for (path, state, revisions) in docs {
-        let text = files.remove(&path).expect("no note is there twice");
-        assert_eq!((Note::load(&state).unwrap().text(), revisions), (text.clone(), 1));
-        assert_eq!(std::fs::read_to_string(dir.path().join("notes").join(path)).unwrap(), text);
+        while count() < all {
+            let running = start(dir.path(), &["--notes", "notes"]);
+            std::thread::sleep(Duration::from_secs(5));
+            drop(running);
+        }
+        let database = Connection::open(&database).unwrap();
+        let mut query = database.prepare("SELECT path, state, (SELECT count(*) FROM revisions WHERE doc_id = docs.id) FROM docs").unwrap();
+        let docs = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))).unwrap();
+        let mut missing = files.clone();
+        for (path, state, revisions) in docs.map(Result::unwrap) {
+            let text = missing.remove(&path).expect("no note is there twice");
+            assert_eq!((Note::load(&state).unwrap().text(), revisions), (text.clone(), 1));
+            assert_eq!(std::fs::read_to_string(dir.path().join("notes").join(path)).unwrap(), text);
+        }
+        assert!(missing.is_empty());
     }
     println!("{partly} of 12 kills came in the middle");
     assert!(partly > 2, "{partly}");
+}
+
+/// The index has a file and a thread of its own, and it may be behind when the program ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_index_is_right_after_every_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["web/server", "notes"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    // The text itself, to compare it with the note.
+    let script = "function facts(path, text) { return JSON.stringify({ links: [], tags: [], aliases: [text], properties: [] }) }";
+    std::fs::write(dir.path().join("web/server/facts.js"), script).unwrap();
+    let (first, port) = start(dir.path(), &["--notes", "notes"]);
+    let (mut device, welcome) = Device::hello(port).await;
+    assert_eq!(welcome["lean"], true);
+    let at = |path: &str| format!("/api/v1/vaults/{}/{path}", welcome["vault"].as_str().unwrap());
+    let mut ids = Vec::new();
+    for n in 0..40 {
+        ids.push(device.create(&format!("{n}.md")).await.0);
+    }
+    drop(first);
+    let mut random = Random(3);
+    let (mut facts, mut generation, mut n) = (HashMap::new(), String::new(), 0);
+    for round in 0..=20 {
+        let (running, port) = start(dir.path(), &["--notes", "notes"]);
+        if round % 4 == 0 {
+            // As a device does it: only what is new since the last time.
+            let mut texts = HashMap::new();
+            let (mut device, _) = Device::hello(port).await;
+            for id in &ids {
+                device.send(PULL, *id, 0, &[]).await;
+                let state = loop {
+                    if let In::Frame { kind: DIFF, payload, .. } = device.next().await {
+                        break payload;
+                    }
+                };
+                texts.insert(id.to_string(), Note::load(&state).unwrap().text());
+            }
+            let begun = std::time::Instant::now();
+            loop {
+                let path = at(&format!("facts?gen={generation}&since={n}"));
+                let (status, new) = ask_json(port, "GET", &path, serde_json::Value::Null).await;
+                assert_eq!(status, 200);
+                assert!(generation.is_empty() || new["gen"] == *generation, "it was made again for no reason");
+                (generation, n) = (new["gen"].as_str().unwrap().into(), new["n"].as_i64().unwrap());
+                for note in new["set"].as_array().unwrap() {
+                    facts.insert(note["id"].as_str().unwrap().to_owned(), note["aliases"][0].as_str().unwrap().to_owned());
+                }
+                if facts == texts {
+                    break;
+                }
+                assert!(begun.elapsed() < Duration::from_secs(20), "round {round}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        if round == 20 {
+            break;
+        }
+        let writers: Vec<_> = (0..2).map(async |n| write(Device::hello(port).await.0, ids.clone(), Random(round * 2 + n)).await).collect();
+        let kill = async {
+            tokio::time::sleep(Duration::from_millis(30 + random.below(900) as u64)).await;
+            drop(running);
+        };
+        tokio::join!(futures_util::future::join_all(writers), kill);
+    }
+    let index = Connection::open(dir.path().join("state/vault-index.db")).unwrap();
+    let healthy: String = index.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(healthy, "ok");
 }

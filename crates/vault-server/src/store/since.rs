@@ -2,7 +2,7 @@
 //! Rules: docs/speichern-und-abgleich.md, "Abgleich" and "Verzeichnis".
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -10,13 +10,12 @@ use super::{LISTED, Store, listed};
 
 /// `runs`: every start of the server on this database, and how far it was at that moment. Whoever knows a number from a certain run knows
 /// this very database, unless the number is higher than the run got here: then this is an older copy that somebody has brought back.
-/// `docs_seq` and `docs_size` have everything that is needed to count, so that nobody has to read all notes for it.
+/// `docs_seq` has everything that is needed to count, so that nobody has to read all notes for it.
 /// An older Vault does not know any of this and does not mind.
 pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run BLOB NOT NULL UNIQUE, seq INTEGER NOT NULL) STRICT;
-CREATE INDEX IF NOT EXISTS docs_seq ON docs(seq, deleted_at);
+CREATE INDEX IF NOT EXISTS docs_seq ON docs(seq, deleted_at, length(state));
 CREATE INDEX IF NOT EXISTS purged_seq ON purged(seq);
-CREATE INDEX IF NOT EXISTS docs_size ON docs(length(state)) WHERE deleted_at IS NULL;
 ";
 /// A device that was away for more starts than this gets the whole list.
 const RUNS: i64 = 1000;
@@ -105,6 +104,12 @@ impl Store {
         Ok(self.db.prepare_cached("SELECT count(*) FROM docs WHERE deleted_at IS NULL")?.query_row([], |r| r.get(0))?)
     }
 
+    /// All notes, and how many of them have changed after `since`.
+    pub fn missing(&self, since: i64) -> Result<(i64, i64)> {
+        let mut query = self.db.prepare_cached("SELECT count(*) FROM docs WHERE seq > ? AND deleted_at IS NULL")?;
+        Ok((self.living()?, query.query_row([since], |r| r.get(0))?))
+    }
+
     /// Whatever has changed after `since`, until it is about `bytes` large or `most` notes. Reads no text, so that nobody has to wait long.
     pub fn portion(&self, since: i64, most: usize, bytes: usize) -> Result<Changes> {
         let mut query =
@@ -121,19 +126,13 @@ impl Store {
             notes.push(note);
         }
         let upto = notes.last().filter(|_| more).map_or(self.seq()?, |last| last.seq);
-        let left = if more {
-            self.db
-                .prepare_cached("SELECT count(*) FROM docs WHERE seq > ? AND deleted_at IS NULL")?
-                .query_row(params![upto], |r| r.get(0))?
-        } else {
-            0
-        };
+        let (living, left) = self.missing(upto)?;
         Ok(Changes {
             known: Known { run: self.run, seq: upto, seen: upto },
             more,
             notes,
             gone: self.gone_since(since, upto)?,
-            living: self.living()?,
+            living,
             left,
         })
     }

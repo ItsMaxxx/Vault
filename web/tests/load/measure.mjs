@@ -296,7 +296,7 @@ async function measureLeanServer(server, line, results) {
   const at = `${server.url}/api/v1/vaults/${server.vault}`
   const ask = async path => { const answer = await fetch(`${at}/${path}`); if (!answer.ok) throw new Error(`status ${answer.status}`); return answer.json() }
   await results.step('Begrüßung mit bekanntem Stand (ms)', async () => {
-    const again = await Line.open(server, { lean: true, since: line.welcome.seq })
+    const again = await Line.open(server, { lean: true, run: line.welcome.run, since: line.welcome.seq, seen: line.welcome.seq })
     results.set('Begrüßung mit bekanntem Stand (kB)', Math.round(again.size / 100) / 10)
     again.close()
     return again.took

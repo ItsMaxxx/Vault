@@ -22,6 +22,7 @@ totp-rs = { version = "6", default-features = false, features = ["std", "otpauth
 tower-http = { version = "0.7", features = ["compression-gzip", "fs"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["serde", "v7"] }
+vault-facts = { path = "../vault-facts" }
 vault-md = { path = "../vault-md" }
 webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
 webauthn-rs-proto = "0.6.3"

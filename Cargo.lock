@@ -2960,6 +2960,7 @@ dependencies = [
  "tower-http",
  "unicode-normalization",
  "uuid",
+ "vault-facts",
  "vault-md",
  "webauthn-rs",
  "webauthn-rs-proto",

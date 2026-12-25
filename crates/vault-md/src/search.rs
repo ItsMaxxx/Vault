@@ -271,6 +271,11 @@ impl Query {
         Self { any, only_letters }
     }
 
+    /// Whether the texts of the notes decide about anything, or only their names and tags.
+    pub fn needs_text(&self) -> bool {
+        !self.only_letters && self.any.iter().flatten().any(|term| term.kind == Kind::Text)
+    }
+
     /// Nothing was typed that could be looked for. Then nothing fits.
     pub fn is_empty(&self) -> bool {
         self.any.is_empty()

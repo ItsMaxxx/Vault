@@ -12,7 +12,9 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{self, DefaultBodyLimit, Extension, Query, RawPathParams, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderName, ORIGIN, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -29,6 +31,7 @@ use uuid::Uuid;
 use crate::accounts::Who;
 use crate::attachments::{MAX_PIECE, MAX_SIZE, Piece};
 use crate::auth::{self, Auth};
+use crate::index::Refused;
 use crate::store::{Damaged, HEAD, Known, MAX_UPDATE, PART, Store, now};
 use crate::vaults::{Vault, Vaults};
 
@@ -46,49 +49,31 @@ const SEND_TIME: Duration = Duration::from_secs(60);
 const QUEUE: usize = 100_000;
 /// Longer payloads are sent in pieces, or a slow line would give no sign of life for too long.
 const PIECE: usize = 16_000;
+/// Bytes of what somebody looks for, and notes in one answer.
+const MAX_QUERY: usize = 1000;
+const MOST_FOUND: usize = 1000;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Command {
-    /// The rest only comes from a device that already knows the notes as they were, see `Known`.
-    Hello {
-        proto: u32,
-        run: Option<Uuid>,
-        since: Option<i64>,
-        seen: Option<i64>,
-    },
-    Create {
-        id: Uuid,
-        path: String,
-    },
-    Rename {
-        id: Uuid,
-        re: u64,
-        path: String,
-    },
-    Undo {
-        id: Uuid,
-        re: u64,
-        step: Option<i64>,
-    },
-    Delete {
-        id: Uuid,
-        re: u64,
-    },
-    Restore {
-        id: Uuid,
-        re: u64,
-    },
-    Purge {
-        id: Uuid,
-        re: u64,
-    },
-    Revert {
-        id: Uuid,
-        re: u64,
-        rev: i64,
-    },
+    Hello(Hello),
+    Create { id: Uuid, path: String },
+    Rename { id: Uuid, re: u64, path: String },
+    Undo { id: Uuid, re: u64, step: Option<i64> },
+    Delete { id: Uuid, re: u64 },
+    Restore { id: Uuid, re: u64 },
+    Purge { id: Uuid, re: u64 },
+    Revert { id: Uuid, re: u64, rev: i64 },
     Ping,
+}
+
+/// The rest only comes from a device that already knows the notes as they were, see `Known`.
+#[derive(Deserialize)]
+struct Hello {
+    proto: u32,
+    run: Option<Uuid>,
+    since: Option<i64>,
+    seen: Option<i64>,
 }
 
 /// Who may read and write the notes.
@@ -137,6 +122,8 @@ pub async fn serve(listener: TcpListener, vaults: Vaults, web: &Path, access: Ac
         .route("/api/v1/vaults/{vault}/marks/{mark}", post(rename_mark).delete(delete_mark))
         .route("/api/v1/vaults/{vault}/marks/{mark}/changes", get(changes))
         .route("/api/v1/vaults/{vault}/marks/{mark}/reset", post(reset))
+        .route("/api/v1/vaults/{vault}/facts", get(facts).layer(CompressionLayer::new()))
+        .route("/api/v1/vaults/{vault}/search", get(search).layer(CompressionLayer::new()))
         .route("/api/v1/vaults/{vault}/files/{*path}", get(file))
         .route("/api/v1/vaults/{vault}/uploads/{id}", put(upload).layer(DefaultBodyLimit::max(MAX_PIECE)))
         // A website from before there were several vaults connects here. It gets the one it knows, and fetches the new website as soon as it does.
@@ -272,7 +259,7 @@ async fn connection(mut socket: WebSocket, vaults: Vaults, vault: Arc<Vault>, wh
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     let Some(Ok(Message::Text(hello))) = timeout(PING, socket.recv()).await? else { bail!("no hello") };
-    let Command::Hello { proto: 1, run, since, seen } = serde_json::from_str(&hello)? else { bail!("no hello") };
+    let Command::Hello(Hello { proto: 1, run, since, seen }) = serde_json::from_str(&hello)? else { bail!("no hello") };
     // Without all of it nobody can tell whether the device means this very database.
     let known = run.zip(since).map(|(run, seq)| Known { run, seq, seen: seen.unwrap_or(i64::MAX) });
     let (queue, mut waiting) = mpsc::channel(QUEUE);
@@ -322,7 +309,7 @@ async fn connection(mut socket: WebSocket, vaults: Vaults, vault: Arc<Vault>, wh
                         }
                     }
                     Message::Text(text) => match serde_json::from_str(&text)? {
-                        Command::Hello { .. } => bail!("second hello"),
+                        Command::Hello(_) => bail!("second hello"),
                         Command::Ping => send(&mut socket, Message::text(PONG)).await?,
                         Command::Create { id, path } => store.tell(conn, move |s| s.create(conn, id, &path)).await?,
                         Command::Rename { id, re, path } => {
@@ -456,6 +443,57 @@ fn done(refused: Option<&'static str>) -> Response {
         Some("unknown") => auth::refuse(StatusCode::NOT_FOUND, "unknown"),
         Some(reason) => auth::refuse(StatusCode::BAD_REQUEST, reason),
     }
+}
+
+#[derive(Deserialize)]
+struct Since {
+    r#gen: Option<String>,
+    since: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// Links, tags and properties of the notes, see `index`.
+async fn facts(Extension(vault): Chosen, Query(Since { r#gen, since, limit }): Query<Since>) -> Result<Response, Failed> {
+    let (known, limit) = (r#gen.zip(since), limit.unwrap_or(1000).clamp(1, 10_000));
+    let facts = tokio::task::spawn_blocking(move || {
+        let index = vault.index.as_ref().ok_or(Refused::NoIndex);
+        index.map_or_else(|refused| Ok(Err(refused)), |index| index.facts(known, limit))
+    });
+    let json = [(CONTENT_TYPE, "application/json")];
+    Ok(facts.await.map_err(anyhow::Error::from)??.map_or_else(no_answer, |facts| (json, facts).into_response()))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    q: String,
+    limit: Option<usize>,
+    /// Any name for the window: its next question takes the place of this one.
+    window: Option<String>,
+}
+
+async fn search(
+    Extension(vault): Chosen,
+    who: Option<Extension<Who>>,
+    Query(Search { q, limit, window }): Query<Search>,
+) -> Result<Response, Failed> {
+    let device = who.map(|Extension(who)| who.device);
+    if q.len() > MAX_QUERY || window.as_ref().is_some_and(|window| window.len() > 100) {
+        return Ok(auth::refuse(StatusCode::BAD_REQUEST, "too_long"));
+    }
+    let Some(index) = &vault.index else { return Ok(no_answer(Refused::NoIndex)) };
+    // Without a login and a name nobody knows whose questions belong together.
+    let asker = (device.is_some() || window.is_some()).then(|| (device, window.unwrap_or_default()));
+    let found = index.search(asker, q, limit.unwrap_or(50).min(MOST_FOUND)).await?;
+    Ok(found.map_or_else(no_answer, |found| Json(found).into_response()))
+}
+
+fn no_answer(refused: Refused) -> Response {
+    let (status, reason) = match refused {
+        Refused::NoIndex => (StatusCode::NOT_FOUND, "no_index"),
+        Refused::TooSlow => (StatusCode::SERVICE_UNAVAILABLE, "too_slow"),
+        Refused::Replaced => (StatusCode::CONFLICT, "replaced"),
+    };
+    auth::refuse(status, reason)
 }
 
 /// The content of an attachment, also parts of it. Whoever opens the address itself gets a download.

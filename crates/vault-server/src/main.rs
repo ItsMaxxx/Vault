@@ -135,7 +135,8 @@ fn run(args: Args) -> Result<()> {
     if std::path::absolute(&folders)?.starts_with(std::path::absolute(&notes)?) {
         bail!("Der Ordner für --vaults darf nicht im Notizordner liegen: Die Notizen aller Vaults stünden dann auch im ersten.")
     }
-    let vaults = Vaults::new(accounts, &state, folders, demo);
+    let script = fs::read_to_string(args.web.join("server/facts.js")).ok();
+    let vaults = Vaults::new(accounts, &state, folders, demo, script);
     vaults.open_first(store, notes, if demo { "Beispielnotizen" } else { "Notizen" })?;
     vaults.open_others()?;
 

@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protoco
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
 use vault_server::accounts::{Accounts, FILE};
+use vault_server::index::Index;
 use vault_server::vaults::{Vault, Vaults};
 use vault_server::{attachments::Attachments, crdt::Note, folder::Times, http, http::Access, store::Handle};
 
@@ -44,6 +45,11 @@ pub async fn server(any_ip: bool) -> Server {
 }
 
 pub async fn serve(access: impl AsyncFnOnce(Vaults) -> Access) -> Server {
+    serve_with(None, access).await
+}
+
+/// With an index of the notes, made by this script.
+pub async fn serve_with(script: Option<String>, access: impl AsyncFnOnce(Vaults) -> Access) -> Server {
     // The database is still open when the test ends, so Windows leaves the folder behind.
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     fs::create_dir_all(dir.path().join("web/assets")).unwrap();
@@ -55,11 +61,15 @@ pub async fn serve(access: impl AsyncFnOnce(Vaults) -> Access) -> Server {
     let port = listener.local_addr().unwrap().port();
     let web = dir.path().join("web");
     let vault = store.ask(|s| s.vault_id()).await.unwrap();
-    let vaults = Vaults::new(Accounts::open(&dir.path().join(FILE)).unwrap(), dir.path(), dir.path().join("vaults"), false);
+    let vaults = Vaults::new(Accounts::open(&dir.path().join(FILE)).unwrap(), dir.path(), dir.path().join("vaults"), false, None);
     // Without anything that looks through its folder.
     let attachments = Attachments::new(dir.path().join("notes"), store.clone(), Default::default());
     vaults.accounts().ask(move |a| a.first_vault(vault, "Notizen")).await.unwrap();
-    vaults.add(Vault { id: vault, store: store.clone(), attachments });
+    let index = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || Index::start(&store, script).unwrap()
+    });
+    vaults.add(Vault { id: vault, store: store.clone(), attachments, index: index.await.unwrap() });
     let access = access(vaults.clone()).await;
     tokio::spawn(async move { http::serve(listener, vaults, &web, access).await });
     Server { port, store, vault, dir }

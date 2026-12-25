@@ -25,6 +25,7 @@ crates/vault-server/   crdt.rs    Yjs-Dokumente (yrs) laden, ändern, zusammenf�
                        store/marks.rs       Stände des ganzen Vaults
                        store/trash.rs       Papierkorb und endgültiges Löschen
                        store/authorship.rs  wer was geschrieben hat
+                       index.rs   Verzeichnis eines Vaults: Links, Tags und Eigenschaften aller Notizen, und die Suche
                        vaults.rs  alle Vaults dieses Servers: öffnen, anlegen, umbenennen, finden
                        accounts.rs  Konten, Geräte und die Liste der Vaults, in einer eigenen Datenbank
                        http.rs    Website ausliefern, WebSocket, Verlauf, wer überhaupt hineindarf
@@ -72,13 +73,14 @@ Daten zur Laufzeit:
 <state>/vault.db         Datenbank des ersten Vaults
 <state>/vaults-db/<id>.db  Datenbank jedes weiteren Vaults
 <state>/accounts.db      Konto, Geräte und die Liste der Vaults
+<Datenbank>-index.db     Verzeichnis eines Vaults, neben seiner Datenbank
 ```
 
-Ins Backup gehört alles davon. Ohne `accounts.db` kennt der Server nur noch den ersten Vault, und die Anmeldung ist weg. Die Datenbanken liegen immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
+Ins Backup gehört alles davon, nur die Verzeichnisse nicht: Sie entstehen von selbst neu. Ohne `accounts.db` kennt der Server nur noch den ersten Vault, und die Anmeldung ist weg. Die Datenbanken liegen immer auf einer lokalen Platte, in Docker in einem Volume, nie in einem Windows-Ordner, der in den Container gereicht wird.
 
 ## Mehrere Vaults
 
-Ein Server kann mehrere Vaults haben, zum Beispiel einen für private Notizen und einen für eine Wissensdatenbank. Jeder hat einen eigenen Ordner, eine eigene Datenbank und eigene Threads; nichts führt von einem in den anderen. Suche, Links, Tags, Bases, Papierkorb und Verlauf gelten immer nur für den geöffneten. Konto und Geräte gelten für alle zusammen.
+Ein Server kann mehrere Vaults haben, zum Beispiel einen für private Notizen und einen für eine Wissensdatenbank. Jeder hat einen eigenen Ordner, eine eigene Datenbank, ein eigenes Verzeichnis und eigene Threads; nichts führt von einem in den anderen. Suche, Links, Tags, Bases, Papierkorb und Verlauf gelten immer nur für den geöffneten. Konto und Geräte gelten für alle zusammen.
 
 **Server**
 
@@ -152,6 +154,18 @@ In `accounts.db` stehen `users`, `recovery_codes`, `passkeys`, `devices` (siehe 
 Alle Befehle laufen nacheinander im Datenbank-Thread. Was gleichzeitig wartet, kommt in eine gemeinsame Transaktion. Erst nach dem Commit gehen Bestätigungen und Meldungen hinaus, in Commit-Reihenfolge. Scheitert der Commit, wird der Zwischenspeicher verworfen, nichts bestätigt und jede Verbindung geschlossen; die Geräte senden dann erneut.
 
 Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederherstellen) nutzt eine frische zufällige Yjs-Client-ID.
+
+## Verzeichnis
+
+Damit ein Gerät nicht alle Texte haben muss, weiß der Server von jeder Notiz, was darin steht: Links, Tags, weitere Namen, Eigenschaften und die Größe des Textes. Außerdem sucht er in den Texten. Beides steht in einer zweiten Datenbank je Vault, `<Datenbank>-index.db` (aus `vault.db` wird `vault-index.db`), mit eigenem Thread.
+
+- **Es gilt immer die Datenbank der Notizen.** Im Verzeichnis steht nur, was sich daraus neu berechnen lässt. Fehlt die Datei, ist sie beschädigt, stammt sie von einer anderen Fassung (`VERSION` in `index.rs`) oder passt sie nicht zur Datenbank, weil jemand eine ältere zurückgespielt hat (`runs`), entsteht sie neu. Ob sie beschädigt ist, merkt der Server, sobald etwas nicht zu lesen ist; er prüft nicht bei jedem Start die ganze Datei.
+- **Speichern wartet nie darauf.** Der Datenbank-Thread sagt nach jedem Commit nur, dass sich etwas geändert hat. Der Thread des Verzeichnisses holt sich die geänderten Notizen in kleinen Stücken (höchstens 100 Notizen oder etwa 1 MB) und merkt sich mit jedem Stück in derselben Transaktion, wie weit er ist. Nach einem Absturz macht er dort weiter. Wird laufend geschrieben, macht er zwischen zwei Durchgängen eine halbe Sekunde Pause, bei großen Notizen so lange, wie das Lesen gedauert hat.
+- **Dasselbe wie im Browser.** Links, Tags und Eigenschaften liest derselbe Code wie auf dem Gerät: Die gebaute Website enthält ihn als `server/facts.js`, der Server führt ihn in einer eingebauten JavaScript-Umgebung aus, ohne Zugriff auf Dateien, Netz oder Uhr und mit Grenzen für Speicher und Zeit. Eine Notiz, an der er scheitert, gilt als leer; in der Ausgabe steht das nicht. Gelesen wird die Datei beim Start. Ist sie dann eine andere, werden alle Notizen nebenbei neu gelesen, und bis dahin gelten die alten Angaben.
+- **Ohne `server/facts.js`** oder wenn es nicht läuft, gibt es kein Verzeichnis, `welcome` sagt `"lean":false`, und alles andere geht wie immer. Lässt sich das Verzeichnis zweimal hintereinander nicht anlegen (Platte voll), versucht der Server es alle 10 Minuten.
+- **Nummern:** Jede Änderung an den Angaben einer Notiz bekommt die nächste Nummer `n`. Damit fragt ein Gerät nur nach dem, was neu ist. Das Verzeichnis hat eine zufällige Kennung `gen`; entsteht es neu, ist sie eine andere, und Geräte holen alles noch einmal. Bei jedem Start überspringt `n` viele Nummern: Nach einem Stromausfall können die letzten Änderungen am Verzeichnis fehlen, und ihre Nummern dürfen nicht mit etwas anderem wiederkommen.
+- **Papierkorb:** Eine gelöschte Notiz steht nicht im Verzeichnis. Auch hier überschreibt SQLite Gelöschtes (`secure_delete`), und die Datei `-wal` wird danach geleert, sobald niemand mehr liest. Das geschieht kurz nach der Antwort auf „Endgültig löschen“, nicht davor wie in der Datenbank der Notizen; war der Server dazwischen aus, beim nächsten Start.
+- **Suche:** Der Server geht die gefalteten Texte (ohne Groß/Klein und Akzente) der Reihe nach durch, mit bis zu 4 Threads auf höchstens der Hälfte der Kerne. Regeln, Reihenfolge und Fundstellen sind dieselben wie im Browser; beide lesen dieselben Beispiele (`crates/vault-md/tests/search.json`), ein Test stellt sie auch über HTTP. Höchstens 2 Suchen je Vault laufen gleichzeitig, jede höchstens 10 Sekunden samt Warten. Fragt dasselbe Fenster etwas anderes oder wartet niemand mehr auf die Antwort, hört die alte auf.
 
 ## Verlauf
 
@@ -238,12 +252,13 @@ Was `undo` tut, steht unter „Schritte“. Heißt die Notiz inzwischen anders o
 JSON vom Server:
 
 - `{"t":"signin","name"}`: Ein neues Gerät hat sich angemeldet.
-- `{"t":"welcome","vault","user","seq","run","docs":[{"id","path","seq","created","edited"}],"partial"?,"gone"?,"size":{"notes","bytes"},"lean","problems":[…],"files":[…],"attachments"}`: die vollständige Liste der nicht gelöschten Notizen, mit `partial` nur die geänderten. `size` sagt immer, wie viele Notizen es gibt und wie groß sie zusammen sind (die Yjs-Zustände, also etwas mehr als der Text). `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
+- `{"t":"welcome","vault","user","seq","run","docs":[{"id","path","seq","created","edited"}],"partial"?,"gone"?,"size":{"notes","bytes"},"lean","problems":[…],"files":[…],"attachments"}`: die vollständige Liste der nicht gelöschten Notizen, mit `partial` nur die geänderten. `size` sagt immer, wie viele Notizen es gibt und wie groß sie zusammen sind (die Yjs-Zustände, also etwas mehr als der Text). `lean` sagt, ob es ein Verzeichnis gibt, ein Gerät also ohne alle Texte auskommt. `user` steht nur mit Anmeldung darin. `files` ist die Liste der Anhänge oder `null`, solange der Server sie noch nicht kennt; `attachments` ist der Ordner für neue.
 - `{"t":"doc","id","path","seq","created","edited"}`: angelegt, umbenannt oder wiederhergestellt (`created` und `edited` in Millisekunden seit 1970); geht an alle, auch an den Absender. Enthält nie Inhalt, und der Server schickt dafür auch kein UPDATE; wer den Inhalt nicht hat, holt ihn mit PULL.
 - `{"t":"gone","id","seq"?}`: gelöscht. `seq` steht in der Meldung an alle.
 - `{"t":"refused","id","op","reason"}`: `op` ist `push`, `pull`, `rename`, `undo`, `delete`, `purge`, `restore` oder `revert`, `reason` ist `path_taken`, `path_invalid`, `renamed_since`, `not_deleted`, `damaged`, `unknown`, `too_large` oder `broken`.
 - `{"t":"problems","list":[…]}`: Hinweise zum Ordner, ersetzt die vorige Liste.
 - `{"t":"files","all"?,"set":[{"path","v","size","w"?,"h"?}],"gone":[Pfade]}`: neue, geänderte und verschwundene Anhänge. Mit `all` gibt es keine anderen als die in `set`.
+- `{"t":"facts","gen","n"}`: Im Verzeichnis gibt es Neues bis zur Nummer `n`. Gesammelt, höchstens etwa zweimal in der Sekunde. Wer es nicht braucht, beachtet es nicht.
 - `{"t":"pong"}`
 
 **Nur was sich geändert hat.** Ein Gerät, das die Liste schon hat, muss sie nicht ganz noch einmal bekommen. Es merkt sich `run` und `seq` des letzten `welcome`, das es vollständig gespeichert hat, und nennt sie als `run` und `since`; dazu als `seen` die höchste `seq`, die es überhaupt schon gesehen hat (in `welcome`, `doc`, `gone`, UPDATE, DIFF oder ACK). Kennt der Server diesen Stand, enthält `welcome` `"partial":true`, in `docs` nur, was seither anders ist, und in `gone` die Nummern der Notizen, die seither in den Papierkorb kamen oder endgültig gelöscht wurden. Danach weiß das Gerät genau dasselbe wie nach einer vollständigen Liste.
@@ -278,6 +293,9 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api
 - `POST …/marks/{id}/reset`: zurücksetzen → `{"step","mark","changed","back","trash","renamed","missing","seq"}`, hier als Zahlen; `mark` ist der automatische Stand, `seq` der Zähler danach. Ist er in `changes` später derselbe, hat seither niemand etwas geändert.
 - Fehler dabei: `name_invalid` (400), `unknown` (404). Ändern darf nur die eigene Website (`Origin` muss zu `Host` passen).
 - `GET …/trash`: `[{"id","path","at","until"}]`, `until` ist der Tag, an dem sie endgültig gelöscht wird
+- `GET …/facts?gen=&since=&limit=`: was sich im Verzeichnis geändert hat, die ältesten Änderungen zuerst: `{"gen","n","more","set":[{"id","n","seq","size","links","tags","aliases","properties"}]}`. `gen` und `since` sind `gen` und `n` aus der letzten Antwort; ohne sie, mit einer anderen `gen` oder einer Zahl, die es nie gab, kommt alles. Bei `more` geht es mit `since` = `n` weiter. `limit` ist ohne Angabe 1000, höchstens 10.000, und eine Antwort hat höchstens etwa 4 MB. `seq` ist die Fassung der Notiz, aus der die Angaben stammen, `size` die Länge ihres Textes in Byte. Was im Papierkorb liegt oder weg ist, steht hier nicht; das sagen `welcome` und `gone`.
+- `GET …/search?q=&limit=&window=`: `{"total","found":[{"id","score","lines":[{"from","text","before","after","hits":[{"from","to"}]}],"more"}],"indexed","notes"}`. `lines` sind die ersten 3 Zeilen mit Fundstellen, `more` zählt die übrigen. Stellen sind gezählt wie in JavaScript (UTF-16) und gelten für die ganze Notiz; je Zeile höchstens 100. Ist `indexed` kleiner als `notes`, sind noch nicht alle durchsucht. `limit` ist ohne Angabe 50, höchstens 1000. `window` ist ein beliebiger Name des Fensters (höchstens 100 Zeichen): Seine nächste Frage ersetzt die vorige. Mit Anmeldung zählt das Gerät dazu; ohne Anmeldung und ohne `window` ersetzt keine Frage eine andere.
+- Fehler bei beiden: `no_index` (404), `too_long` (400, `q` über 1000 Byte), `replaced` (409), `too_slow` (503). Antworten gehen mit gzip hinaus, wenn der Browser das kann.
 - `GET …/files/{Pfad}` und `PUT …/uploads/{id}`: siehe „Anhänge“
 - `GET /api/v1/health`: 200, wenn alle Datenbanken antworten, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
 - `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.
@@ -449,7 +467,7 @@ Immer:
 - Ein Anhang kann alles enthalten, auch eine Webseite mit Skripten. Deshalb kommt er immer mit `Content-Disposition: attachment` und einer eigenen `Content-Security-Policy` (`default-src 'none'; sandbox`); er läuft nie als Seite von Vault. SVG zeigt die Website nur als `<img>`, darin laufen keine Skripte. PDFs zeichnet pdf.js ohne WebAssembly und ohne die Skripte im PDF.
 - Hochladen darf nur die eigene Website (`Origin` muss zu `Host` passen). Mit Anmeldung prüft der Server nach jedem Stück noch einmal, ob das Gerät noch angemeldet ist.
 - Stände ändern und den Vault zurücksetzen darf ebenso nur die eigene Website, und mit Anmeldung prüft der Server im selben Schritt, in dem er es ausführt, ob das Gerät noch angemeldet ist. Eine Anfrage, die noch auf den Datenbank-Thread wartet, wird sonst nicht mehr ausgeführt.
-- Notizinhalte, Titel, Pfade, E-Mail-Adressen und Gerätenamen stehen nie in der Ausgabe des Servers.
+- Notizinhalte, Titel, Pfade, Suchwörter, E-Mail-Adressen und Gerätenamen stehen nie in der Ausgabe des Servers.
 
 ## Starten
 

@@ -517,8 +517,9 @@ impl Store {
         wakes
     }
 
-    pub fn set_lean(&mut self, lean: bool) {
+    pub fn set_lean(&mut self, lean: bool) -> Result<()> {
         self.lean = lean;
+        Ok(())
     }
 
     /// Where the database is.
