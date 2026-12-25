@@ -358,14 +358,15 @@ const looseEdits = () => unsent().filter(e => e.key === undefined)
 /** The same for several without such edits, in one transaction. */
 async function storeNotes(list: Note[]): Promise<boolean> {
   for (const note of list) change(note, { unstored: false })
+  // As they are now: what is typed while the database answers is stored by itself.
+  const rows = list.map(note => ({ ...timesOf(note), id: note.id, path: note.path, isNew: note.isNew, seq: note.seq ?? 0, data: whole(note) }))
   const ok = await save(async w => {
-    await Promise.all(list.map(async note => {
-      const { id } = note
-      const row = await result<Row | undefined>(w.docs.get(id))
-      w.docs.put({ ...timesOf(note), id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
-      await compact(w, id, [whole(note)])
+    await Promise.all(rows.map(async ({ data, ...now }) => {
+      const row = await result<Row | undefined>(w.docs.get(now.id))
+      w.docs.put({ ...now, seq: now.isNew ? null : Math.max(row?.seq ?? 0, now.seq) })
+      await compact(w, now.id, [data])
     }))
-    await seeSeq(w, Math.max(...list.map(note => note.seq ?? 0)))
+    await seeSeq(w, Math.max(...rows.map(row => row.seq)))
   })
   if (!ok) for (const note of list) change(note, { unstored: true })
   return ok
@@ -378,12 +379,13 @@ async function storeArrived() {
   // `storing` is set only after this.
   await null
   while (arrived.size) {
-    // Nothing may happen between here and the start of the transaction, see `gone`.
+    // From here to the start of the transaction nothing else happens. What is in `arrived` until then can still be taken out, see `gone`.
     const loose = new Set(looseEdits().map(e => e.id))
-    const [alone, together] = [true, false].map(own => [...arrived].filter(note => notes.get(note.id) === note && loose.has(note.id) === own))
-    arrived.clear()
-    if (together.length) await storeNotes(together)
-    for (const note of alone) await storeNote(note)
+    const together = [...arrived].filter(note => !loose.has(note.id)), [first] = arrived
+    for (const note of together.length ? together : [first]) arrived.delete(note)
+    const still = together.filter(note => notes.get(note.id) === note)
+    if (still.length) await storeNotes(still)
+    else if (!together.length && notes.get(first.id) === first) await storeNote(first)
   }
   storing = undefined
 }
