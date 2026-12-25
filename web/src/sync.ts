@@ -190,7 +190,8 @@ function textChanged(note: Note) {
 /** The text as it is now. Unlike `textOf` it keeps nothing of it in memory. */
 export function textNow(note: Note): string {
   if (note.text) return note.text.toString()
-  const doc = new Y.Doc()
+  // Nobody needs its number, and making one takes as long as reading a short note.
+  const doc = new Y.Doc({ guid: '' })
   for (const data of note.waiting) Y.applyUpdate(doc, data)
   return doc.getText('md').toString()
 }
@@ -338,7 +339,7 @@ async function reopen() {
 
 /** Stores again what could not be stored before. */
 async function mend() {
-  const loose = unsent().filter(e => e.key === undefined)
+  const loose = looseEdits()
   if (loose.length && !await storeEdits(loose)) return
   // A note that is not complete yet is stored when it comes from the server.
   for (const note of undone.unstored) if ((note.isNew || note.seq !== null) && !await storeNote(note)) return
@@ -348,17 +349,43 @@ async function mend() {
 
 /** Stores the whole note as confirmed, so edits that are not must be stored on their own before. */
 async function storeNote(note: Note): Promise<boolean> {
-  const { id } = note
-  change(note, { unstored: false })
-  const loose = unsent().filter(e => e.id === id && e.key === undefined)
-  const ok = (!loose.length || await storeEdits(loose)) && await save(async w => {
-    const row = await result<Row | undefined>(w.docs.get(id))
-    w.docs.put({ ...timesOf(note), id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
-    await compact(w, id, [whole(note)])
-    await seeSeq(w, note.seq ?? 0)
+  const loose = looseEdits().filter(e => e.id === note.id)
+  if (!loose.length || await storeEdits(loose)) return storeNotes([note])
+  change(note, { unstored: true })
+  return false
+}
+const looseEdits = () => unsent().filter(e => e.key === undefined)
+/** The same for several without such edits, in one transaction. */
+async function storeNotes(list: Note[]): Promise<boolean> {
+  for (const note of list) change(note, { unstored: false })
+  const ok = await save(async w => {
+    await Promise.all(list.map(async note => {
+      const { id } = note
+      const row = await result<Row | undefined>(w.docs.get(id))
+      w.docs.put({ ...timesOf(note), id, path: note.path, isNew: note.isNew, seq: note.isNew ? null : Math.max(row?.seq ?? 0, note.seq ?? 0) })
+      await compact(w, id, [whole(note)])
+    }))
+    await seeSeq(w, Math.max(...list.map(note => note.seq ?? 0)))
   })
-  if (!ok) change(note, { unstored: true })
+  if (!ok) for (const note of list) change(note, { unstored: true })
   return ok
+}
+
+/** Notes whose content has just come. While some are being stored the next ones gather: a transaction for each would take most of the time. */
+const arrived = new Set<Note>()
+let storing: Promise<void> | undefined
+async function storeArrived() {
+  // `storing` is set only after this.
+  await null
+  while (arrived.size) {
+    // Nothing may happen between here and the start of the transaction, see `gone`.
+    const loose = new Set(looseEdits().map(e => e.id))
+    const [alone, together] = [true, false].map(own => [...arrived].filter(note => notes.get(note.id) === note && loose.has(note.id) === own))
+    arrived.clear()
+    if (together.length) await storeNotes(together)
+    for (const note of alone) await storeNote(note)
+  }
+  storing = undefined
 }
 
 /** Replaces the confirmed entries of a note by one. Entries without confirmation stay as they are. */
@@ -927,6 +954,8 @@ async function control(m: any) {
     namesChanged()
   } else if (m.t === 'gone') {
     pulled(m.id)
+    // Or it would be stored again after it was removed.
+    if (note) arrived.delete(note)
     if (note) change(note, { complete: false, isNew: false })
     let pending: Entry[] = []
     await save(async w => {
@@ -1004,7 +1033,10 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     const first = !note.loaded
     change(note, { complete: true, loaded: true })
     if (first) namesChanged(false)
-    await storeNote(note)
+    arrived.add(note)
+    storing ??= storeArrived()
+    // The status says that everything is there only once it is stored.
+    if (arrived.size > 100 || !undone.incomplete.size) await storing
     if (undone.incomplete.size) statusSoon()
     else sync.onStatus()
   } else if (kind === ACK) {

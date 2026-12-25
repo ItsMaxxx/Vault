@@ -28,9 +28,23 @@ let reading: { note: Note; text: string; parse?: PartialParse } | undefined
 export const onIndex = new Set<() => void>()
 
 let timer = 0, timerAt = 0
+/** When somebody has last done something. */
+let used = -Infinity
+for (const type of ['keydown', 'pointerdown', 'touchmove', 'wheel']) addEventListener(type, () => { used = performance.now() }, { capture: true, passive: true })
+const channel = new MessageChannel()
+let posted = false
+channel.port1.onmessage = () => { posted = false; work() }
+/** Goes on as soon as the page has answered to everything else. A timer waits longer than the work takes, which is right only while somebody uses the page. */
+function goOn() {
+  if (performance.now() - used < 1000) return later(4)
+  clearTimeout(timer)
+  timer = 0
+  posted = true
+  channel.port2.postMessage(0)
+}
 function later(ms: number) {
   const at = performance.now() + ms
-  if (timer && timerAt <= at) return
+  if (posted || timer && timerAt <= at) return
   clearTimeout(timer)
   timer = window.setTimeout(work, ms)
   timerAt = at
@@ -70,7 +84,7 @@ function work() {
     if (notes.get(note.id) === note) learn(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)), nth: known.get(note)?.nth ?? ++count })
     news = true
   }
-  if (reading || unread.size || earliest <= begin) return later(10)
+  if (reading || unread.size || earliest <= begin) return goOn()
   if (stale.size) later(earliest - begin)
   if (!news) return
   // Who listens may have to look at much. That must not take all the time while one note after the other arrives.
