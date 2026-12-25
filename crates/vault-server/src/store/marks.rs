@@ -101,6 +101,7 @@ impl Store {
     pub fn delete_mark(&mut self, id: i64) -> Result<Refused> {
         // Then there is no way back any more.
         self.db.execute("UPDATE steps SET mark = NULL WHERE mark = ?", [id])?;
+        self.let_go(id)?;
         self.db.execute("DELETE FROM mark_docs WHERE mark_id = ?", [id])?;
         Ok(if self.db.execute("DELETE FROM marks WHERE id = ?", [id])? == 1 { None } else { Some("unknown") })
     }

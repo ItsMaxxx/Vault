@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{MINUTE, Refused, Store};
+use super::{MINUTE, Refused, Store, now};
 
 const DAY: i64 = 24 * 60 * MINUTE;
 const TRASH_DAYS: i64 = 30;
@@ -24,15 +24,18 @@ const AT_ONCE: usize = 100;
 /// From when the days of a note in the trash count. A database from before there was a limit begins with the day it was taken over, and
 /// `clean_up` moves it on if it cannot trust the clock.
 const SINCE: &str = "max(deleted_at, ifnull((SELECT value FROM meta WHERE key = 'trash_since'), 0))";
+/// How many states of the vault a note belongs to. They are kept until somebody deletes them, with everything in them.
+const IN_MARKS: &str = "(SELECT count(*) FROM mark_docs WHERE doc_id = docs.id)";
 
 impl Store {
     pub fn trash(&self) -> Result<Value> {
         let mut query = self.db.prepare(&format!(
-            "SELECT id, path, deleted_at, {SINCE} FROM docs WHERE deleted_at IS NOT NULL AND purge = 0 ORDER BY deleted_at DESC"
+            "SELECT id, path, deleted_at, {SINCE}, {IN_MARKS} FROM docs WHERE deleted_at IS NOT NULL AND purge = 0 ORDER BY deleted_at DESC"
         ))?;
         let list = query.query_map([], |r| {
-            Ok(json!({ "id": r.get::<_, Uuid>(0)?, "path": r.get::<_, String>(1)?, "at": r.get::<_, i64>(2)?,
-                "until": r.get::<_, i64>(3)? + TRASH_DAYS * DAY }))
+            let marks: i64 = r.get(4)?;
+            let until = (marks == 0).then_some(r.get::<_, i64>(3)? + TRASH_DAYS * DAY);
+            Ok(json!({ "id": r.get::<_, Uuid>(0)?, "path": r.get::<_, String>(1)?, "at": r.get::<_, i64>(2)?, "until": until, "marks": marks }))
         })?;
         Ok(list.collect::<rusqlite::Result<_>>()?)
     }
@@ -85,7 +88,22 @@ impl Store {
         Ok(())
     }
 
-    /// Removes what has been in the trash for too long, and old copies of the database.
+    /// What only the state `mark` has kept in the trash stays for a while when that is deleted, and with it everything else there.
+    pub(super) fn let_go(&self, mark: i64) -> Result<()> {
+        let alone = "SELECT EXISTS (SELECT 1 FROM mark_docs m JOIN docs d ON d.id = m.doc_id WHERE m.mark_id = ?1 AND d.deleted_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM mark_docs WHERE doc_id = d.id AND mark_id != ?1))";
+        if self.db.query_row(alone, [mark], |r| r.get(0))? {
+            // If somebody has set the clock far ahead since the last clean-up, nothing would ever go again.
+            let last = "SELECT value FROM meta WHERE key = 'cleaned_at'";
+            let last: Option<i64> = self.db.query_row(last, [], |r| r.get(0)).optional()?;
+            let since = last.map_or(now(), |last| now().min(last + REGULAR)) - (TRASH_DAYS - LEFT_DAYS) * DAY;
+            let set = "INSERT INTO meta VALUES ('trash_since', ?) ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)";
+            self.db.execute(set, [since])?;
+        }
+        Ok(())
+    }
+
+    /// Removes what has been in the trash for too long, unless it belongs to a state, and old copies of the database.
     pub fn clean_up(&mut self, now: i64) -> Result<()> {
         let meta = |key: &str| self.db.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get::<_, i64>(0)).optional();
         let (last, since) = (meta("cleaned_at")?, meta("trash_since")?.unwrap_or(0));
@@ -100,8 +118,8 @@ impl Store {
         if since <= now - COPY_DAYS * DAY {
             remove_old_copies(&self.file, now);
         }
-        let mut query =
-            self.db.prepare(&format!("SELECT id FROM docs WHERE deleted_at IS NOT NULL AND purge = 0 AND {SINCE} <= ? LIMIT ?"))?;
+        let old = format!("SELECT id FROM docs WHERE deleted_at IS NOT NULL AND purge = 0 AND {SINCE} <= ? AND {IN_MARKS} = 0 LIMIT ?");
+        let mut query = self.db.prepare(&old)?;
         let old = query.query_map(params![now - TRASH_DAYS * DAY, AT_ONCE as i64], |r| r.get(0))?;
         let old = old.collect::<rusqlite::Result<Vec<Uuid>>>()?;
         drop(query);
@@ -133,7 +151,7 @@ mod tests {
     use vault_md::file::TextFile;
 
     use super::super::tests::{device, note, open, together, with_two_devices, write};
-    use super::super::{Times, job, now};
+    use super::super::{Times, job};
     use super::*;
     use crate::crdt::Note;
 
@@ -163,6 +181,50 @@ mod tests {
         assert!(!exists(&store, old) && exists(&store, live));
         daily(&mut store, 22..32);
         assert!(trashed(&store).is_empty() && !exists(&store, new) && exists(&store, live));
+    }
+
+    #[test]
+    fn a_state_keeps_its_notes_until_somebody_deletes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("vault.db"));
+        let [old, both, free] = ["alt.md", "beide.md", "frei.md"].map(|path| note(&mut store, path, path));
+        store.delete(free).unwrap();
+        let first = store.make_mark("Eins", None).unwrap().unwrap();
+        store.delete(old).unwrap();
+        let second = store.make_mark("Zwei", None).unwrap().unwrap();
+        // A reset puts a new note into the trash. The automatic state has it, so taking the reset back works at any time.
+        let new = note(&mut store, "neu.md", "neu");
+        let undo = store.reset(second, None).unwrap().unwrap()["mark"].as_i64().unwrap();
+        store.delete(both).unwrap();
+        // Years later. Every day somebody has looked.
+        store.db.execute("UPDATE docs SET deleted_at = 1 WHERE deleted_at IS NOT NULL", []).unwrap();
+        store.db.execute("UPDATE meta SET value = 1 WHERE key = 'trash_since'", []).unwrap();
+        let day = |store: &mut Store| {
+            store.db.execute("INSERT OR REPLACE INTO meta VALUES ('cleaned_at', ?)", [now() - DAY]).unwrap();
+            store.clean_up(now()).unwrap();
+        };
+        day(&mut store);
+        assert!(!exists(&store, free) && [old, both, new].iter().all(|id| exists(&store, *id)));
+        let trash = store.trash().unwrap();
+        let entry = |id: Uuid| trash.as_array().unwrap().iter().find(|d| d["id"] == json!(id)).unwrap().clone();
+        assert_eq!((&entry(both)["until"], &entry(both)["marks"], &entry(new)["marks"]), (&Value::Null, &json!(3), &json!(1)));
+        // Another state still has it.
+        store.delete_mark(second).unwrap();
+        day(&mut store);
+        assert!(exists(&store, both));
+        assert_eq!(store.reset(undo, None).unwrap().unwrap()["missing"], 0);
+        assert_eq!(super::super::tests::text_of(&store, new), "neu");
+        // The last one goes: its notes do not go with it at once.
+        store.delete_mark(first).unwrap();
+        let trash = store.trash().unwrap();
+        assert_eq!((trashed(&store), &trash[0]["marks"]), (vec![old], &json!(0)));
+        let left = trash[0]["until"].as_i64().unwrap() - now();
+        assert!((7 * DAY - MINUTE..=7 * DAY).contains(&left), "{left}");
+        day(&mut store);
+        assert!(exists(&store, old));
+        store.db.execute("UPDATE meta SET value = value - ? WHERE key = 'trash_since'", [8 * DAY]).unwrap();
+        day(&mut store);
+        assert!(!exists(&store, old));
     }
 
     /// It cannot be told apart from a server that was off for a while, or from a backup that somebody has brought back.

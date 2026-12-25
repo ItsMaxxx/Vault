@@ -161,7 +161,7 @@ Jede eigene Textänderung des Servers (Einlesen, Links anpassen, Fassung wiederh
 
 Zurücksetzen auf einen Stand ist eine neue Änderung in einer einzigen Transaktion. Zuerst hält der Server den Stand davor fest, als `Vor dem Zurücksetzen auf „X“` (`auto`), gekürzt auf 100 Zeichen; ist X selbst so ein automatischer Stand, heißt er `Vor dem Rückgängigmachen`. Dann bekommt jede Notiz den Text und den Pfad von damals, auch wenn mehrere ihre Namen getauscht haben. Was es damals nicht gab, kommt in den Papierkorb, was seither gelöscht wurde, kommt zurück. Zurückgenommen wird es, indem man auf den automatischen Stand zurücksetzt. Was seither endgültig gelöscht wurde (auch wenn der Ordner noch nicht damit fertig ist), kann nicht zurückkommen, und eine Notiz, deren Fassung beschädigt ist, behält ihren jetzigen Text; `missing` zählt beides. Einen Stand zu löschen löscht keine Fassung.
 
-Ein Stand schützt keine Notiz vor der Frist im Papierkorb. Das gilt auch für das Zurücknehmen: Was ein Zurücksetzen in den Papierkorb gelegt hat, ist nach 30 Tagen weg. Die Website sagt das in der Rückfrage.
+**Stände bleiben, bis jemand sie löscht,** auch die automatischen, und mit ihnen alles, was dazugehört: Eine Notiz im Papierkorb, die zu einem Stand gehört, löscht der Server nie von selbst. Deshalb lässt sich ein Zurücksetzen jederzeit zurücknehmen, solange sein automatischer Stand da ist. Nur wer eine Notiz selbst endgültig löscht, nimmt sie auch aus den Ständen. Wird ein Stand gelöscht und hielt nur er noch eine Notiz im Papierkorb, bleibt dort alles noch mindestens 7 Tage.
 
 **Website**
 
@@ -175,7 +175,7 @@ Ein Stand schützt keine Notiz vor der Frist im Papierkorb. Das gilt auch für d
 
 ## Papierkorb
 
-Eine gelöschte Notiz liegt 30 Tage im Papierkorb, danach löscht der Server sie endgültig. Er sieht jede Stunde nach und nimmt höchstens 100 auf einmal. Für Notizen, die bei der Übernahme einer älteren Datenbank schon im Papierkorb lagen, beginnt die Frist mit der Übernahme.
+Eine gelöschte Notiz liegt 30 Tage im Papierkorb, danach löscht der Server sie endgültig, außer sie gehört zu einem Stand (siehe „Stände“). Er sieht jede Stunde nach und nimmt höchstens 100 auf einmal. Für Notizen, die bei der Übernahme einer älteren Datenbank schon im Papierkorb lagen, beginnt die Frist mit der Übernahme.
 
 Die Uhr allein darf nichts löschen. Liegt das letzte Nachsehen (`cleaned_at`) mehr als 2 Tage zurück oder in der Zukunft, war der Server aus, wurde die Uhr verstellt oder ist die Datenbank eine ältere Kopie. Dann löscht er dieses Mal nichts, und alles im Papierkorb bleibt ab jetzt noch mindestens 7 Tage. Ein Server, der immer nur kurz läuft und dazwischen länger als 2 Tage aus ist, leert den Papierkorb also nie von selbst. Dasselbe gilt für die Kopien älterer Datenbanken.
 
@@ -189,7 +189,7 @@ Endgültig heißt: Text, Fassungen, Verfasser, ihre Schritte und ihre Einträge 
 - Hat ein Gerät noch nicht Gesendetes zu ihr, geht das nicht verloren: Der Server antwortet mit `unknown`, das Gerät legt sie neu an und sendet alles, was es davon hat. Die Notiz ist dann auf allen Geräten wieder da, ohne den alten Verlauf. Wer diesen Text geschrieben hat, ist dann „nicht bekannt“: Er kam in einem Stück von einem Gerät, stammt aber vielleicht von mehreren.
 - In Backups und in den Kopien `…-schema-<n>.db` steht sie, bis diese ablaufen.
 
-In der Website nennt der Papierkorb zu jeder Notiz den Tag, an dem sie endgültig gelöscht wird. „Endgültig löschen“ und „Papierkorb leeren“ fragen vorher nach und sagen, was mit Anhängen (sie bleiben im Ordner), Ständen, anderen Geräten und Backups ist. „Papierkorb leeren“ löscht nur, was die Liste gerade zeigt, eine Notiz nach der anderen. Bricht die Verbindung dabei ab, sagt eine Meldung, wie weit es kam, und die Liste zeigt nur noch den Rest.
+In der Website nennt der Papierkorb zu jeder Notiz den Tag, an dem sie endgültig gelöscht wird, oder dass ein Stand sie braucht. „Endgültig löschen“ und „Papierkorb leeren“ fragen vorher nach und sagen, was mit Anhängen (sie bleiben im Ordner), Ständen, anderen Geräten und Backups ist. „Papierkorb leeren“ löscht nur, was die Liste gerade zeigt, eine Notiz nach der anderen, und nie, was zu einem Stand gehört; die Rückfrage nennt die Zahl. Eine solche Notiz geht nur einzeln, mit einem Hinweis auf die Stände. Bricht die Verbindung dabei ab, sagt eine Meldung, wie weit es kam, und die Liste zeigt nur noch den Rest.
 
 ## Abgleich
 
@@ -262,7 +262,7 @@ HTTP, Zeiten in Millisekunden seit 1970, Neuestes zuerst. `…` steht für `/api
 - `GET …/marks/{id}/changes`: was Zurücksetzen jetzt täte, `{"changed":[{"id","path","rev"}],"back":[{"id","path","rev"}],"trash":[{"id","path"}],"renamed":[{"id","from","to"}],"missing","seq"}`. `seq` ist der Zähler des Vaults in diesem Moment. `rev` ist die Fassung mit dem Text von damals, `null`, wenn er leer war.
 - `POST …/marks/{id}/reset`: zurücksetzen → `{"step","mark","changed","back","trash","renamed","missing","seq"}`, hier als Zahlen; `mark` ist der automatische Stand, `seq` der Zähler danach. Ist er in `changes` später derselbe, hat seither niemand etwas geändert.
 - Fehler dabei: `name_invalid` (400), `unknown` (404). Ändern darf nur die eigene Website (`Origin` muss zu `Host` passen).
-- `GET …/trash`: `[{"id","path","at","until"}]`, `until` ist der Tag, an dem sie endgültig gelöscht wird
+- `GET …/trash`: `[{"id","path","at","until","marks"}]`, `until` ist der Tag, an dem sie endgültig gelöscht wird. `marks` sagt, zu wie vielen Ständen sie gehört; ist es mindestens einer, ist `until` `null`
 - `GET …/files/{Pfad}` und `PUT …/uploads/{id}`: siehe „Anhänge“
 - `GET /api/v1/health`: 200, wenn alle Datenbanken antworten, sonst 503. Geht unter jedem `Host` und ohne Anmeldung.
 - `GET /api/v1/session` und alles rund ums Konto: siehe [anmeldung.md](anmeldung.md). Mit Anmeldung antworten alle Wege zu Notizen ohne sie mit 401.

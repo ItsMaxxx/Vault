@@ -259,7 +259,7 @@ test('the vault is reset to a state, and that is undone', async ({ page, browser
   await saved(other)
   await page.getByRole('button', { name: 'Vault zurücksetzen' }).click()
   for (const part of ['2 Notizen bekommen ihren Text von damals', '1 gelöschte Notiz kommt zurück', '1 Notiz kommt in den Papierkorb', '1 Notiz heißt wieder wie damals',
-    'Bilder und andere Anhänge bleiben, wie sie sind.', 'später rückgängig machen', 'löscht Vault aber nach 30 Tagen endgültig']) await expect(sure(page)).toContainText(part)
+    'Bilder und andere Anhänge bleiben, wie sie sind.', 'später rückgängig machen, solange du diesen Stand nicht löschst']) await expect(sure(page)).toContainText(part)
   await page.locator('#sure-ok').click()
   await expect(toast(page)).toContainText('auf „Vorher“ zurückgesetzt')
   await expect(page.locator('dialog[open]')).toHaveCount(0)
@@ -319,7 +319,7 @@ test('a note removed for good comes back with what another device has not sent y
   await expect(page.locator('#info')).toContainText('bleiben 30 Tage hier')
   await expect(row).toContainText(`wird am ${until.toLocaleDateString('de', { dateStyle: 'medium' })} endgültig gelöscht`)
   await row.getByRole('button', { name: 'Endgültig löschen' }).click()
-  for (const part of ['„Tee“ lässt sich danach nicht wiederherstellen', 'festgehaltene Stände bringen sie nicht zurück', 'Anhänge bleiben im Ordner liegen', 'Geräte ohne Verbindung', 'Backups und Sicherungskopien']) await expect(sure(page)).toContainText(part)
+  for (const part of ['„Tee“ lässt sich danach nicht wiederherstellen', 'Festgehaltene Stände bringen sie danach nicht zurück', 'Anhänge bleiben im Ordner liegen', 'Geräte ohne Verbindung', 'Backups und Sicherungskopien']) await expect(sure(page)).toContainText(part)
   await page.locator('#sure-close').click()
   await expect(row).toBeVisible()
   await row.getByRole('button', { name: 'Endgültig löschen' }).click()
@@ -359,9 +359,53 @@ test('the trash is emptied in one go', async ({ page, browser, server }) => {
   expect(await text(page, 'Eins')).toBeUndefined()
 })
 
+test('emptying the trash leaves what a state needs', async ({ page, server }) => {
+  for (const name of ['Alt', 'Neu']) await write(server, `${name}.md`, name)
+  await server.start()
+  await openAt(page, server, 'Neu')
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('Papierkorb')
+  await openNote(page, 'Alt')
+  await keep(page, 'Vorher')
+  await closeAll(page)
+  await openNote(page, 'Alt')
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('„Alt“ ist im Papierkorb')
+  await menu(page, 'trash-open')
+  const rows = page.locator('#info .row')
+  await expect(rows.filter({ hasText: 'Alt' })).toContainText('bleibt, weil ein festgehaltener Stand sie braucht')
+  await expect(rows.filter({ hasText: 'Neu' })).toContainText('endgültig gelöscht')
+  await page.getByRole('button', { name: 'Papierkorb leeren' }).click()
+  await expect(sure(page)).toContainText('1 Notiz wird endgültig gelöscht')
+  await expect(sure(page)).toContainText('1 Notiz bleibt, denn sie gehört zu einem festgehaltenen Stand.')
+  await page.locator('#sure-ok').click()
+  await expect(toast(page)).toContainText('1 Notiz ist endgültig gelöscht.')
+  await expect(rows).toHaveCount(1)
+  await expect(page.getByRole('button', { name: 'Papierkorb leeren' })).toHaveCount(0)
+
+  // One by one it goes, but not without saying what that means.
+  await rows.getByRole('button', { name: 'Endgültig löschen' }).click()
+  await expect(sure(page)).toContainText('Sie gehört zu 1 festgehaltenen Stand und fehlt dann auch dort.')
+  await page.locator('#sure-close').click()
+  await closeAll(page)
+  await menu(page, 'vault-history')
+  await expect(page.locator('#info')).toContainText('Stände bleiben, bis du sie löschst')
+  await page.getByRole('button', { name: 'Vergleichen: Vorher' }).click()
+  await page.getByRole('button', { name: 'Stand löschen' }).click()
+  await expect(sure(page)).toContainText('mindestens aber 7 Tage')
+  await page.locator('#sure-ok').click()
+  await expect(page.locator('#state')).toBeHidden()
+  await closeAll(page)
+  await menu(page, 'trash-open')
+  await expect(rows).toContainText(/wird am .* endgültig gelöscht/)
+})
+
 test('a window that is still open says why nothing works without a connection', async ({ page, server }) => {
   await server.start()
-  await openAt(page, server)
+  // No state has this one, so the trash can be emptied.
+  await openAt(page, server, 'Adenosin')
+  await page.locator('#delete').click()
+  await openNote(page, 'Schlafdruck')
   await type(page, 'Mehr')
   await keep(page, 'Stand')
   await closeAll(page)
@@ -404,7 +448,7 @@ test('a window that is still open says why nothing works without a connection', 
   await menu(page, 'trash-open')
   await server.stop()
   await expect(status(page)).toContainText('Keine Verbindung')
-  for (const name of ['Wiederherstellen', 'Endgültig löschen', 'Papierkorb leeren']) await told(() => page.locator('#info').getByRole('button', { name }).click())
+  for (const name of ['Wiederherstellen', 'Endgültig löschen', 'Papierkorb leeren']) await told(() => page.locator('#info').getByRole('button', { name }).first().click())
 })
 
 test('a damaged version is said to be damaged', async ({ page, server }) => {
@@ -549,14 +593,17 @@ const written = (page: Page, name: string, what: string) => page.evaluate(([name
 
 test('the second of two quick taps does not answer the question', async ({ page, server }) => {
   await server.start()
-  await openAt(page, server)
+  await openAt(page, server, 'Koffein')
+  await page.locator('#delete').click()
+  await expect(toast(page)).toContainText('Papierkorb')
+  await openNote(page, 'Schlafdruck')
   await type(page, 'Mehr')
   await keep(page, 'Stand')
   await closeAll(page)
   await type(page, 'Noch mehr')
-  await openNote(page, 'Koffein')
+  await openNote(page, 'Adenosin')
   await page.locator('#delete').click()
-  await expect(toast(page)).toContainText('Papierkorb')
+  await expect(toast(page)).toContainText('„Adenosin“ ist im Papierkorb')
   /** The question comes up under the finger, however slow this computer is. */
   const twice = (name: string) => page.evaluate(async name => {
     const b = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(b => b.textContent!.startsWith(name))!
@@ -572,7 +619,7 @@ test('the second of two quick taps does not answer the question', async ({ page,
   await expect(toast(page)).toBeHidden()
   await page.locator('#sure-close').click()
   await expect(sure(page)).toBeHidden()
-  await expect(page.locator('#info .row')).toHaveCount(1)
+  await expect(page.locator('#info .row')).toHaveCount(2)
   await closeAll(page)
 
   await menu(page, 'vault-history')
