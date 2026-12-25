@@ -1,8 +1,8 @@
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { Language, LanguageSupport } from '@codemirror/language'
-import { SyntaxNodeRef, Tree } from '@lezer/common'
+import { SyntaxNode, SyntaxNodeRef, Tree } from '@lezer/common'
 import { styleTags, tags as t } from '@lezer/highlight'
-import { BlockContext, InlineContext, Line, MarkdownConfig } from '@lezer/markdown'
+import { BlockContext, InlineContext, Line, MarkdownConfig, MarkdownParser, parseCode } from '@lezer/markdown'
 import { MARKDOWN_BLOCK, wikiParts } from './links'
 import { propertyTags, tagAt } from './tags'
 
@@ -142,6 +142,17 @@ export const obsidianMarkdown: LanguageSupport = markdown({
   codeLanguages: (info): Language | null => MARKDOWN_BLOCK.test(info) ? obsidianMarkdown.language : null
 })
 
+/** The same grammar for whoever only wants the tags. What is inside of HTML and of blocks without a `#` is most of the work, and there are none. */
+const tagParser = (columns: boolean) => {
+  const parser = (markdownLanguage.parser as MarkdownParser).configure([obsidian, ...columns ? [parseCode({ codeParser: info => MARKDOWN_BLOCK.test(/^\S*/.exec(info)![0]) ? parser : null })] : []])
+  const { parseInline } = parser
+  parser.parseInline = (text, offset) => text.includes('#') ? parseInline.call(parser, text, offset) : []
+  return parser
+}
+const [plainTags, columnTags] = [false, true].map(tagParser)
+/** Begins to look for tags. `walk` finds them in the tree that comes of it. */
+export const startTags = (text: string) => (/[`~]\s*col/.test(text) ? columnTags : plainTags).startParse(text)
+
 /** Goes through the tree, also through the notes inside of columns. `read` gives the text between two places. */
 export function walk(tree: Tree, from: number, to: number, enter: (node: SyntaxNodeRef) => boolean | void, read: (from: number, to: number) => string) {
   const visit = (node: SyntaxNodeRef): boolean | void => {
@@ -160,4 +171,14 @@ export function walk(tree: Tree, from: number, to: number, enter: (node: SyntaxN
 export function isColumn(fence: SyntaxNodeRef, read: (from: number, to: number) => string) {
   const info = fence.node.getChild('CodeInfo')
   return info !== null && MARKDOWN_BLOCK.test(/^\S*/.exec(read(info.from, info.to))![0])
+}
+
+/** The address of `[text](address)`. The text may be an address, too, but it leads nowhere by itself then. */
+export function linkUrl(link: SyntaxNode): SyntaxNode | undefined {
+  const end = link.getChildren('LinkMark')[1]
+  return end && link.getChildren('URL').find(url => url.from >= end.to)
+}
+export function insideLink(node: SyntaxNode): boolean {
+  for (let up = node.parent; up; up = up.parent) if ((up.name === 'Link' || up.name === 'Image') && linkUrl(up)) return true
+  return false
 }

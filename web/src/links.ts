@@ -67,6 +67,8 @@ interface Line { quotes: number; indent: number; item: boolean; rest: string }
 /** Takes up to `maxQuotes` quote marks and, if wanted, list markers off the start. */
 function startOf(line: string, maxQuotes: number, lists: boolean): Line {
   const l = { quotes: 0, indent: 0, item: false, rest: line }
+  // Most lines simply begin with a word.
+  if (/^[^ \t>*+\-\d]/.test(line)) return l
   while (true) {
     const space = /^[ \t]*/.exec(l.rest)![0]
     for (const c of space) l.indent += c === '\t' ? 4 : 1
@@ -86,6 +88,7 @@ function startOf(line: string, maxQuotes: number, lists: boolean): Line {
 
 interface Fence { mark: string; quotes: number; indent: number; markdown: boolean }
 function openFence(line: string): Fence | undefined {
+  if (!line.includes('```') && !line.includes('~~~')) return
   const { quotes, indent, rest } = startOf(line, Infinity, true)
   const mark = /^(`{3,}|~{3,})/.exec(rest)?.[0]
   // ```x``` on one line is inline code.
@@ -145,20 +148,31 @@ export function findLinks(text: string): Link[] {
   return out
 }
 
+/** Where something may begin. Stepping over all other signs one by one takes most of the time in a slower engine like that of the server. */
+const SIGN = /[\\`[\]]|!(?=\[\[)/g
+const WIKI_END = /\n|\[\[|\]\]/g
+/** The first place from `at` on, or `to`. */
+function next(sign: RegExp, text: string, at: number, to: number) {
+  sign.lastIndex = at
+  return Math.min(sign.exec(text)?.index ?? to, to)
+}
+
 /** Finds the links in one block. */
 function scan(text: string, from: number, to: number, inlineCode: boolean, out: Link[]) {
+  const block = text.slice(from, to)
+  if (!block.includes('[[') && !block.includes('](')) return
   // Where the last run of each length starts. Runs that are never closed would otherwise each be searched for up to the end.
   const last = new Map<number, number>()
   const ticks = (at: number) => { let n = at; while (n < to && text[n] === '`') n++; return n - at }
-  for (let at = text.indexOf('`', from); at >= 0 && at < to; at = text.indexOf('`', at)) {
-    const n = ticks(at)
-    last.set(n, at)
+  for (let at = block.indexOf('`'); at >= 0; at = block.indexOf('`', at)) {
+    const n = ticks(from + at)
+    last.set(n, from + at)
     at += n
   }
   /** Open `[` with the place where the link would begin. */
   const brackets: number[] = []
   let i = from
-  while (i < to) {
+  while ((i = next(SIGN, text, i, to)) < to) {
     const c = text[i]
     const embed = text.startsWith('![[', i)
     const open = i + Number(embed)
@@ -171,8 +185,7 @@ function scan(text: string, from: number, to: number, inlineCode: boolean, out: 
     } else if (text.startsWith('[[', open) && text[open + 2] !== '[') {
       const start = open + 2
       // Stopping at the next `[[` finds the inner link and keeps long lines fast.
-      let end = start
-      while (end < to && text[end] !== '\n' && !text.startsWith('[[', end) && !text.startsWith(']]', end)) end++
+      const end = start < to ? next(WIKI_END, text, start, to) : start
       if (end + 1 < to && text[end] === ']') {
         if (end > start) {
           const { name, anchor } = wikiParts(text.slice(start, end))

@@ -1,0 +1,11 @@
+[package]
+name = "vault-facts"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rquickjs = "0.15"
+
+[dev-dependencies]
+serde_json = "1"

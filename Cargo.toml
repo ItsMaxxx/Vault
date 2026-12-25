@@ -23,3 +23,7 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# Reading notes with an engine that is not optimized takes ten times as long.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

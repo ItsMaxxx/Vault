@@ -2,6 +2,7 @@ import { Text } from '@codemirror/state'
 import { SyntaxNode } from '@lezer/common'
 import { fileName, findFile, listed } from './files'
 import { noteTarget, wikiParts } from './links'
+import { insideLink, linkUrl } from './markdown'
 import { formula } from './math'
 import { findNote } from './notes'
 import { isPicture, picture, pictureSize } from './pictures'
@@ -37,16 +38,6 @@ export function markdownTarget(target: string): Target | null {
   const inner = target.replace(/^<|>$/g, '')
   const url = webAddress(inner)
   return url ? { name: '', anchor: '', url } : noteTarget(inner)
-}
-
-/** The address of `[text](address)`. The text may be an address, too, but it leads nowhere by itself then. */
-export function linkUrl(link: SyntaxNode): SyntaxNode | undefined {
-  const end = link.getChildren('LinkMark')[1]
-  return end && link.getChildren('URL').find(url => url.from >= end.to)
-}
-export function insideLink(node: SyntaxNode): boolean {
-  for (let up = node.parent; up; up = up.parent) if ((up.name === 'Link' || up.name === 'Image') && linkUrl(up)) return true
-  return false
 }
 
 /** A file that a note shows in its text: `![[picture.png|200]]` or `![text|200](picture.png)`. */

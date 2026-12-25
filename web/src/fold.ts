@@ -37,8 +37,8 @@ export function fold(text: string): Folded {
         if (moved[middle * 2] <= at) low = middle + 1
         else high = middle
       }
-      if (!low) return at
-      return moved[low * 2 - 1] + at - moved[low * 2 - 2]
+      // A sign that is folded to several, such as a Korean syllable, still ends where it ends in the text.
+      return Math.min(low ? moved[low * 2 - 1] + at - moved[low * 2 - 2] : at, moved[low * 2 + 1] ?? Infinity)
     }
   }
 }
