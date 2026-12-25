@@ -115,6 +115,17 @@ class Server {
     this.vault = (await (await fetch(`${this.url}/api/v1/session`)).json()).vaults[0].id
     return since(begin)
   }
+  /** Until the server has read all notes for its index. Without one there is nothing to wait for. */
+  async indexed() {
+    const begin = performance.now()
+    for (;;) {
+      const answer = await fetch(`${this.url}/api/v1/vaults/${this.vault}/search?q=gibtesnicht&limit=1`)
+      if (!answer.ok) return
+      const { indexed, notes } = await answer.json()
+      if (indexed >= notes) return since(begin)
+      await sleep(250)
+    }
+  }
   async stop() {
     const { child } = this
     if (!child || child.exitCode !== null || child.signalCode !== null) return
@@ -301,14 +312,7 @@ async function measureLeanServer(server, line, results) {
     again.close()
     return again.took
   })
-  await results.step('Verzeichnis vollständig nach (ms)', async () => {
-    const begin = performance.now()
-    for (;;) {
-      const { indexed, notes } = await ask('search?q=gibtesnicht&limit=1')
-      if (indexed >= notes) return since(begin)
-      await sleep(250)
-    }
-  }, LIMIT)
+  await results.step('Verzeichnis vollständig nach (ms)', () => server.indexed(), LIMIT)
   await results.step('Verzeichnis holen (ms)', async () => {
     const begin = performance.now()
     let gen = '', from = 0, bytes = 0
@@ -515,6 +519,7 @@ async function measureDevice(server, results, kind) {
   if (!first['alles da']) {
     const [, left] = results.values['Neues Gerät: Verlauf'].at(-1) ?? []
     results.set('Neues Gerät: fehlende Notizen beim Abbruch', left ?? { failed: 'the page does not answer' })
+    if (lean) throw new Error('nothing more to measure')
     // What comes after the loading is measured all the same, with what a device has that did load everything.
     await slow(1)
     await results.step('Gerät von Hand gefüllt (ms)', async () => {
@@ -578,12 +583,17 @@ async function measureDevice(server, results, kind) {
   await results.step('Liste schließen', async () => { if (kind === 'phone') await page.locator('#list-close').click() })
 
   for (const [name, note] of [['kleine Notiz', 'small'], ['Notiz mit 150 kB', 'large'], ['Seite mit 25 Embeds', 'page'], ['Base über alle Notizen', 'base'], ['wieder die kleine Notiz', 'small']]) {
-    await step(`Öffnen: ${name} (ms)`, () => page.evaluate(async hash => (await window.load.drawn('#editor', async () => {
-      location.hash = hash
-      const wanted = decodeURIComponent(hash)
-      while (!document.querySelector('#editor .cm-content') || decodeURIComponent(location.hash) !== wanted) await new Promise(ok => setTimeout(ok, 5))
-      await new Promise(ok => setTimeout(ok))
-    })).ms, at(note)))
+    await step(`Öffnen: ${name} (ms)`, async () => {
+      const { ms, all } = await page.evaluate(hash => window.load.drawn('#editor', async () => {
+        location.hash = hash
+        const wanted = decodeURIComponent(hash)
+        while (!document.querySelector('#editor .cm-content') || decodeURIComponent(location.hash) !== wanted) await new Promise(ok => setTimeout(ok, 5))
+        await new Promise(ok => setTimeout(ok))
+      }), at(note))
+      // The text comes from the server, and so do the embeds.
+      if (lean) results.set(`Öffnen: ${name}, bis nichts mehr dazukommt (ms)`, all ?? ms)
+      return ms
+    })
   }
   const typed = async text => {
     await page.evaluate(() => { window.load.keys = [] })
@@ -742,7 +752,7 @@ if (!options.show) {
         if (kinds.includes('server')) await measure('server', async results => measureServer(server, results, await start()))
         for (const kind of ['desktop', 'phone']) {
           if (!kinds.includes(kind)) continue
-          if (!started) await start()
+          if (!started) { await start(); await server.indexed() }
           await measure(kind, results => measureDevice(server, results, kind))
         }
       } catch (error) {
