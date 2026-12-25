@@ -95,9 +95,6 @@ async function sizeOf(path) {
   for (const name of await readdir(path)) sum += await sizeOf(join(path, name))
   return sum
 }
-async function readAll(folder) {
-  for (const entry of await readdir(folder, { recursive: true, withFileTypes: true })) if (entry.isFile()) await readFile(join(entry.parentPath, entry.name))
-}
 const mb = bytes => Math.round(bytes / 1e5) / 10
 
 // --- The server
@@ -221,6 +218,10 @@ class Line {
 async function measureServer(server, results, first) {
   const step = results.step.bind(results)
   results.set('Erstes Einlesen (ms)', first)
+  // Windows takes long to open a file for the first time, most likely because of its virus scanner. That is no work of the server.
+  await server.stop()
+  for (const own of [join(server.dir, 'state'), join(server.notes, '.vault')]) await rm(own, { recursive: true, maxRetries: 10, retryDelay: 200 })
+  results.set('Einlesen, wenn Windows die Dateien schon kennt (ms)', await server.start())
   const usage = await server.usage()
   results.set('Speicher nach dem Einlesen (MB)', usage.now)
   results.set('Speicher höchstens beim Einlesen (MB)', usage.most)
@@ -729,8 +730,7 @@ if (!options.show) {
           if (options.json) await writeFile(options.json, JSON.stringify(runs, null, 1))
         }
         let started = false
-        // The virus scanner of Windows looks at every new file when it is first opened. That is no work of the server.
-        const start = async () => { started = true; await readAll(server.notes); return server.start() }
+        const start = () => { started = true; return server.start() }
         if (kinds.includes('server')) await measure('server', async results => measureServer(server, results, await start()))
         for (const kind of ['desktop', 'phone']) {
           if (!kinds.includes(kind)) continue
