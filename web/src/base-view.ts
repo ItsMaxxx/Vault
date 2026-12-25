@@ -10,7 +10,7 @@ import { isPicture, picture } from './pictures'
 import { focusAt, follow, linkIn } from './preview'
 import { shownNumber } from './properties'
 import { element, linkAttributes, linkText, renderWords } from './render'
-import { notes } from './sync'
+import { noteOf } from './sync'
 import { button, count, date, el } from './ui'
 import { host, live, measure, settings } from './views'
 
@@ -108,7 +108,7 @@ class BaseView {
     const text = widget.self ?? view.state.facet(host).text
     const { all, find, of } = library()
     const shown = base && this.wantedView(base)
-    const self = [...notes.values()].find(n => n.text === text)
+    const self = noteOf(text)
     const groups = shown && !shown.wrong ? runView(base, shown, all, of(self), find) : []
     const total = groups.reduce((sum, g) => sum + g.rows.length, 0)
     const { wanted, key } = widget

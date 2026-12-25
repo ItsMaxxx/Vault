@@ -1,11 +1,12 @@
 import { known } from './index'
-import { nameKey, pathOf, stem } from './notes'
-import { fitsName } from './search'
+import { fold } from './fold'
+import { stem } from './notes'
+import { fitsFolded } from './search'
 import { ownSetting, setOwn } from './own'
 import { place } from './place'
-import { Note, notes, onVault } from './sync'
+import { Note, notes, onMove, onVault } from './sync'
 
-// Which notes somebody means who types a few letters, and how a link names a note.
+// Which notes somebody means who types a few letters.
 
 /** So many are remembered and offered. */
 export const MOST = 30
@@ -19,32 +20,32 @@ export function remember(id: string) {
   setOwn('recent', JSON.stringify(recent))
 }
 
-const isOpen = (id: string) => place().note === id
 /** Without the open one: there one is already. */
-export const recentNotes = (): Note[] => recent.map(id => notes.get(id)).filter(n => n !== undefined).filter(n => !isOpen(n.id))
+export const recentNotes = (): Note[] => { const open = place().note; return recent.map(id => notes.get(id)).filter(n => n !== undefined).filter(n => n.id !== open) }
+
+/** The paths as they are compared. */
+const folded = new Map<Note, string>()
+onMove.add(note => { folded.delete(note) })
+function foldedPath(note: Note): string {
+  let path = folded.get(note)
+  if (path === undefined) folded.set(note, path = fold(stem(note.path)).text)
+  return path
+}
 
 export interface Fit { note: Note; score: number; alias?: string }
 /** All notes that fit, in no order. */
 export function fittingNotes(input: string): Fit[] {
   const found: Fit[] = []
+  const typed = fold(input.trim()).text, open = place().note
   for (const note of notes.values()) {
-    const { score, alias } = fitsName(input, stem(note.path), known.get(note)?.aliases)
+    const { score, alias } = fitsFolded(typed, foldedPath(note), known.get(note)?.aliases)
+    if (!score) continue
     // The open one is not what somebody is looking for.
-    const place = isOpen(note.id) ? -1 : recent.indexOf(note.id)
-    if (score) found.push({ note, alias, score: score + (place < 0 ? 0 : 10 - place / 3) })
+    const place = note.id === open ? -1 : recent.indexOf(note.id)
+    found.push({ note, alias, score: score + (place < 0 ? 0 : 10 - place / 3) })
   }
   return found
 }
-
-/** The shortest way to write a link to this note. By the same rule as `findNote`, but also right for a note that was just made. */
-export function linkToNote(note: Note): string {
-  const parts = stem(note.path).split('/')
-  for (let n = parts.length - 1; n > 0; n--) {
-    const short = parts.slice(n).join('/')
-    const wanted = `/${nameKey(pathOf(short))}`
-    const [first] = [...notes.values()].map(other => ({ other, key: nameKey(other.path) })).filter(({ key }) => `/${key}`.endsWith(wanted))
-      .sort((a, b) => a.key.length - b.key.length || (a.key < b.key ? -1 : 1))
-    if (first?.other === note) return short
-  }
-  return parts.join('/')
-}
+/** The best of them. `title` decides between those that fit equally well. */
+export const bestOf = <T extends { score: number; title: string }>(found: T[]): T[] =>
+  found.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, 'de')).slice(0, MOST)

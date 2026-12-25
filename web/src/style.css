@@ -25,14 +25,15 @@ button.vault > span > span { display: block; }
 #entries a:hover, #quick-list a:hover { background: light-dark(#e9ebef, #24272b); }
 #entries a[aria-current], #quick-list a[aria-selected=true] { background: light-dark(#e2dffa, #38335c); }
 #entries a.note span, #quick-list a span, .row > span > span, #title span { display: block; }
+#entries .item { display: flow-root; }
 #entries p { margin: .5rem 0; padding: 0 .5rem; }
 #entries > button, #entries .source > button { min-height: 2rem; padding: .1rem .5rem; border: 0; background: none; color: var(--link); font-size: .9rem; text-align: left; overflow-wrap: anywhere; }
 #entries .source { margin: 0 0 .6rem; }
 #entries .source a.note > :first-child { font-weight: 600; }
 #entries .source a:not(.note), #entries .source > button { margin-left: .75rem; }
 #entries .source a:not(.note) { color: var(--muted); font-size: .85rem; }
-#entries > .tag-row { display: flex; justify-content: space-between; gap: .5rem; width: 100%; min-height: 2.4rem; align-items: center; font-size: 1rem; }
-#entries > .tag-row:hover { background: light-dark(#e9ebef, #24272b); }
+#entries .tag-row { display: flex; justify-content: space-between; gap: .5rem; width: 100%; min-height: 2.4rem; align-items: center; font-size: 1rem; }
+#entries .tag-row:hover { background: light-dark(#e9ebef, #24272b); }
 #scope { padding: 0 1.25rem .5rem; font-size: .9rem; }
 mark, .found, .found :is(.code, .marked, .link.tag), .table :is(th, td).found { border-radius: 2px; background: light-dark(#ffdf7e, #7a6200); color: inherit; }
 .cm-line.found-line { background: light-dark(#fff6d8, #37321c); }

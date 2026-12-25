@@ -1,21 +1,27 @@
 import { PartialParse, Tree } from '@lezer/common'
 import { Facts, Place, read, startRead } from './facts'
 import { fold, Folded } from './fold'
-import { findNote, isBase, nameKey } from './notes'
+import { byName } from './match'
+import { findNote, isBase, lastName, nameKey } from './notes'
 import { isListKey, Kind, Simple, valuesOf } from './properties'
-import { Note, notes, onNames, onText, textNow } from './sync'
+import { Note, notes, onMove, onNames, onText, textNow, undone } from './sync'
 
-// Knows the text, links and tags of all notes, also without a connection: every device has all of them.
+// Knows the text, links and tags of all notes, also without a connection: every device has all of them. What is asked of all notes
+// together is kept up to date with every note that has been read, because counting again takes long in a large vault.
 
 export interface Content extends Facts {
   text: string
   /** The text as it is compared when searching. */
   folded: Folded
+  /** Rises in the order of `known`. */
+  nth: number
 }
-/** As it was a moment ago. */
-export const known = new Map<Note, Content>()
-/** Read again, but not before this time. */
-const stale = new Map<Note, number>()
+/** As it was a moment ago. Only notes that are still there. */
+export const known: ReadonlyMap<Note, Content> = new Map<Note, Content>()
+/** Never read, and changed since then: the time from when on they are read again. */
+const unread = new Set<Note>(), stale = new Map<Note, number>()
+/** No time in `stale` is earlier. */
+let earliest = Infinity
 /** Looking for tags in a large note takes longer than the page may stand still, so it is done in pieces. */
 let reading: { note: Note; text: string; parse?: PartialParse } | undefined
 /** Called when texts have been read again, or links lead somewhere else. */
@@ -29,9 +35,19 @@ function later(ms: number) {
   timer = window.setTimeout(work, ms)
   timerAt = at
 }
-/** The first note whose time has come. */
-function due(now: number): Note | undefined {
-  for (const [note, at] of stale) if (at <= now) return note
+/** The next note whose time has come. */
+function next(now: number): Note | undefined {
+  if (earliest <= now) {
+    earliest = Infinity
+    for (const [note, at] of stale) {
+      if (at > now) { earliest = Math.min(earliest, at); continue }
+      stale.delete(note)
+      unread.add(note)
+    }
+  }
+  const [note] = unread
+  if (note) unread.delete(note)
+  return note
 }
 
 /** Reads a few notes at a time, so that the page can answer in between. */
@@ -41,10 +57,8 @@ function work() {
   const busy = () => performance.now() < begin + 8
   while (busy()) {
     if (!reading) {
-      const note = due(begin)
+      const note = next(begin)
       if (!note) break
-      stale.delete(note)
-      if (notes.get(note.id) !== note) continue
       const text = textNow(note)
       reading = { note, text, parse: startRead(text, isBase(note.path)) }
     }
@@ -53,68 +67,126 @@ function work() {
     while (parse && !(tree = parse.advance()) && busy());
     if (parse && !tree) break
     reading = undefined
-    if (notes.get(note.id) === note) known.set(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)) })
+    if (notes.get(note.id) === note) learn(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)), nth: known.get(note)?.nth ?? ++count })
     news = true
   }
-  const next = Math.min(...stale.values())
-  if (reading || next <= begin) return later(10)
-  if (stale.size) later(next - begin)
-  if (news) { news = false; for (const f of onIndex) f() }
+  if (reading || unread.size || earliest <= begin) return later(10)
+  if (stale.size) later(earliest - begin)
+  if (!news) return
+  // Who listens may have to look at much. That must not take all the time while one note after the other arrives.
+  if (begin < quiet) return later(quiet - begin)
+  news = false
+  const told = performance.now()
+  for (const f of onIndex) f()
+  quiet = performance.now() + 5 * (performance.now() - told)
 }
 let news = false
+let quiet = 0
+let count = 0
 
 onText.add(note => {
-  if (!note.loaded) return
+  if (!note.loaded || unread.has(note)) return
   // Somebody who is writing in a very large note must not wait for this all the time.
-  if (!stale.has(note)) stale.set(note, performance.now() + 400 + (known.get(note)?.text.length ?? 0) / 400)
+  if (!stale.has(note)) {
+    const at = performance.now() + 400 + (known.get(note)?.text.length ?? 0) / 400
+    stale.set(note, at)
+    earliest = Math.min(earliest, at)
+  }
   later(400)
 })
-onNames.add(() => {
-  for (const note of known.keys()) if (notes.get(note.id) !== note) known.delete(note)
-  for (const note of notes.values()) if (note.loaded && !known.has(note)) stale.set(note, 0)
+onMove.add(note => {
+  if (notes.get(note.id) === note) return
+  unread.delete(note)
+  stale.delete(note)
+  learn(note, undefined)
+})
+onNames.add(({ names, loaded }) => {
+  for (const note of loaded) {
+    if (notes.get(note.id) !== note || known.has(note) || reading?.note === note) continue
+    stale.delete(note)
+    unread.add(note)
+  }
   // Links may lead somewhere else, even if no text has changed.
-  news = true
+  news ||= names
   later(50)
 })
+
+// --- What all notes together say
+
+/** Takes over what a note says now, or that it is gone. */
+function learn(note: Note, now: Content | undefined) {
+  const all = known as Map<Note, Content>
+  const before = all.get(note)
+  if (now) all.set(note, now)
+  else all.delete(note)
+  // Most changes are only in the text.
+  const other = (list: (c: Content) => unknown[]) => !before || !now ? list((before ?? now)!).length > 0 : JSON.stringify(list(before)) !== JSON.stringify(list(now))
+  if (!before && !now) return
+  if (other(c => c.links.map(l => l.name))) {
+    for (const name of linkedNames(before)) {
+      const from = linking.get(name)!
+      from.delete(note)
+      if (!from.size) linking.delete(name)
+    }
+    for (const name of linkedNames(now)) {
+      const from = linking.get(name)
+      if (from) from.add(note)
+      else linking.set(name, new Set([note]))
+    }
+  }
+  if (other(c => c.tags.map(t => t.name))) { countTags(before, -1); countTags(now, 1); tagList = undefined }
+  if (other(c => c.properties)) properties = undefined
+}
+
+/** The notes with a link to something of this name, see `lastName`. */
+const linking = new Map<string, Set<Note>>()
+const linkedNames = (content: Content | undefined) => new Set(content?.links.filter(l => l.name).map(l => lastName(l.name)))
+/** All notes with a link that may lead to this path. */
+export const mayLinkTo = (path: string): Note[] => [...linking.get(lastName(path)) ?? []].sort((a, b) => known.get(a)!.nth - known.get(b)!.nth)
 
 /** All places in other notes that lead to this one. Empty while the notes are still being read for the first time. */
 export function linksTo(note: Note): { from: Note; places: Place[] }[] {
   const found = []
-  for (const [from, { links }] of known) {
+  for (const from of mayLinkTo(note.path)) {
     if (from === note) continue
-    const places = links.filter(l => l.name && findNote(l.name) === note)
+    const places = known.get(from)!.links.filter(l => l.name && findNote(l.name) === note)
     if (places.length) found.push({ from, places })
   }
   return found
 }
 /** All notes are here and have been read. */
-export const allRead = () => stale.size === 0 && !reading && [...notes.values()].every(note => note.loaded)
+export const allRead = () => !unread.size && !stale.size && !reading && !undone.unloaded.size
 
 export interface TagCount { key: string; name: string; count: number }
-/** All tags with the number of their notes. `Tee/Grün` also counts for `Tee`. */
-export function allTags(): TagCount[] {
-  const found = new Map<string, { names: Map<string, number>; notes: Set<Note> }>()
-  for (const [note, { tags }] of known) {
-    for (const { name } of tags) {
-      for (let end = name.indexOf('/'); ; end = name.indexOf('/', end + 1)) {
-        const part = end < 0 ? name : name.slice(0, end)
-        const key = nameKey(part)
-        let tag = found.get(key)
-        if (!tag) found.set(key, tag = { names: new Map(), notes: new Set() })
-        tag.names.set(part, (tag.names.get(part) ?? 0) + 1)
-        tag.notes.add(note)
-        if (end < 0) break
-      }
+/** How often a tag is written in which way, and in how many notes it is. */
+const tagged = new Map<string, { names: Map<string, number>; notes: number }>()
+function countTags(content: Content | undefined, by: 1 | -1) {
+  const own = new Set<string>()
+  for (const { name } of content?.tags ?? []) {
+    for (let end = name.indexOf('/'); ; end = name.indexOf('/', end + 1)) {
+      const part = end < 0 ? name : name.slice(0, end)
+      const key = nameKey(part)
+      let tag = tagged.get(key)
+      if (!tag) tagged.set(key, tag = { names: new Map(), notes: 0 })
+      const times = (tag.names.get(part) ?? 0) + by
+      if (times) tag.names.set(part, times)
+      else tag.names.delete(part)
+      own.add(key)
+      if (end < 0) break
     }
   }
+  for (const key of own) if (!(tagged.get(key)!.notes += by)) tagged.delete(key)
+}
+let tagList: readonly TagCount[] | undefined
+/** All tags with the number of their notes. `Tee/Grün` also counts for `Tee`. */
+export function allTags(): readonly TagCount[] {
   // The way it is written most often stands for all.
-  return [...found].map(([key, { names, notes }]) => ({ key, name: [...names].reduce((a, b) => b[1] > a[1] ? b : a)[0], count: notes.size }))
-    .sort((a, b) => order(a.key, b.key))
+  return tagList ??= [...tagged].map(([key, { names, notes }]) => ({ key, name: [...names].reduce((a, b) => b[1] > a[1] || b[1] === a[1] && b[0] < a[0] ? b : a)[0], count: notes }))
+    .sort((a, b) => order(a.key, b.key) || (a.key < b.key ? -1 : 1))
 }
 
 export interface KnownProperty { name: string; count: number; kind?: Kind; values: Map<string, { value: Simple; count: number }> }
 let properties: Map<string, KnownProperty> | undefined
-onIndex.add(() => { properties = undefined })
 /** All names of properties in small letters, with what they are used for in most notes. */
 export function allProperties(): Map<string, KnownProperty> {
   if (properties) return properties
@@ -140,11 +212,10 @@ export function allProperties(): Map<string, KnownProperty> {
   return properties
 }
 
-export const alphabet = new Intl.Collator('de', { numeric: true })
 function order(a: string, b: string): number {
   const [x, y] = [a.split('/'), b.split('/')]
   for (let i = 0; i < Math.min(x.length, y.length); i++) {
-    const way = alphabet.compare(x[i], y[i])
+    const way = byName.compare(x[i], y[i])
     if (way) return way
   }
   return x.length - y.length

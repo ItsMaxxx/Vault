@@ -11,24 +11,24 @@ import { extractKey } from './extract'
 import { onFiles } from './files'
 import { formatKeys } from './format'
 import { frontMatter } from './links'
-import { findNote, getNote, isBase } from './notes'
+import { allNotes, findNote, getNote, isBase } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
 import { isFile } from './render'
 import { foundMarks } from './reveal'
 import { embedIn, findSection, MAX_DEPTH, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
 import { covered, suggestions } from './suggest'
-import { notes, onNames } from './sync'
+import { onNames } from './sync'
 import { host, live, measure, settings } from './views'
 
 // With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
 ;(EditorView as unknown as { EDIT_CONTEXT: boolean }).EDIT_CONTEXT = false
 
-let names = ''
+let all = allNotes()
 onNames.add(() => {
-  const now = [...notes.values()].map(n => n.path).join('\n')
-  if (now !== names) refreshLinks()
-  names = now
+  const now = allNotes()
+  if (now !== all) refreshLinks()
+  all = now
 })
 onFiles.add(refreshLinks)
 

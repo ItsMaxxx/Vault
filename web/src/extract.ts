@@ -3,10 +3,9 @@ import * as Y from 'yjs'
 import { placeIn, write } from './attach'
 import { plain } from './facts'
 import { findLinks, frontMatter } from './links'
-import { linkToNote } from './names'
-import { allowedPath, baseName, nameKey, pathOf, stem } from './notes'
+import { allowedPath, baseName, linkToNote, noteAt, pathOf, stem } from './notes'
 import { findSection } from './section'
-import { create, Note, notes, ready, textOf } from './sync'
+import { create, Note, noteOf, notes, ready, textOf } from './sync'
 import { askName, toast } from './ui'
 import { live } from './views'
 
@@ -48,14 +47,14 @@ export async function extract(view: EditorView) {
   const indent = /^[ \t]*/.exec(first.text)![0]
   const lines = from <= first.from + indent.length && to === doc.lineAt(to).to
   if (lines) from = first.from
-  const source = [...notes.values()].find(n => n.text === text)
+  const source = noteOf(text)
   const place = placeIn(view, from, to)
   if (!source || !place) return
 
   const folder = source.path.split('/').slice(0, -1).map(part => `${part}/`).join('')
   const name = await askName('Auswahl als neue Notiz', 'Anlegen', folder + nameFor(view.state.sliceDoc(from, to)), name =>
     !allowedPath(pathOf(name)) ? 'So kann eine Notiz nicht heißen. Nicht erlaubt sind zum Beispiel : ? * " < > | # ^ [ ]'
-      : [...notes.values()].some(n => nameKey(n.path) === nameKey(pathOf(name))) ? 'Eine Notiz mit diesem Namen gibt es schon.' : undefined)
+      : noteAt(pathOf(name)) ? 'Eine Notiz mit diesem Namen gibt es schon.' : undefined)
   if (!name) return
 
   // It may have been changed elsewhere in the meantime.
