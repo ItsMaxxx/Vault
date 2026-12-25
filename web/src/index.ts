@@ -204,6 +204,9 @@ export function linkingTo(path: string, leads: (name: string) => boolean): { fro
 
 /** All places in other notes that lead to this one. Empty while the notes are still being read for the first time. */
 export const linksTo = (note: Note) => linkingTo(note.path, name => findNote(name) === note).filter(({ from }) => from !== note)
+/** All other notes with this one embedded in them. Much less work, because most links are not embeds. */
+export const embeddedIn = (note: Note): Note[] =>
+  [...linking.get(lastName(note.path)) ?? []].filter(from => from !== note && known.get(from)!.links.some(l => l.embed && l.name && findNote(l.name) === note))
 /** What all notes say is known. */
 export const allRead = () => !unread.size && !stale.size && !reading && (known.size === notes.size || !undone.unloaded.size)
 

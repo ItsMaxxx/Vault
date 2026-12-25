@@ -2,7 +2,7 @@ import { Facts } from './facts'
 import { waitingNotes } from './files'
 import { forgetText, known, learnFacts, onIndex, readOf, upToDate } from './index'
 import { findNote } from './notes'
-import { PIECES, repack, unpack } from './packed'
+import { pack, PIECES, repack, unpack } from './packed'
 import { MAX_DEPTH } from './section'
 import { Choice, endPacked, evict, fromMeta, inMeta, Lean, Note, noteOf, notes, onNames, onVault, release, removable, result, setLean, sweep, sync, want } from './sync'
 import { live } from './views'
@@ -101,8 +101,11 @@ export async function fetchFacts() {
 }
 /** Whether this window knows everything now. */
 async function fetchNews(): Promise<boolean> {
-  let from = have
-  const news = new Map<string, Known>()
+  let from = have, stored = 0
+  /** As texts: they are only stored. */
+  const news = new Map<string, string>()
+  /** `news` has everything there is, from the beginning. */
+  let whole = false
   try {
     for (let more = true; more;) {
       if (!sync.lean || sync.state !== 'online') return false
@@ -110,25 +113,33 @@ async function fetchNews(): Promise<boolean> {
       const r = await fetch(`/api/v1/vaults/${sync.vault}/facts?${query}`, { signal: AbortSignal.timeout(60_000) })
       if (!r.ok) return false
       const { gen, n, set, more: rest } = await r.json() as { gen: string; n: number; more: boolean; set: (Known & { id: string })[] }
+      if (gen !== have.gen) { news.clear(); whole = true }
       have = { gen, n }
       more = rest
       const page = set.map(({ id, n, size, links, tags, aliases, properties }): [string, Known] => [id, { n, size, links, tags, aliases, properties }])
-      for (const [id, facts] of page) news.set(id, facts)
+      for (const [id, facts] of page) news.set(id, JSON.stringify(facts))
       if (page.length) lastNews = performance.now()
       take(page)
-      if (news.size > 8000) { await keepNews(news, from); news.clear(); from = have }
+      // Whoever closes the page before the end does not have to begin again.
+      if (more && news.size > 8000 && news.size >= 2 * stored) {
+        await keepNews(news, from, whole)
+        from = have
+        if (whole) stored = news.size
+        else news.clear()
+      }
     }
     return true
-  } finally { if (news.size || from.gen !== have.gen) await keepNews(news, from) }
+  } finally { if (from !== have) await keepNews(news, from, whole) }
 }
 /** Only if IndexedDB has everything before `from`. Otherwise the number would promise too much. */
-const keepNews = (news: Map<string, Known>, from: typeof have) => inMeta(async meta => {
+const keepNews = (news: Map<string, string>, from: typeof have, whole: boolean) => inMeta(async meta => {
   const { gen, n } = have
   const stored = await result<Lean | undefined>(meta.get('lean'))
   const same = stored?.gen === gen
   if (!stored?.packed || from.gen === gen && !(same && stored.n! >= from.n)) return
-  // Another window may already have stored something newer.
-  await repack(meta, 'facts', news, (old, now) => same && old.n > now.n)
+  // To read all of it and write it again takes long. But another window may already have stored something newer.
+  if (whole && (!same || stored.n === from.n)) await pack(meta, 'facts', [...news].filter(([id]) => notes.has(id)))
+  else await repack<Known>(meta, 'facts', [...news].map(([id, json]) => [id, JSON.parse(json)]), (old, now) => same && old.n > now.n)
   meta.put({ ...stored, gen, n: same ? Math.max(stored.n!, n) : n } satisfies Lean, 'lean')
 })
 let newsTimer = 0

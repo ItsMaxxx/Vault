@@ -24,9 +24,10 @@ export async function repack<T>(meta: IDBObjectStore, kind: Kind, changes: Itera
     meta.put(JSON.stringify(piece), [kind, n])
   }))
 }
-/** Puts these in the place of everything. */
-export function pack<T>(meta: IDBObjectStore, kind: Kind, all: Iterable<[id: string, value: T]>) {
+/** Puts these in the place of everything. Each value is a text already. */
+export async function pack(meta: IDBObjectStore, kind: Kind, all: Iterable<[id: string, json: string]>) {
   meta.delete(pieces(kind))
-  for (const [n, list] of Map.groupBy(all, ([id]) => pieceOf(kind, id))) meta.put(JSON.stringify(Object.fromEntries(list)), [kind, n])
+  // One after the other, so that the page can answer in between.
+  for (const [n, list] of Map.groupBy(all, ([id]) => pieceOf(kind, id))) await result(meta.put(`{${list.map(([id, json]) => `"${id}":${json}`).join()}}`, [kind, n]))
 }
 export const unpack = <T>(texts: string[]): [id: string, value: T][] => texts.flatMap(text => Object.entries<T>(JSON.parse(text)))

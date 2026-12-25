@@ -481,8 +481,9 @@ const entryOf = ({ path, listed, created, edited }: Note): ListEntry => [path, l
 async function packList(w: Write) {
   const stored = await result<Lean | undefined>(w.meta.get('lean'))
   // Before the first connection nobody knows which of them the server has.
-  pack(w.meta, 'list', [...notes.values()].filter(note => !note.isNew && (note.listed !== null || !base)).map(note => [note.id, entryOf(note)]))
-  w.meta.put({ ...stored, on: sync.lean, packed: true, ...base } satisfies Lean, 'lean')
+  const list = [...notes.values()].filter(note => !note.isNew && (note.listed !== null || !base)), from = base
+  await pack(w.meta, 'list', list.map(note => [note.id, JSON.stringify(entryOf(note))]))
+  w.meta.put({ ...stored, on: sync.lean, packed: true, ...from } satisfies Lean, 'lean')
 }
 /** The same after a welcome: only what is new in it, if IndexedDB has everything before. */
 async function packWelcome(w: Write, m: Welcome, asked: typeof base) {

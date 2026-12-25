@@ -2,7 +2,7 @@ import { EditorView } from '@codemirror/view'
 import { embedAt } from './editor'
 import { plain } from './facts'
 import { far, FarNote, isFar, onFar } from './far'
-import { allTags, linksTo, onIndex, readCount, readOf, TagCount } from './index'
+import { allTags, embeddedIn, known, onIndex, readCount, readOf, TagCount } from './index'
 import { byLine, Excerpt, excerpt, hitsIn, hitsInName, parse, Query } from './match'
 import { address, allNotes, baseName, byTitle, folderOf, nameKey } from './notes'
 import { byScore, Found, hitsInPart, Part, partsOf, search } from './search'
@@ -149,7 +149,9 @@ function findAll(input: string, query: Query): { rows: Row[]; total: number; hin
   const rows: Row[] = query.length ? search(query) : []
   const unread = notes.size - readCount
   const hint = (n: number) => n > 0 ? [`Noch nicht durchsucht: ${count(n, 'Notiz', 'Notizen')}`] : []
-  if (!isFar(query)) return { rows, total: rows.length, hints: sync.lean ? [] : hint(unread), done: true }
+  const coming = notes.size - known.size
+  const facts = sync.lean && coming ? [`Tags und Links von ${count(coming, 'Notiz', 'Notizen')} sind noch unterwegs.`] : []
+  if (!isFar(query)) return { rows, total: rows.length, hints: sync.lean ? facts : hint(unread), done: true }
   // Some more, because this device may know that a few of them do not fit any more.
   const answer = far(input, limit + 50)
   if (typeof answer === 'string') {
@@ -157,7 +159,7 @@ function findAll(input: string, query: Query): { rows: Row[]; total: number; hin
     const inTexts = query.some(terms => terms.some(t => t.kind === 'text'))
     const here = `Im Text durchsucht sind nur die ${readCount} von ${notes.size} Notizen auf diesem Gerät.`
     const hints = answer === 'waiting' ? ['Der Server sucht noch …'] : inTexts ? [`${answer === 'offline' ? 'Ohne Verbindung' : 'Der Server antwortet gerade nicht'}: ${here}`] : []
-    return { rows, total: rows.length, hints, done: answer !== 'waiting' }
+    return { rows, total: rows.length, hints: [...hints, ...facts], done: answer !== 'waiting' }
   }
   const own = rows.filter(row => readOf(row.note))
   const others = [...answer.found.values()].flatMap((found): Row[] => {
@@ -167,7 +169,7 @@ function findAll(input: string, query: Query): { rows: Row[]; total: number; hin
   const all = [...own, ...others].sort(byScore)
   // The server does not know yet what was just written here.
   const unsent = own.filter(({ note }) => undone.isNew.has(note) && !answer.found.has(note.id)).length
-  return { rows: all, total: answer.total <= answer.found.size ? all.length : Math.max(all.length, answer.total + unsent), hints: hint(answer.unread), done: true }
+  return { rows: all, total: answer.total <= answer.found.size ? all.length : Math.max(all.length, answer.total + unsent), hints: [...hint(answer.unread), ...facts], done: true }
 }
 
 function showFound(input: string) {
@@ -183,7 +185,7 @@ function showFound(input: string) {
   ])
   const look = ({ note, far }: Row) => {
     const content = readOf(note)
-    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).sort((a, b) => byTitle(a.from, b.from)).map(l => baseName(l.from.path))
+    const embedding = embeddedIn(note).sort(byTitle).map(from => baseName(from.path))
     const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
     const title = () => titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id)))
     const open = (hits: Hit[]) => leave(() => settings.openNote(note.id, hits[0].from, hits))
