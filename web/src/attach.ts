@@ -17,6 +17,12 @@ export function placeIn(view: EditorView, from: number, to = from): Place | unde
   return { view, text, from: relative(from), to: relative(to) }
 }
 
+export function placeNow({ text, from, to }: Place): { from: number; to: number } | undefined {
+  const index = (at: Y.RelativePosition) => Y.createAbsolutePositionFromRelativePosition(at, text.doc!)?.index
+  const now = { from: index(from), to: index(to) }
+  if (now.from !== undefined && now.to !== undefined) return now as { from: number; to: number }
+}
+
 const two = (n: number) => String(n).padStart(2, '0')
 /** As Obsidian names what has no name of its own. */
 function pastedName(type: string) {
@@ -59,9 +65,9 @@ async function insertFiles(list: File[], place: Place | undefined, pasted = fals
 /** Writes at the place, which then lies behind it. Returns where it begins. */
 export function write(place: Place, link: string): number | undefined {
   const { view, text } = place
-  const index = (at: Y.RelativePosition) => Y.createAbsolutePositionFromRelativePosition(at, text.doc!)?.index
-  const from = index(place.from), to = index(place.to)
-  if (from === undefined || to === undefined) return
+  const now = placeNow(place)
+  if (!now) return
+  const { from, to } = now
   // Several files stand below each other.
   const before = text.toString().slice(0, from)
   const insert = before.endsWith(']]') && place.from === place.to ? `\n${link}` : link

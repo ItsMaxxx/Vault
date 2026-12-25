@@ -1,14 +1,15 @@
 import { EditorView } from '@codemirror/view'
 import { embedAt } from './editor'
 import { plain } from './facts'
-import { allTags, known, linksTo, onIndex, TagCount } from './index'
-import { byLine, Excerpt, excerpt, hitsIn, hitsInName, parse } from './match'
-import { address, allNotes, baseName, folderOf, nameKey } from './notes'
-import { hitsInPart, Part, partsOf, search } from './search'
+import { far, FarNote, isFar, onFar } from './far'
+import { allTags, linksTo, onIndex, readCount, readOf, TagCount } from './index'
+import { byLine, Excerpt, excerpt, hitsIn, hitsInName, parse, Query } from './match'
+import { address, allNotes, baseName, byTitle, folderOf, nameKey } from './notes'
+import { byScore, Found, hitsInPart, Part, partsOf, search } from './search'
 import { showHits, until } from './reveal'
 import { LongList, Rows } from './rows'
-import { Note, notes } from './sync'
-import { $, button, count, cover, el, layers, uncover } from './ui'
+import { fetchText, Note, notes, sync, undone } from './sync'
+import { $, button, count, cover, el, layers, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 
 // The list beside the page: all notes, all tags, or what was found.
@@ -126,53 +127,91 @@ function inName(name: string, hits: Hit[]): (string | Node)[] {
 }
 /** The places in a note, at first only some of them. */
 function placesOf(key: string, note: Note, text: string, rows: Hit[][], run: (hits: Hit[]) => void) {
-  const all = opened.has(key)
+  const shown = opened.has(key) ? rows : rows.slice(0, PLACES)
+  return drawPlaces(key, note, shown.map(hits => excerpt(text, hits)), rows.length - shown.length, run)
+}
+function drawPlaces(key: string, note: Note, shown: Excerpt[], more: number, run: (hits: Hit[]) => void) {
+  const all = async () => {
+    opened.add(key)
+    // The server says only the first ones.
+    if (note.loaded || await fetchText(note)) showList()
+    else toast('Mehr davon ist erst zu sehen, wenn der Server erreichbar ist.')
+  }
   return [
-    ...(all ? rows : rows.slice(0, PLACES)).map(hits => noteLink(note, hits[0].from, () => run(hits), ...snippet(excerpt(text, hits)))),
-    ...all || rows.length <= PLACES ? [] : [button(`${rows.length - PLACES} weitere`, () => { opened.add(key); showList() })]
+    ...shown.map(line => noteLink(note, line.hits[0].from, () => run(line.hits), ...snippet(line))),
+    ...more > 0 ? [button(`${more} weitere`, all)] : []
   ]
+}
+
+interface Row extends Found { far?: FarNote }
+/** What was found here and on the server, and what there is to say about it. On this device its own text counts. */
+function findAll(input: string, query: Query): { rows: Row[]; total: number; hints: string[]; done: boolean } {
+  const rows: Row[] = query.length ? search(query) : []
+  const unread = notes.size - readCount
+  const hint = (n: number) => n > 0 ? [`Noch nicht durchsucht: ${count(n, 'Notiz', 'Notizen')}`] : []
+  if (!isFar(query)) return { rows, total: rows.length, hints: sync.lean ? [] : hint(unread), done: true }
+  // Some more, because this device may know that a few of them do not fit any more.
+  const answer = far(input, limit + 50)
+  if (typeof answer === 'string') {
+    // Names and tags of all notes are known here.
+    const inTexts = query.some(terms => terms.some(t => t.kind === 'text'))
+    const here = `Im Text durchsucht sind nur die ${readCount} von ${notes.size} Notizen auf diesem Gerät.`
+    const hints = answer === 'waiting' ? ['Der Server sucht noch …'] : inTexts ? [`${answer === 'offline' ? 'Ohne Verbindung' : 'Der Server antwortet gerade nicht'}: ${here}`] : []
+    return { rows, total: rows.length, hints, done: answer !== 'waiting' }
+  }
+  const own = rows.filter(row => readOf(row.note))
+  const others = [...answer.found.values()].flatMap((found): Row[] => {
+    const note = notes.get(found.id)
+    return note && !readOf(note) ? [{ note, score: found.score, far: found }] : []
+  })
+  const all = [...own, ...others].sort(byScore)
+  // The server does not know yet what was just written here.
+  const unsent = own.filter(({ note }) => undone.isNew.has(note) && !answer.found.has(note.id)).length
+  return { rows: all, total: answer.total <= answer.found.size ? all.length : Math.max(all.length, answer.total + unsent), hints: hint(answer.unread), done: true }
 }
 
 function showFound(input: string) {
   const query = parse(input)
-  const found = query.length ? search(query) : []
+  const { rows: found, total, hints, done } = findAll(input, query)
   // While a tag is being typed, those it may become.
   const typed = nameKey(input.slice(1))
   const tags = /^#[^\s#]+$/.test(input) ? allTags().filter(t => t.key.includes(typed) && t.key !== typed).slice(0, 8) : []
-  const missing = notes.size - known.size
-  put('before', ['found', input, tags, found.length, missing], () => [
+  put('before', ['found', input, tags, total, done, hints], () => [
     ...tags.map(tagButton),
-    el('p', 'muted', found.length ? count(found.length, 'Notiz', 'Notizen') : 'Nichts gefunden.'),
-    ...missing ? [el('p', 'muted', `Noch nicht durchsucht: ${count(missing, 'Notiz', 'Notizen')}`)] : []
+    ...total || done ? [el('p', 'muted', total ? count(total, 'Notiz', 'Notizen') : 'Nichts gefunden.')] : [],
+    ...hints.map(hint => el('p', 'muted', hint))
   ])
-  const look = (note: Note) => {
-    const content = known.get(note)
-    // Deleted a moment ago.
-    if (!content) return { sign: '', draw: () => el('div', 'source', titleLink(note, [baseName(note.path)], folderOf(note.path))) }
-    const { text } = content
-    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).map(l => baseName(l.from.path))
+  const look = ({ note, far }: Row) => {
+    const content = readOf(note)
+    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).sort((a, b) => byTitle(a.from, b.from)).map(l => baseName(l.from.path))
     const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
-    const lines = byLine(text, hitsIn(content, query))
-    return {
-      sign: signOf([input, note.path, below], note.id, text, lines),
-      draw: () => el('div', 'source',
-        titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id))),
-        ...placesOf(note.id, note, text, lines, hits => leave(() => settings.openNote(note.id, hits[0].from, hits))))
+    const title = () => titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id)))
+    const open = (hits: Hit[]) => leave(() => settings.openNote(note.id, hits[0].from, hits))
+    if (!content) {
+      return { sign: JSON.stringify([input, note.path, below, far?.lines, far?.more]), draw: () => el('div', 'source', title(), ...drawPlaces(note.id, note, far?.lines ?? [], far?.more ?? 0, open)) }
     }
+    const { text } = content
+    const lines = byLine(text, hitsIn(content, query))
+    return { sign: signOf([input, note.path, below], note.id, text, lines), draw: () => el('div', 'source', title(), ...placesOf(note.id, note, text, lines, open)) }
   }
   source = undefined
-  list.show({ length: Math.min(limit, found.length), total: found.length, key: i => found[i].note.id, look: i => look(found[i].note) })
-  put('after', ['found', found.length > limit], () => found.length > limit ? [button('Mehr anzeigen', () => { limit += NOTES; showList() })] : [])
+  list.show({ length: Math.min(limit, found.length), total, key: i => found[i].note.id, look: i => look(found[i]) })
+  put('after', ['found', total > limit], () => total > limit ? [button('Mehr anzeigen', () => { limit += NOTES; showList() })] : [])
 }
 /** A line that has changed must be drawn again, even if the places in it are the same. */
 const signOf = (what: unknown[], key: string, text: string, lines: Hit[][]) =>
   JSON.stringify([what, opened.has(key), lines.map((hits, i) => i < PLACES || opened.has(key) ? [hits, text.slice(Math.max(0, hits[0].from - 60), hits[0].from + 160)] : 0)])
 
 function showPageHits(note: Note, input: string) {
-  const parts = partsOf(note).map(part => ({ part, text: known.get(part.note)!.text, hits: hitsInPart(part, input) })).filter(p => p.hits.length)
+  const absent = new Set<Note>()
+  const parts = partsOf(note, absent).map(part => ({ part, text: readOf(part.note)!.text, hits: hitsInPart(part, input) })).filter(p => p.hits.length)
     .map(p => ({ ...p, key: `${p.part.note.id} ${p.part.from}`, lines: byLine(p.text, p.hits) }))
   const sum = parts.reduce((n, p) => n + p.hits.length, 0)
-  put('before', ['page', sum, known.has(note)], () => [el('p', 'muted', sum ? count(sum, 'Stelle', 'Stellen') : known.has(note) ? 'Nichts gefunden.' : 'Wird geladen …')])
+  const read = readOf(note) !== undefined
+  put('before', ['page', sum, read, absent.size], () => [
+    el('p', 'muted', sum ? count(sum, 'Stelle', 'Stellen') : read ? 'Nichts gefunden.' : 'Wird geladen …'),
+    ...sync.lean && read && absent.size ? [el('p', 'muted', `Eingebettet, aber noch nicht durchsucht: ${count(absent.size, 'Notiz', 'Notizen')}`)] : []
+  ])
   put('after', ['page'], () => [])
   source = undefined
   list.show({
@@ -271,4 +310,5 @@ $('tags-open').onclick = () => {
   entries.scrollTop = 0
 }
 onIndex.add(() => { if (field.value.trim() || tagsShown) showList() })
+onFar.add(() => { if (field.value.trim() && !only.checked) showList() })
 export const hasPage = () => page !== undefined

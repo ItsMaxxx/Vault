@@ -1,6 +1,6 @@
 import { compareTexts, Line, Part } from './diff'
-import { Note, notes, onNames, onText, textNow } from './sync'
-import { $, button, count, date, drop, el, fill, storage } from './ui'
+import { fetchText, Note, notes, onNames, onText, textNow } from './sync'
+import { $, button, count, date, drop, el, fill, notHere, storage, toast } from './ui'
 import { textAndWriters, Written } from './writers'
 
 // The window that shows what is different between two texts of a note, or one of them as it is.
@@ -71,9 +71,10 @@ function look() {
 const soon = () => { if (pair) looking ||= window.setTimeout(() => { looking = 0; if (pair) { look(); onChange() } }, 300) }
 onText.add(soon)
 onNames.add(soon)
-stale.querySelector('button')!.onclick = () => {
+stale.querySelector('button')!.onclick = async () => {
   const note = notes.get(pair?.newer.note ?? '')
-  if (!pair || !note) return
+  if (note && !note.loaded && !await fetchText(note)) return toast(notHere('Diese Notiz'))
+  if (!pair || !note || note.id !== pair.newer.note) return
   const newer = nowOf(note)
   showPair({ ...pair, newer, chosen: pair.chosen === pair.newer ? newer : pair.chosen })
   // The button is gone, and with it the place of the keyboard.

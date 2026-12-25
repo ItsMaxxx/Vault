@@ -1,10 +1,11 @@
 import { EditorView } from '@codemirror/view'
+import { placeIn, placeNow } from './attach'
 import { addProperties, fillIn } from './fill'
 import { frontMatter } from './links'
 import { allNotes, baseName } from './notes'
 import { visibleRange } from './section'
-import { Note, noteOf, textNow } from './sync'
-import { toast } from './ui'
+import { fetchText, Note, noteOf, sync, textNow } from './sync'
+import { notHere, toast } from './ui'
 import { live } from './views'
 
 // Notes in a folder called "Vorlagen" or "Templates" can be put into others.
@@ -18,8 +19,15 @@ export function templates(): Note[] {
 }
 
 /** Puts a template at this place. Its properties go to the top of the note. */
-export function insertTemplate(view: EditorView, template: Note, from: number, to: number) {
-  if (!template.loaded) return toast('Diese Vorlage wird noch geladen.')
+export async function insertTemplate(view: EditorView, template: Note, from: number, to: number) {
+  if (!template.loaded) {
+    if (!sync.lean) return toast('Diese Vorlage wird noch geladen.')
+    const place = placeIn(view, from, to)
+    if (!await fetchText(template)) return toast(notHere('Diese Vorlage'))
+    const now = place && live.get(view) === place.text && placeNow(place)
+    if (!now) return
+    ;({ from, to } = now)
+  }
   const text = live.get(view)
   const note = noteOf(text)
   const filled = fillIn(textNow(template), note ? baseName(note.path) : '', new Date())

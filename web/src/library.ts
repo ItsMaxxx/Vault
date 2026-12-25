@@ -1,6 +1,6 @@
 import { DateValue, FileLike, fromProperty, LinkValue, ObjectValue, property, Value } from './expression'
 import { FileInfo, files, findFile } from './files'
-import { Content, known, linkingTo } from './index'
+import { Content, known, linkingTo, sizeOf } from './index'
 import { findNote, nameKey, stem } from './notes'
 import { valuesOf, isListKey, Property } from './properties'
 import { Note } from './sync'
@@ -39,7 +39,7 @@ export function library(): Library {
         switch (name) {
           case 'name': case 'folder': case 'basename': case 'ext': return parts(note.path)[name]
           case 'path': return note.path
-          case 'size': return new Blob([content.text]).size
+          case 'size': return sizeOf(content)
           case 'ctime': return time(note.created)
           case 'mtime': return time(note.edited)
           case 'tags': return [...new Map(content.tags.map(t => [nameKey(t.name), `#${t.name}`])).values()]

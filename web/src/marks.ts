@@ -2,8 +2,8 @@ import { NOW, nowOf, openCompare } from './compare'
 import { relinked, renamed, Renaming, textOfVersion, undoButton } from './history'
 import { baseName, stem } from './notes'
 import { change, get, sent, whenBack } from './server'
-import { notes } from './sync'
-import { $, askName, button, chosen, count, date, drop, el, explain, fill, info, online, same, showInfo, sure, toast, uncover } from './ui'
+import { fetchText, notes, sync } from './sync'
+import { $, askName, button, chosen, count, date, drop, el, explain, fill, info, notHere, online, same, showInfo, sure, toast, uncover } from './ui'
 
 // Named states of the whole vault: docs/speichern-und-abgleich.md, "Stände".
 
@@ -126,7 +126,7 @@ const lost = (n: number) => n ? [el('p', '', `${count(n, 'Notiz', 'Notizen')} vo
 async function compare(mark: Mark, { id, path, rev }: Partial<Then> & { id: string; path: string }) {
   const still = chosen(dialog)
   const note = notes.get(id)
-  if (note && !note.loaded) return toast('Diese Notiz wird noch geladen.')
+  if (note && !note.loaded && !(sync.lean && await fetchText(note))) return toast(sync.lean ? notHere('Diese Notiz') : 'Diese Notiz wird noch geladen.')
   const text = rev ? await textOfVersion(rev) : ''
   if (text === undefined || !still()) return
   const older = { name: `„${mark.name}“`, text }

@@ -53,6 +53,8 @@ const reasons: Record<string, string> = {
 }
 export const explain = (reason: string) => toast(reasons[reason === 'offline' && sync.state === 'signedout' ? 'signedout' : reason]
   ?? 'Der Server konnte das nicht ausführen.')
+/** For whoever needs a text that has not come. */
+export const notHere = (what: string) => `${what} ist nicht auf diesem Gerät${sync.state === 'online' ? ' und noch unterwegs. Versuche es gleich noch einmal.' : '. Zu sehen, sobald der Server erreichbar ist.'}`
 export const online = () => sync.state === 'online' || void explain('offline')
 
 // --- What lies above the page: the list on a phone, the sheet, the dialogs. Each has an entry in the history, so the back button closes it.

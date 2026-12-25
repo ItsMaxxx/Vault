@@ -1,4 +1,4 @@
-import type { Content } from './index'
+import type { Read } from './index'
 import { accented, fold } from './fold'
 import { baseName, nameKey, stem } from './paths'
 import { tagAt, tagName } from './tags'
@@ -12,8 +12,10 @@ export interface Word { text: string; accents?: string }
 export interface Term extends Word { kind: 'text' | 'tag' | 'path' | 'file'; not: boolean }
 /** One of these has to fit, with everything in it. */
 export type Query = Term[][]
-/** What is searched in of a note. */
-export type Searched = Pick<Content, 'text' | 'folded' | 'aliases' | 'tags'>
+/** What is searched in of a note. The text may be on the server only. */
+export type Searched = Pick<Read, 'aliases' | 'tags'> & Partial<Text>
+type Text = Pick<Read, 'text' | 'folded'>
+const hasText = (content: Searched): content is Searched & Text => content.text !== undefined
 
 export const byName = new Intl.Collator('de', { numeric: true })
 /** The order of notes, by their paths. */
@@ -34,7 +36,7 @@ export function parse(input: string): Query {
 }
 
 /** Where a word is in a text, at most `most` times. */
-export function places({ text, folded }: Pick<Content, 'text' | 'folded'>, word: Word, most = Infinity, from = 0, to = Infinity): Hit[] {
+export function places({ text, folded }: Text, word: Word, most = Infinity, from = 0, to = Infinity): Hit[] {
   const out: Hit[] = []
   const { length } = word.text
   // Only an accent without a letter.
@@ -49,7 +51,7 @@ export function places({ text, folded }: Pick<Content, 'text' | 'folded'>, word:
   return out
 }
 const inside = (text: string, word: Word) => places({ text, folded: fold(text) }, word, 1)[0]
-export const tagged = ({ tags }: Pick<Content, 'tags'>, wanted: string) => tags.filter(tag => { const key = nameKey(tag.name); return key === wanted || key.startsWith(`${wanted}/`) })
+export const tagged = ({ tags }: Pick<Read, 'tags'>, wanted: string) => tags.filter(tag => { const key = nameKey(tag.name); return key === wanted || key.startsWith(`${wanted}/`) })
 
 /** The start of the line this place is in. */
 const lineAt = (text: string, at: number) => at ? text.lastIndexOf('\n', at - 1) + 1 : 0
@@ -69,7 +71,7 @@ function rate(path: string, content: Searched, term: Term, namesOnly: boolean): 
     const hit = inside(alias, term)
     if (hit) { score += hit.to - hit.from === alias.length ? 20 : 6; break }
   }
-  if (namesOnly) return score
+  if (namesOnly || !hasText(content)) return score
   const found = places(content, term, 50)
   if (!found.length) return score
   const inHeading = found.some(({ from }) => /^#{1,6}\s/.test(content.text.slice(lineAt(content.text, from), from)))
@@ -77,7 +79,7 @@ function rate(path: string, content: Searched, term: Term, namesOnly: boolean): 
 }
 
 /** A single letter is in every text. It only means something beside other words, as in "Vitamin C". */
-const onlyLetters = (query: Query) => query.every(terms => terms.every(t => t.kind === 'text' && t.text.length < 2))
+export const onlyLetters = (query: Query) => query.every(terms => terms.every(t => t.kind === 'text' && t.text.length < 2))
 
 /** Gives every note its score, or nothing if it does not fit. */
 export function judge(query: Query): (path: string, content: Searched) => number | undefined {
@@ -88,7 +90,9 @@ export function judge(query: Query): (path: string, content: Searched) => number
       let sum = 0
       for (const term of terms) {
         const score = rate(path, content, term, namesOnly)
-        if (term.not ? score : !score) { sum = -1; break }
+        // Nobody here can say that a word is not in it.
+        const open = term.not && term.kind === 'text' && !namesOnly && !hasText(content)
+        if (term.not ? score || open : !score) { sum = -1; break }
         sum += score
       }
       best = Math.max(best, sum)
@@ -100,7 +104,7 @@ export function judge(query: Query): (path: string, content: Searched) => number
 
 /** What to mark in the text of a note that was found. */
 export function hitsIn(content: Searched, query: Query): Hit[] {
-  if (onlyLetters(query)) return []
+  if (onlyLetters(query) || !hasText(content)) return []
   return merged(query.flat().filter(t => !t.not).flatMap(t => t.kind === 'text' ? places(content, t) : t.kind === 'tag' ? tagged(content, t.text) : []))
 }
 /** What to mark in the name of a note, counted from its start. */

@@ -7,6 +7,7 @@ import { allRead, linksTo, onIndex } from './index'
 import { address, allowedPath, baseName, byTitle, findNote, folderOf, getNote, isBase, noteAt, pathOf, stem } from './notes'
 import { NEW_BASE } from './base-view'
 import { askProperty, focusText } from './panel'
+import { choice, choose, touch } from './lean'
 import { remember } from './names'
 import './quick'
 import { showWords, wordsLater } from './bar'
@@ -15,8 +16,8 @@ import { showHits } from './reveal'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
-import { create, leftovers, named, Note, noteOf, notes, onNames, onVault, onVaults, ready, start, startAgain, sync, textOf, undone, unsentCount } from './sync'
-import { $, askName, button, count, cover, drop, el, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
+import { Choice, create, leftovers, named, Note, noteOf, notes, onNames, onVault, onVaults, ready, start, startAgain, sync, textOf, undone, unsentCount, want } from './sync'
+import { $, askName, button, count, cover, drop, el, info, layers, lift, notHere, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
 import { lookForUpdate } from './update'
@@ -46,10 +47,10 @@ function goal(): string | number | undefined {
   } catch {}
 }
 /** What was searched for at the place where one is going. */
-let sought: Hit[] | undefined
+let sought: { id: string; hits: Hit[] } | undefined
 async function go(id: string, to?: string | number, hits?: Hit[]) {
   await uncover(0)
-  sought = hits
+  sought = hits && { id, hits }
   document.body.classList.remove('list')
   const hash = address(id, to)
   // Whoever follows a link wants to see where it leads, not where they were the last time.
@@ -96,7 +97,7 @@ addEventListener('scroll', () => {
 /** Shows the place where one was, or else the one the address names. */
 function arrive({ view }: { view: EditorView }) {
   shownHash = location.hash
-  const place = places[shownHash], to = goal(), hits = sought
+  const place = places[shownHash], to = goal(), hits = sought?.id === current()?.id ? sought?.hits : undefined
   sought = undefined
   if (hits) return void showHits(view, hits)
   const show = (at: number, yMargin: number) => view.dispatch({ effects: EditorView.scrollIntoView(Math.min(at, view.state.doc.length), { y: 'start', yMargin }) })
@@ -132,7 +133,8 @@ function showPage(rebuild = false) {
   $('editor').replaceChildren()
   if (!note?.loaded) {
     pageShown(undefined)
-    $('editor').append(el('p', 'muted', !place().note ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
+    if (note) void want(note)
+    $('editor').append(el('p', 'muted', note && sync.lean && sync.state !== 'connecting' && sync.state !== 'online' ? `${notHere('Diese Notiz')}${sync.state === 'signedout' ? ' Dafür musst du dich wieder anmelden.' : ''}` : !place().note ? 'Wähle eine Notiz aus der Liste oder lege eine neue an.'
       : note || !ready() ? sync.state === 'signedout' ? 'Wird geladen, sobald du angemeldet bist …' : sync.state === 'offline' ? 'Wird geladen, sobald der Server erreichbar ist …' : 'Wird geladen …' : 'Diese Notiz gibt es nicht mehr. Gelöschte Notizen liegen im Papierkorb.'))
     return
   }
@@ -148,6 +150,7 @@ function showPage(rebuild = false) {
   pageShown(page)
   showWords(page.view)
   remember(note.id)
+  touch(note)
   showBacklinks()
   arrive(page)
   requestAnimationFrame(() => setTimeout(() => { openedIn = Math.round(performance.now() - begin); showStatus() }))
@@ -224,6 +227,7 @@ onNames.add(({ names }) => {
   // It may have come back at once, then its text follows in a moment.
   if (!note) { drop(sheet); toast('Diese Notiz wurde gelöscht.') }
   else if (note.loaded) showSheet()
+  else void want(note)
 })
 
 // --- New, rename, delete
@@ -297,12 +301,13 @@ function showStatus() {
   if (status.textContent !== text) status.textContent = text
   status.classList.toggle('bad', Boolean(bad))
   if (keptText.isConnected) showKept()
+  if (hereText.isConnected) showHere()
 }
 let shownState = sync.state
 sync.onStatus = () => {
   showStatus()
   lookForUpdate()
-  if (shownState !== sync.state) { shownState = sync.state; showPage(); followLogin() }
+  if (shownState !== sync.state) { shownState = sync.state; showPage(); if (sync.lean) showList(); followLogin() }
 }
 setInterval(showStatus, 1000)
 // Something new can only come from another window, and that one sends it itself unless it is closed.
@@ -324,6 +329,7 @@ status.onclick = () => {
     ...sync.state === 'reset' ? [el('p', '', 'Auf dem Server liegt ein älterer Stand als auf diesem Gerät. Hier wird nichts verworfen, aber auch nichts mehr gesendet oder geholt.')] : [],
     ...refused.map(n => el('p', '', `Zu groß oder beschädigt, wird nicht gesendet: ${stem(n.path)}`)),
     ...elsewhere.size ? [el('p', '', 'Änderungen in einem anderen Vault werden gesendet, sobald es eine Verbindung gibt. Anhänge und was der Server nicht annimmt, brauchen dich dort: Öffne dafür den Vault.')] : [],
+    ...notesInfo(),
     ...attachmentInfo(),
     ...sync.problems.length ? [el('h2', '', 'Hinweise zum Ordner'), ...sync.problems.map(p => el('p', '', p))] : [],
     ...old.flatMap(o => [
@@ -350,6 +356,60 @@ status.onclick = () => {
         showStatus()
       })
     ]))
+}
+
+const hereText = el('p', '')
+function showHere() {
+  const here = notes.size - undone.unloaded.size
+  hereText.textContent = `${here === notes.size ? `Alle ${here}` : `${here} von ${notes.size}`} sind mit ihrem Text auf diesem Gerät.${undone.incomplete.size && sync.state === 'online' ? ` ${count(undone.incomplete.size, 'Notiz wird', 'Notizen werden')} geladen.` : ''}`
+}
+/** How many notes are on this device, and the choice which ones. */
+function notesInfo(): HTMLElement[] {
+  // An older server has nothing to choose.
+  if (!sync.canLean && !sync.lean) return []
+  const section = el('div', '')
+  const draw = () => {
+    showHere()
+    const way = (mode: Choice['mode'], text: string) => {
+      const box = el('input', 'task')
+      box.type = 'radio'
+      box.name = 'notes-kept'
+      box.checked = choice.mode === mode
+      box.onchange = () => choose({ mode }).then(draw)
+      return el('label', 'choice', box, text)
+    }
+    const keep = (text: string, list: 'notes' | 'folders', key: string) => {
+      const box = el('input', 'task')
+      box.type = 'checkbox'
+      box.checked = choice[list].includes(key)
+      box.onchange = () => choose({ [list]: box.checked ? [...choice[list], key] : choice[list].filter(k => k !== key) }).then(draw)
+      return el('label', 'choice', box, text)
+    }
+    const open = current(), folder = open && folderOf(open.path)
+    // One that is on the screen stands above already.
+    const others = [
+      ...choice.notes.filter(id => id !== open?.id && notes.has(id)).map(id => keep(`„${stem(notes.get(id)!.path)}“`, 'notes', id)),
+      ...choice.folders.filter(f => f !== folder).map(f => keep(`Ordner „${f}“`, 'folders', f))
+    ]
+    const focus = section.contains(document.activeElement) ? [...section.querySelectorAll('input')].indexOf(document.activeElement as HTMLInputElement) : -1
+    section.replaceChildren(
+      el('h2', '', 'Notizen'),
+      hereText,
+      way('auto', 'Automatisch'), way('whole', 'Alle Notizen auf diesem Gerät'), way('lean', 'Nur was ich brauche'),
+      el('p', 'muted', sync.lean
+        ? 'Hier liegen die Notizen, die du zuletzt benutzt hast. Andere holt Vault, sobald du sie öffnest, und sucht in ihnen auf dem Server. Beides braucht eine Verbindung. Links, Tags und Eigenschaften kennt dieses Gerät von allen Notizen.'
+        : 'Automatisch heißt: alle, solange der Vault dafür nicht zu groß ist. Mit allen Notizen geht auch ohne Verbindung alles.'),
+      ...sync.lean ? [
+        el('h2', '', 'Offline behalten'),
+        ...open ? [keep(`Diese Notiz („${baseName(open.path)}“)`, 'notes', open.id)] : [],
+        ...folder ? [keep(`Ordner „${folder}“`, 'folders', folder)] : [],
+        ...others,
+        el('p', 'muted', 'Auch was darin eingebettet ist, bleibt auf diesem Gerät. Anhänge gehören nicht dazu, für sie gibt es eine eigene Einstellung.')
+      ] : [])
+    if (focus >= 0) section.querySelectorAll('input')[focus]?.focus()
+  }
+  draw()
+  return [section]
 }
 
 /** Goes on counting while the window is open. */

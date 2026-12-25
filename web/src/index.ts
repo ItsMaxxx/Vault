@@ -6,18 +6,28 @@ import { findNote, isBase, lastName, nameKey } from './notes'
 import { isListKey, Kind, Simple, valuesOf } from './properties'
 import { Note, notes, onMove, onNames, onText, textNow, undone } from './sync'
 
-// Knows the text, links and tags of all notes, also without a connection: every device has all of them. What is asked of all notes
-// together is kept up to date with every note that has been read, because counting again takes long in a large vault.
+// Knows the links, tags and properties of all notes, also without a connection. The text of a note is here too if this device has it, and
+// then all of it is read from there. Otherwise the server has said it, see lean.ts. What is asked of all notes together is kept up to
+// date with every note, because counting again takes long in a large vault.
 
 export interface Content extends Facts {
-  text: string
+  /** Missing if it is not on this device. */
+  text?: string
   /** The text as it is compared when searching. */
-  folded: Folded
+  folded?: Folded
+  /** How many bytes the text has. It is counted only when somebody asks, unless the server has said it. */
+  size?: number
   /** Rises in the order of `known`. */
   nth: number
 }
+/** With its text. */
+export type Read = Content & Required<Pick<Content, 'text' | 'folded'>>
 /** As it was a moment ago. Only notes that are still there. */
 export const known: ReadonlyMap<Note, Content> = new Map<Note, Content>()
+/** What is known of a note, if its text belongs to it. */
+export const readOf = (note: Note | undefined): Read | undefined => { const content = note && known.get(note); return content?.text === undefined ? undefined : content as Read }
+/** How many notes have been read here. */
+export let readCount = 0
 /** Never read, and changed since then: the time from when on they are read again. */
 const unread = new Set<Note>(), stale = new Map<Note, number>()
 /** No time in `stale` is earlier. */
@@ -73,6 +83,7 @@ function work() {
     if (!reading) {
       const note = next(begin)
       if (!note) break
+      if (!note.loaded) continue
       const text = textNow(note)
       reading = { note, text, parse: startRead(text, isBase(note.path)) }
     }
@@ -81,7 +92,7 @@ function work() {
     while (parse && !(tree = parse.advance()) && busy());
     if (parse && !tree) break
     reading = undefined
-    if (notes.get(note.id) === note) learn(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)), nth: known.get(note)?.nth ?? ++count })
+    if (notes.get(note.id) === note && note.loaded) learn(note, { text, folded: fold(text), ...read(text, tree, isBase(note.path)), nth: known.get(note)?.nth ?? ++count })
     news = true
   }
   if (reading || unread.size || earliest <= begin) return goOn()
@@ -102,7 +113,7 @@ onText.add(note => {
   if (!note.loaded || unread.has(note)) return
   // Somebody who is writing in a very large note must not wait for this all the time.
   if (!stale.has(note)) {
-    const at = performance.now() + 400 + (known.get(note)?.text.length ?? 0) / 400
+    const at = performance.now() + 400 + (readOf(note)?.text.length ?? 0) / 400
     stale.set(note, at)
     earliest = Math.min(earliest, at)
   }
@@ -116,7 +127,7 @@ onMove.add(note => {
 })
 onNames.add(({ names, loaded }) => {
   for (const note of loaded) {
-    if (notes.get(note.id) !== note || known.has(note) || reading?.note === note) continue
+    if (notes.get(note.id) !== note || readOf(note) || reading?.note === note) continue
     stale.delete(note)
     unread.add(note)
   }
@@ -124,6 +135,26 @@ onNames.add(({ names, loaded }) => {
   news ||= names
   later(50)
 })
+
+/** Takes over what the server says about notes whose text is not here. */
+export function learnFacts(list: Iterable<[Note, Facts & { size: number }]>) {
+  for (const [note, { links, tags, aliases, properties, size }] of list) {
+    if (!note.loaded && notes.get(note.id) === note) learn(note, { links, tags, aliases, properties, size, nth: known.get(note)?.nth ?? ++count })
+  }
+  news = true
+  later(0)
+}
+/** Its text is no longer on this device. What it says is known all the same. */
+export function forgetText(note: Note) {
+  unread.delete(note)
+  stale.delete(note)
+  if (reading?.note === note) reading = undefined
+  const content = readOf(note)
+  if (content) learn(note, { ...content, text: undefined, folded: undefined, size: sizeOf(content) })
+}
+/** The text has been read as it is now. */
+export const upToDate = (note: Note) => readOf(note) !== undefined && !unread.has(note) && !stale.has(note)
+export const sizeOf = (content: Content) => content.size ??= new Blob([content.text!]).size
 
 // --- What all notes together say
 
@@ -133,6 +164,7 @@ function learn(note: Note, now: Content | undefined) {
   const before = all.get(note)
   if (now) all.set(note, now)
   else all.delete(note)
+  readCount += Number(now?.text !== undefined) - Number(before?.text !== undefined)
   // Most changes are only in the text.
   const other = (list: (c: Content) => unknown[]) => !before || !now ? list((before ?? now)!).length > 0 : JSON.stringify(list(before)) !== JSON.stringify(list(now))
   if (!before && !now) return
@@ -172,8 +204,8 @@ export function linkingTo(path: string, leads: (name: string) => boolean): { fro
 
 /** All places in other notes that lead to this one. Empty while the notes are still being read for the first time. */
 export const linksTo = (note: Note) => linkingTo(note.path, name => findNote(name) === note).filter(({ from }) => from !== note)
-/** All notes are here and have been read. */
-export const allRead = () => !unread.size && !stale.size && !reading && !undone.unloaded.size
+/** What all notes say is known. */
+export const allRead = () => !unread.size && !stale.size && !reading && (known.size === notes.size || !undone.unloaded.size)
 
 export interface TagCount { key: string; name: string; count: number }
 /** How often a tag is written in which way, and in how many notes it is. */

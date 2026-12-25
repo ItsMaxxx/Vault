@@ -2,8 +2,8 @@ import { nowOf, openCompare, Side, showPair } from './compare'
 import { baseName, stem } from './notes'
 import { place } from './place'
 import { ask, get } from './server'
-import { Note, notes, textNow } from './sync'
-import { $, button, chosen, count, date, el, info, online, same, showInfo, sure, toast, uncover } from './ui'
+import { fetchText, Note, notes, sync, textNow } from './sync'
+import { $, button, chosen, count, date, el, info, notHere, online, same, showInfo, sure, toast, uncover } from './ui'
 import { By, writer } from './writers'
 
 // The versions of a note: docs/speichern-und-abgleich.md, "Verlauf".
@@ -108,7 +108,7 @@ async function open(first: Note, versions: Version[], index: number) {
   const still = chosen(info)
   /** It may have been deleted and have come back since then. */
   const now = () => notes.get(first.id) ?? first
-  if (!now().loaded) return toast('Diese Notiz wird noch geladen.')
+  if (!now().loaded && !(sync.lean && await fetchText(now()))) return toast(sync.lean ? notHere('Diese Notiz') : 'Diese Notiz wird noch geladen.')
   const texts = new Map<number, string>()
   /** That of a version of this note. Nothing if it cannot be read, then that is on the screen. */
   const side = async (v: Version): Promise<Side | undefined> => {
@@ -139,12 +139,14 @@ async function open(first: Note, versions: Version[], index: number) {
     toast(`Die Fassung vom ${date(version.at)} ist wieder da. Der Text davor steht im Verlauf.`)
   })
   back.className = 'main'
-  const look = () => { back.hidden = notes.has(first.id) && textNow(now()) === picked.text }
+  // One that has just come back is still on its way.
+  const look = () => { if (now().loaded) back.hidden = notes.has(first.id) && textNow(now()) === picked.text }
   look()
 
   let last = 'now'
   let turn = 0
   const pair = async () => {
+    if (select.value === 'now' && !now().loaded && !await fetchText(now())) return void toast(notHere('Diese Notiz'))
     if (select.value === 'now') return { older: picked, newer: nowOf(now()), chosen: picked, same: versions[index + 1] && 'Was in dieser Fassung neu war, zeigt der Vergleich mit der Fassung davor.' }
     const i = select.value === 'before' ? index + 1 : Number(select.value)
     const other = await side(versions[i])

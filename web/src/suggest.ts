@@ -12,6 +12,7 @@ import { askProperty } from './panel'
 import { allowedPath, baseName, findNote, folderOf, getNote, linkToNote, nameKey, pathOf } from './notes'
 import { fitsName } from './search'
 import { findSection, loose, rowsOf } from './section'
+import { fetchText, sync } from './sync'
 import { tagAt } from './tags'
 import { insertTemplate, templates } from './templates'
 
@@ -206,6 +207,12 @@ const source = (context: CompletionContext): CompletionResult | null => {
   // Asked for with a button or key, it would come back after every letter.
   return found && context.explicit ? { ...found, update: (_, from, _to, now) => source(now) ?? { from, options: [] } } : found
 }
+/** Headings of a note whose text is not on this device yet. */
+function laterSource(context: CompletionContext): Promise<CompletionResult | null> | undefined {
+  const open = sync.lean && openLink(context.state, context.pos)
+  const note = open && open.typed.includes('#') ? findNote(open.typed.slice(0, open.typed.indexOf('#')).trim() || '#') : undefined
+  if (note && !note.loaded) return fetchText(note).then(ok => ok && !context.aborted ? source(context) : null)
+}
 /** Shows at the cursor what can be inserted. */
 export const offerInserts = startCompletion
 
@@ -216,7 +223,7 @@ export const covered = { bottom: 0 }
 export const suggestions: Extension = [
   EditorState.phrases.of({ Completions: 'Vorschläge' }),
   Prec.highest(keymap.of([{ key: 'Tab', run: acceptCompletion }])),
-  autocompletion({ override: [source], icons: false, maxRenderedOptions: 100 }),
+  autocompletion({ override: [context => laterSource(context) ?? source(context)], icons: false, maxRenderedOptions: 100 }),
   tooltips({
     tooltipSpace: view => {
       // The sheet may be lower than the list.

@@ -1,5 +1,5 @@
 import { fold } from './fold'
-import { known } from './index'
+import { known, readOf } from './index'
 import { judge, places, Query, tagged, wordOf } from './match'
 import { byTitle, findNote, isBase, nameKey } from './notes'
 import { isFile } from './render'
@@ -20,8 +20,9 @@ export function search(query: Query): Found[] {
     const found = score(note.path, content)
     if (found !== undefined) out.push({ note, score: found })
   }
-  return out.sort((a, b) => b.score - a.score || byTitle(a.note, b.note))
+  return out.sort(byScore)
 }
+export const byScore = (a: Found, b: Found) => b.score - a.score || byTitle(a.note, b.note)
 
 // --- In one page, with the notes embedded in it
 
@@ -30,12 +31,12 @@ export interface Part extends Hit {
   /** The ends of the lines with the embeds that lead to it, from the page inwards. */
   steps: number[]
 }
-/** The page itself and everything that is embedded in it, each part once. */
-export function partsOf(page: Note): Part[] {
+/** The page itself and everything that is embedded in it, each part once. `absent` gets those whose text is not here. */
+export function partsOf(page: Note, absent = new Set<Note>()): Part[] {
   const out: Part[] = []
   const visit = (note: Note, from: number, to: number, steps: number[], trail: Note[]) => {
-    const text = known.get(note)?.text
-    if (text === undefined) return
+    const text = readOf(note)?.text
+    if (text === undefined) return void absent.add(note)
     if (!out.some(p => p.note === note && p.from <= from && p.to >= to)) out.push({ note, from, to, steps })
     let at = text.lastIndexOf('\n', from - 1) + 1
     for (const line of text.slice(at, to).split('\n')) {
@@ -45,19 +46,20 @@ export function partsOf(page: Note): Part[] {
       if (!target) continue
       const [name, ...rest] = target.split('#')
       const inner = findNote(name)
-      const content = inner && known.get(inner)
       // A table of notes shows other notes, but not its own text.
-      if (!content || isBase(inner.path) || isFile(name) || trail.includes(inner) || trail.length > MAX_DEPTH) continue
-      const range = rest.length ? findSection(content.text, rest.join('#')) : { from: 0, to: content.text.length }
+      if (!inner || isBase(inner.path) || isFile(name) || trail.includes(inner) || trail.length > MAX_DEPTH) continue
+      const text = readOf(inner)?.text
+      if (text === undefined) { absent.add(inner); continue }
+      const range = rest.length ? findSection(text, rest.join('#')) : { from: 0, to: text.length }
       if (range) visit(inner, range.from, range.to, [...steps, end], [...trail, inner])
     }
   }
-  visit(page, 0, known.get(page)?.text.length ?? 0, [], [page])
+  visit(page, 0, readOf(page)?.text.length ?? 0, [], [page])
   return out
 }
 /** Exactly what was typed, like the search of a browser. Only a tag is looked for as a tag. */
 export function hitsInPart({ note, from, to }: Part, input: string): Hit[] {
-  const content = known.get(note)!
+  const content = readOf(note)!
   if (tagAt(input, 0) === input) return tagged(content, nameKey(tagName(input))).filter(t => t.from >= from && t.to <= to)
   return places(content, wordOf(input), Infinity, from, to)
 }

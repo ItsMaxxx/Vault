@@ -808,6 +808,35 @@ test('long notes travel in pieces', async ({ page, browser, server }) => {
   expect(seen).toEqual({ largest: 25 + 16 * 1024, down: 4, up: 4 })
 })
 
+test('a note comes although the line breaks while the device is still storing its name', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server)
+  await saved(page)
+  const other = await device(browser, server)
+  // The next thing to store takes a while.
+  await page.evaluate(() => {
+    const { transaction } = IDBDatabase.prototype
+    IDBDatabase.prototype.transaction = function (...a: any) {
+      const tx = transaction.apply(this, a)
+      if (a[1] !== 'readwrite') return tx
+      IDBDatabase.prototype.transaction = transaction
+      const end = performance.now() + 700, store = tx.objectStore('meta')
+      const wait = () => { if (performance.now() < end) store.get('x').onsuccess = wait }
+      wait()
+      return tx
+    }
+  })
+  const heard = new Promise<void>(ok => { line.fromServer = m => { if (typeof m === 'string' && m.includes('"doc"')) ok(); return true } })
+  await other.evaluate(() => { const v = (window as any).vault; v.textOf(v.create('Gerade erst.md')).insert(0, 'Angekommen') })
+  await heard
+  await line.cut()
+  await page.waitForTimeout(900)
+  await line.join()
+  await has(page, 'Gerade erst', 'Angekommen')
+  await saved(page)
+})
+
 test('an opened note is fetched before all others', async ({ page, server }) => {
   for (let i = 10; i < 60; i++) await writeFile(join(server.notes, `Blatt ${i}.md`), `Inhalt ${i}`)
   await server.start()

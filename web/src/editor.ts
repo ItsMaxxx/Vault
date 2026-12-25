@@ -11,14 +11,15 @@ import { extractKey } from './extract'
 import { onFiles } from './files'
 import { formatKeys } from './format'
 import { frontMatter } from './links'
-import { allNotes, findNote, getNote, isBase } from './notes'
+import { allNotes, findNote, isBase } from './notes'
 import { focusAt, preview, refreshLinks } from './preview'
 import { isFile } from './render'
 import { foundMarks } from './reveal'
 import { embedIn, findSection, MAX_DEPTH, Range, sectionOnly, visibleRange } from './section'
 import { sharedText } from './shared'
 import { covered, suggestions } from './suggest'
-import { onNames } from './sync'
+import { onNames, sync, textOf, want } from './sync'
+import { notHere } from './ui'
 import { host, live, measure, settings } from './views'
 
 // With it, Chrome on Android doubles letters of the word being typed when the note changes elsewhere at that moment.
@@ -87,7 +88,8 @@ class EmbedWidget extends WidgetType {
     const later = () => { timer ||= window.setTimeout(() => { timer = 0; show() }) }
     // Runs again when notes come, go or are renamed, and while a section is missing also when the text changes.
     const show = () => {
-      const now = getNote(name)
+      const note = findNote(name)
+      const now = note?.loaded ? textOf(note) : undefined
       if (view && now === text) return
       if (busy()) return later()
       if (view) destroyEditor(view)
@@ -97,7 +99,8 @@ class EmbedWidget extends WidgetType {
       text = now
       const base = isBase(name)
       const range = text && anchor && !base ? findSection(text.toString(), anchor) : null
-      const problem = !text ? findNote(name) ? `„${name}“ wird geladen …` : `„${name}“ gibt es nicht.`
+      if (note && !text) void want(note)
+      const problem = !text ? !note ? `„${name}“ gibt es nicht.` : sync.lean && sync.state !== 'online' ? notHere(`„${name}“`) : `„${name}“ wird geladen …`
         : anchor && !range && !base ? `„${anchor}“ gibt es in „${name}“ nicht.`
         : this.trail.includes(text) ? `„${name}“ enthält sich selbst.`
         : this.trail.length > MAX_DEPTH ? 'Zu tief verschachtelt.' : ''

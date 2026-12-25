@@ -1,7 +1,7 @@
 import * as Y from 'yjs'
 import { nameKey } from './notes'
 import { ownSetting, setOwn } from './own'
-import { belongs, done, Note, notes, onVault, openDb, result, sync, textOf } from './sync'
+import { belongs, done, fetchText, Note, notes, onVault, openDb, result, sync, textOf } from './sync'
 
 // Attachments: which there are, their content, and those that still have to get to the server.
 // Rules: docs/speichern-und-abgleich.md, "Anhänge".
@@ -203,6 +203,8 @@ export async function keep({ path, v }: FileInfo, blob: Blob) {
 }
 /** The device could not store the last one. */
 let full = false
+/** Their links may still have to follow a new name. */
+export const waitingNotes = () => [...waiting.values()].flatMap(w => w.note ?? [])
 
 /** Removes what no longer exists, and beyond the limit what was fetched first. */
 async function tidy() {
@@ -343,6 +345,9 @@ async function upload(item: Waiting) {
   throw new Error('an upload does not get on')
 }
 async function finish(item: Waiting, file: FileInfo) {
+  const note = notes.get(item.note ?? '')
+  // Another window has taken its text off this device. Without it the link cannot follow, so this is tried again later.
+  if (file.path !== item.path && note && !note.loaded && !await fetchText(note)) throw new Error('the note with the link is not here')
   if (files.get(item.path)?.v === NOTHING + item.id) files.delete(item.path)
   files.set(file.path, file)
   byName = undefined
@@ -358,8 +363,8 @@ async function finish(item: Waiting, file: FileInfo) {
 }
 /** Another file had this name already. Changes only the link that was written for this one. */
 function follow({ note: id, place, path }: Waiting, target: string) {
-  const note = id && notes.get(id)
-  if (!note || !place) return
+  const note = notes.get(id ?? '')
+  if (!note?.loaded || !place) return
   const text = textOf(note)
   const at = Y.createAbsolutePositionFromRelativePosition(Y.decodeRelativePosition(place), text.doc!)?.index
   if (at === undefined) return

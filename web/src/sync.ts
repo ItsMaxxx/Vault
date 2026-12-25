@@ -1,5 +1,6 @@
 import * as Y from 'yjs'
 import type { FileInfo } from './files'
+import { ListEntry, pack, pieces, repack, unpack } from './packed'
 import { place } from './place'
 
 // Rules: docs/speichern-und-abgleich.md, "Gerät" and "Abgleich".
@@ -13,6 +14,8 @@ export interface Note extends Readonly<Flags> {
   /** When it was made and last changed, in milliseconds. 0 as long as nobody has told this device. */
   created: number
   edited: number
+  /** The number of its last change on the server, as far as this window has heard of it. Nothing if the server does not list it. */
+  listed: number | null
   /** Rises in the order of `notes`. */
   nth: number
   /** The edit in IndexedDB that has the whole text, because another window has removed the rest. */
@@ -25,8 +28,10 @@ export interface Note extends Readonly<Flags> {
 interface Flags {
   /** The server has not confirmed it yet. */
   isNew: boolean
-  /** The content is known, even if it is empty. */
+  /** The content is known, even if it is empty. Without it nobody may ask for the text. */
   loaded: boolean
+  /** This device has only what it needs, and it needs this one, but does not have it yet. */
+  wanted: boolean
   /** On this connection nothing is missing. */
   complete: boolean
   /** The server does not take its edits, so they are not sent. */
@@ -105,7 +110,38 @@ export const sync = {
   /** News of the files. `all` means that there are no others. Comes with every connection, even if there is nothing new. */
   onFiles: (_news: { all?: boolean; set: FileInfo[]; gone: string[]; folder?: string }) => {},
   /** The device has no more room. */
-  onFull: () => {}
+  onFull: () => {},
+  // What concerns the choice between all notes and only some is in lean.ts.
+  /** This device has only the texts it needs. Of the other notes it knows what the server says about them. */
+  lean: false,
+  /** The server can do its part of that. Not known before the first connection of this window. */
+  canLean: undefined as boolean | undefined,
+  /** How much there is on the server. */
+  size: undefined as { notes: number; bytes: number } | undefined,
+  /** Whether this device is to have only what it needs. Asked with every connection. */
+  wantsLean: () => false,
+  /** What is stored about that. Another window may have changed it. */
+  onStored: (_choice: Choice | undefined) => {},
+  /** The list of all notes has come. */
+  onWelcome: () => {},
+  /** Somebody needs this text right now. */
+  onUse: (_note: Note) => {},
+  /** The server knows something new about what is in the notes. */
+  onFacts: (_news: { gen: string; n: number }) => {}
+}
+/** What somebody has chosen for this vault on this device: which notes, and what stays here in any case. */
+export interface Choice { mode: 'auto' | 'whole' | 'lean'; notes: string[]; folders: string[]; /** When it was chosen. */ at: number }
+/** How this vault is stored on this device. Missing as long as it has always had all notes. */
+export interface Lean {
+  on: boolean
+  /** The list of all notes is packed, see packed.ts. Then `docs` need not have them all. */
+  packed?: boolean
+  /** The last welcome that the packed list is in line with. */
+  run?: string
+  seq?: number
+  /** How far the packed facts are. */
+  gen?: string
+  n?: number
 }
 
 /** With accounts: vault and user. What one user has not sent yet must never go out in the name of another. */
@@ -159,20 +195,22 @@ function change(note: Note, flags: Partial<Flags>) {
   Object.assign(note, flags)
   sort(note)
 }
+/** Whether this device wants to have its text. */
+const needed = (note: Note) => !sync.lean || note.loaded || note.wanted
 /** Puts it where it belongs in `undone`. */
 function sort(note: Note) {
   const here = notes.get(note.id) === note
   const into = (set: Set<Note>, fits: boolean) => { if (here && fits) set.add(note); else set.delete(note) }
   into(undone.isNew, note.isNew)
   into(undone.unloaded, !note.loaded)
-  into(undone.incomplete, !note.complete && !note.isNew)
+  into(undone.incomplete, !note.complete && !note.isNew && needed(note))
   into(undone.refused, note.refused)
   into(undone.storing, note.storing > 0)
   into(undone.unstored, note.unstored)
 }
 
-function addNote(row: Row, loaded = row.isNew || row.seq !== null): Note {
-  const note: Note = { created: 0, edited: 0, ...row, nth: 0, loaded, complete: false, refused: false, storing: 0, unstored: false, waiting: [] }
+function addNote(row: Row, listed: number | null = null, loaded = row.isNew || row.seq !== null): Note {
+  const note: Note = { created: 0, edited: 0, ...row, listed, nth: 0, loaded, wanted: false, complete: false, refused: false, storing: 0, unstored: false, waiting: [] }
   put(note)
   return note
 }
@@ -190,6 +228,7 @@ function textChanged(note: Note) {
 /** The text as it is now. Unlike `textOf` it keeps nothing of it in memory. */
 export function textNow(note: Note): string {
   if (note.text) return note.text.toString()
+  mustBeHere(note)
   // Nobody needs its number, and making one takes as long as reading a short note.
   const doc = new Y.Doc({ guid: '' })
   for (const data of note.waiting) Y.applyUpdate(doc, data)
@@ -197,6 +236,14 @@ export function textNow(note: Note): string {
 }
 
 export function textOf(note: Note): Y.Text {
+  mustBeHere(note)
+  return open(note)
+}
+/** Whoever asks has to look before. An empty text in the place of one that has not come yet would invite to write in it. */
+function mustBeHere(note: Note) {
+  if (!note.loaded) throw new Error('the text of this note is not here')
+}
+function open(note: Note): Y.Text {
   if (!note.text) {
     const doc = new Y.Doc()
     for (const data of note.waiting) Y.applyUpdate(doc, data, SERVER)
@@ -206,6 +253,13 @@ export function textOf(note: Note): Y.Text {
     doc.on('update', (data: Uint8Array, origin: unknown) => { if (origin !== SERVER) store(note, data as Uint8Array<ArrayBuffer>) })
   }
   return note.text
+}
+
+/** Edits without what they were made in: nobody can read them before the rest has come. */
+function hasGaps(note: Note): boolean {
+  const doc = note.text?.doc ?? new Y.Doc({ guid: '' })
+  if (!note.text) for (const data of note.waiting) Y.applyUpdate(doc, data)
+  return Boolean(doc.store.pendingStructs || doc.store.pendingDs)
 }
 
 const owners = new WeakMap<Y.Text, Note>()
@@ -310,20 +364,32 @@ async function load(id: string) {
   sync.vault = id.slice(0, 36)
   for (const f of onVaults) f()
   await connectDb()
-  const tx = db!.transaction(['docs', 'updates'])
-  const [rows, entries] = await Promise.all([
-    result<Row[]>(tx.objectStore('docs').getAll()), result<Entry[]>(tx.objectStore('updates').getAll())
+  const tx = db!.transaction(['docs', 'updates', 'meta'])
+  const meta = tx.objectStore('meta')
+  const [rows, entries, lean, list] = await Promise.all([
+    result<Row[]>(tx.objectStore('docs').getAll()), result<Entry[]>(tx.objectStore('updates').getAll()),
+    result<Lean | undefined>(meta.get('lean')), result<string[]>(meta.getAll(pieces('list')))
   ])
-  for (const row of rows) addNote(row)
+  sync.lean = lean?.on ?? false
+  packed = lean?.packed ?? false
+  if (packed && lean?.run) base = { run: lean.run, seq: lean.seq! }
+  const listed = new Map(packed ? unpack<ListEntry>(list) : [])
+  for (const row of rows) { addNote(row, listed.get(row.id)?.[1]); listed.delete(row.id) }
+  for (const [id, [path, seq, created, edited]] of listed) addNote({ id, path, seq: null, isNew: false, created, edited }, seq)
   const settled = Map.groupBy(entries.filter(e => !e.pending), e => e.doc)
   for (const [doc, list] of settled) {
     const note = notes.get(doc)
     if (!note) continue
     note.waiting = list.map(e => e.data)
+    // A window that did not know that the rest was taken off the device may have left these. The server has them.
+    if (note.seq === null && !note.isNew && hasGaps(note)) { note.waiting = []; continue }
     change(note, { loaded: true })
     if (list.length > 50) save(w => compact(w, doc))
   }
   adopt(entries.filter(e => e.pending))
+  // The same without even a row.
+  const stray = packed ? [...settled.keys()].filter(doc => !rows.some(r => r.id === doc)) : []
+  if (stray.length) void save(async w => { for (const doc of stray) if (!await result(w.docs.count(doc))) await dropSettled(w, doc) })
   for (const f of onVault) await f(id)
   namesChanged()
 }
@@ -333,7 +399,8 @@ async function reopen() {
   await remember(vault!)
   await connectDb()
   for (const edit of unsent()) edit.key = undefined
-  for (const note of notes.values()) change(note, { unstored: true })
+  for (const note of notes.values()) if (note.loaded) change(note, { unstored: true })
+  if (packed) await save(packList)
   await mend()
 }
 
@@ -392,10 +459,169 @@ async function storeArrived() {
 
 /** Replaces the confirmed entries of a note by one. Entries without confirmation stay as they are. */
 async function compact(w: Write, doc: string, more: Uint8Array[] = []) {
-  const old = (await result<Entry[]>(w.updates.index('doc').getAll(doc))).filter(e => !e.pending)
-  for (const e of old) w.updates.delete(e.key)
+  const old = await dropSettled(w, doc)
   w.updates.add({ doc, data: merge([...old.map(e => e.data), ...more]), pending: 0 })
 }
+
+async function dropSettled(w: Write, doc: string): Promise<Entry[]> {
+  const old = (await result<Entry[]>(w.updates.index('doc').getAll(doc))).filter(e => !e.pending)
+  for (const e of old) w.updates.delete(e.key)
+  return old
+}
+
+// --- Only some of the texts on this device. Which ones is decided in lean.ts.
+
+/** The list of all notes is packed in IndexedDB. Then `docs` has only those whose text is there, and those that are new. */
+let packed = false
+/** The last welcome that this window has taken over completely. Whatever came later is told again. */
+let base: { run: string; seq: number } | undefined
+
+const entryOf = ({ path, listed, created, edited }: Note): ListEntry => [path, listed, created, edited]
+/** Packs the list as this window knows it. */
+async function packList(w: Write) {
+  const stored = await result<Lean | undefined>(w.meta.get('lean'))
+  // Before the first connection nobody knows which of them the server has.
+  pack(w.meta, 'list', [...notes.values()].filter(note => !note.isNew && (note.listed !== null || !base)).map(note => [note.id, entryOf(note)]))
+  w.meta.put({ ...stored, on: sync.lean, packed: true, ...base } satisfies Lean, 'lean')
+}
+/** The same after a welcome: only what is new in it, if IndexedDB has everything before. */
+async function packWelcome(w: Write, m: Welcome, asked: typeof base) {
+  const stored = await result<Lean | undefined>(w.meta.get('lean'))
+  // Another window has got a later welcome.
+  if (stored?.packed && stored.run === m.run && stored.seq! > m.seq) return void w.meta.put({ ...stored, on: sync.lean }, 'lean')
+  if (!m.partial || !asked || !stored?.packed || stored.run !== asked.run && stored.run !== m.run || stored.seq! < asked.seq) return packList(w)
+  await repack<ListEntry>(w.meta, 'list', [
+    ...(m.gone ?? []).map(id => [id, undefined] as [string, undefined]),
+    ...m.docs.map(({ id, path, seq, created, edited }) => [id, [path, seq, created, edited]] as [string, ListEntry])
+  ])
+  w.meta.put({ ...stored, on: sync.lean, ...base } satisfies Lean, 'lean')
+}
+
+/** Changes how this device works, at any moment. */
+export async function setLean(on: boolean) {
+  if (on === sync.lean) return
+  turn(on)
+  await save(on ? packList : async w => { w.meta.put({ ...await result<Lean | undefined>(w.meta.get('lean')), on } satisfies Lean, 'lean') })
+  if (!on) await storeAgain(notes.values())
+  if (sync.state === 'online') pullAll()
+  sync.onStatus()
+}
+function turn(on: boolean) {
+  sync.lean = on
+  packed ||= on
+  for (const note of notes.values()) sort(note)
+  for (const id of missing) if (!undone.incomplete.has(notes.get(id)!)) missing.delete(id)
+}
+function pullAll() {
+  // One that the server does not list was deleted there. It is only still here because of own edits, and they are sent first.
+  for (const note of undone.incomplete) if (note.listed !== null) missing.add(note.id)
+  pull()
+}
+/** Stores those of them that another window has taken off the device. This one still has them. */
+export async function storeAgain(list: Iterable<Note>) {
+  if (!db) return
+  const rows = new Set(await result(db.transaction('docs').objectStore('docs').getAllKeys()))
+  for (const note of list) if (note.loaded && note.seq !== null && !note.isNew && notes.get(note.id) === note && !rows.has(note.id)) arrived.add(note)
+  if (arrived.size) await (storing ??= storeArrived())
+}
+/** Once this device has all notes again, nothing needs to be packed any more. Whether that is so now. */
+export async function endPacked(): Promise<boolean> {
+  if (!packed || sync.lean || sync.state !== 'online' || undone.unloaded.size || undone.unstored.size || arrived.size || storing) return false
+  await save(async w => {
+    const rows = new Set(await result(w.docs.getAllKeys()))
+    const stored = await result<Lean | undefined>(w.meta.get('lean'))
+    if (stored?.on || [...notes.keys()].some(id => !rows.has(id))) return
+    for (const kind of ['list', 'facts'] as const) w.meta.delete(pieces(kind))
+    w.meta.delete('used')
+    w.meta.put({ on: false } satisfies Lean, 'lean')
+    packed = false
+  })
+  return !packed
+}
+
+/** The page needs this text. It is looked for on this device first, because another window may have stored it. `now`: before all others but the open one. */
+export async function want(note: Note, now = true) {
+  if (!sync.lean || note.loaded) return
+  if (now) { urgent.add(note.id); sync.onUse(note) }
+  if (note.wanted) return
+  change(note, { wanted: true })
+  await take(note).catch(() => {})
+  statusSoon()
+  if (notes.get(note.id) !== note || note.complete) return
+  if (sync.state === 'online') pull(note.id)
+}
+async function take(note: Note) {
+  const tx = db!.transaction(['docs', 'updates'])
+  const [row, entries] = await Promise.all([
+    result<Row | undefined>(tx.objectStore('docs').get(note.id)), result<Entry[]>(tx.objectStore('updates').index('doc').getAll(note.id))
+  ])
+  if (!row || row.seq === null || note.loaded || notes.get(note.id) !== note) return
+  note.waiting.push(...entries.filter(e => !e.pending).map(e => e.data))
+  note.seq = row.seq
+  change(note, { loaded: true, wanted: false, complete: sync.state === 'online' && row.seq === note.listed })
+  textChanged(note)
+  namesChanged(false)
+}
+/** Waits for the text. Whether it has come: not without a connection, and not if the note is gone. */
+export async function fetchText(note: Note): Promise<boolean> {
+  for (let i = 0; i < 400; i++) {
+    // Again each time: it may have come and gone in between.
+    await want(note)
+    if (note.loaded || sync.state !== 'online' || notes.get(note.id) !== note) break
+    await new Promise(ok => setTimeout(ok, 50))
+  }
+  return note.loaded
+}
+
+/** Nobody needs it any more, and it has not come yet. */
+export function release(note: Note) {
+  if (note.loaded || !note.wanted || urgent.has(note.id)) return
+  missing.delete(note.id)
+  change(note, { wanted: false })
+}
+
+/** The server has everything of it for certain, and nobody has opened it in this window: whoever has can still go back in what they typed. */
+export const removable = (note: Note) => note.loaded && !note.text && !note.isNew && !note.storing && !note.refused && note.complete
+  && note.seq !== null && note.seq === note.listed && !arrived.has(note)
+/**
+ * Takes the texts of these notes off this device, except for those that somebody has used since `since`, perhaps in another window.
+ * The memory goes first: what IndexedDB still has is found again by `want`.
+ */
+export async function evict(those: Note[], since: number) {
+  const edited = new Set(unsent().map(e => e.id))
+  const list = those.filter(note => removable(note) && !edited.has(note.id) && notes.get(note.id) === note)
+  if (!sync.lean || sync.state !== 'online' || !list.length) return
+  for (const note of list) {
+    note.waiting = []
+    note.seq = null
+    change(note, { loaded: false, complete: false, unstored: false })
+  }
+  await save(async w => {
+    const [stored, used] = await Promise.all([result<Lean | undefined>(w.meta.get('lean')), result<Record<string, number> | undefined>(w.meta.get('used'))])
+    if (!stored?.on) return
+    await Promise.all(list.map(async ({ id }) => {
+      if ((used?.[id] ?? 0) >= since) return
+      const [row, entries] = await Promise.all([result<Row | undefined>(w.docs.get(id)), result<Entry[]>(w.updates.index('doc').getAll(id))])
+      if (row?.isNew || entries.some(e => e.pending)) return
+      w.docs.delete(id)
+      for (const e of entries) w.updates.delete(e.key)
+    }))
+  })
+}
+/** Removes rows without a text: from the time when this device wanted all of them, or from an older website. The packed list has them. */
+export async function sweep() {
+  const ids = (await result(db!.transaction('docs').objectStore('docs').getAllKeys()) as string[]).filter(id => !notes.get(id)?.loaded)
+  for (let i = 0; i < ids.length; i += 1000) await save(async w => {
+    if (!(await result<Lean | undefined>(w.meta.get('lean')))?.on) return
+    await Promise.all(ids.slice(i, i + 1000).map(async id => {
+      const row = await result<Row | undefined>(w.docs.get(id))
+      if (row?.seq === null && !row.isNew && !await result(w.updates.index('doc').count(id))) w.docs.delete(id)
+    }))
+  })
+}
+/** Changes what else is stored about this in `meta`. */
+export const inMeta = (work: (meta: IDBObjectStore) => unknown) => save(w => work(w.meta))
+export const fromMeta = <T>(query: IDBValidKey | IDBKeyRange) => result<T[]>(db!.transaction('meta').objectStore('meta').getAll(query))
 
 // --- Own changes
 
@@ -428,9 +654,9 @@ async function keepBase(note: Note, edit: Edit) {
   try {
     const tx = db!.transaction(['docs', 'updates'])
     const [row, base] = await Promise.all([
-      result(tx.objectStore('docs').count(note.id)), note.base === undefined ? 0 : result(tx.objectStore('updates').count(note.base))
+      result<Row | undefined>(tx.objectStore('docs').get(note.id)), note.base === undefined ? 0 : result(tx.objectStore('updates').count(note.base))
     ])
-    if (row || base) return
+    if (row && (row.seq !== null || row.isNew) || base) return
   } catch { return }
   if (await save(w => rebase(w, note, edit.key!), 'strict')) note.base = edit.key
 }
@@ -442,22 +668,24 @@ async function rebase(w: Write, note: Note, key: IDBValidKey) {
 
 /** An edit whose rest is nowhere any more. What can be read of it goes to the end of the text, or it could never be sent. */
 async function rescue(note: Note) {
-  const { doc } = textOf(note)
+  const { doc } = open(note)
   const lost = doc!.store.pendingStructs
   if (!lost) return
   const [first, ...rest] = unsent().filter(e => e.id === note.id && e.key !== undefined).map(e => e.key!)
   doc!.store.pendingStructs = doc!.store.pendingDs = null
-  const words = Y.decodeUpdateV2(lost.update).structs.map(s => s instanceof Y.Item && s.content instanceof Y.ContentString ? s.content.str : '').join('')
+  const words = wordsIn(lost)
   if (words) note.text!.insert(note.text!.length, words)
   if (first !== undefined) await save(async w => { for (const key of rest) w.updates.delete(key); await rebase(w, note, first) }, 'strict')
 }
+
+const wordsIn = (lost: { update: Uint8Array }) => Y.decodeUpdateV2(lost.update).structs.map(s => s instanceof Y.Item && s.content instanceof Y.ContentString ? s.content.str : '').join('')
 
 function store(note: Note, data: Uint8Array<ArrayBuffer>) {
   const now = notes.get(note.id)
   // Deleted elsewhere a moment ago: the edit wins.
   if (!now) { put(note); namesChanged() }
   // It has come back since then, and the editor will follow in a moment.
-  else if (now !== note) { apply(now, data); note = now }
+  else if (now !== note) { apply(now, data); note = now; void want(now) }
   change(note, { storing: note.storing + 1 })
   note.edited = Date.now()
   textChanged(note)
@@ -497,14 +725,19 @@ export function create(path: string): Note {
 /** Takes over edits from other windows. The server will not send them back to us. */
 function adopt(entries: Entry[], rows: Row[] = []) {
   for (const row of rows) if (row.isNew && !notes.has(row.id)) addNote({ ...row, seq: null })
-  const own = new Set(unsent().map(e => e.key))
+  const own = new Set(unsent().map(e => e.key)), unread = new Set<Note>()
   for (const { key, doc, path, data, at, offline } of entries) {
     if (own.has(key)) continue
     const note = notes.get(doc) ?? addNote({ id: doc, path, seq: null, isNew: false })
     note.edited = Math.max(note.edited, at ?? 0)
     apply(note, data)
-    change(note, { loaded: true })
+    if (!note.loaded) unread.add(note)
     outbox.push({ id: doc, data, key, at, offline })
+  }
+  // Without the rest nothing is shown. The edits are sent all the same.
+  for (const note of unread) {
+    change(note, hasGaps(note) ? { wanted: true } : { loaded: true })
+    if (sync.state === 'online' && note.listed !== null) pull(note.id)
   }
 }
 
@@ -516,14 +749,17 @@ async function check() {
   // The number of a note begins with the time at which it was made, so the newest are enough. Now and then all: a clock can be set back.
   const all = performance.now() - lookedAtAll > 60_000
   const newest = IDBKeyRange.lowerBound(uuidTime(Math.min(looked, Date.now()) - 60_000))
-  const tx = db!.transaction(['docs', 'updates'])
+  const tx = db!.transaction(['docs', 'updates', 'meta'])
   const docs = tx.objectStore('docs'), pending = tx.objectStore('updates').index('pending')
   const rowsOf = async (ids: Iterable<string>) => {
     const strange = new Set([...ids].filter(id => !notes.has(id)))
     if (strange.size > 100) return (await result<Row[]>(docs.getAll())).filter(r => strange.has(r.id))
     return (await Promise.all([...strange].map(id => result<Row | undefined>(docs.get(id))))).filter(r => r !== undefined)
   }
-  const [ids, keys] = await Promise.all([result(docs.getAllKeys(all ? undefined : newest)), result(pending.getAllKeys(1))])
+  const [ids, keys, choice] = await Promise.all([
+    result(docs.getAllKeys(all ? undefined : newest)), result(pending.getAllKeys(1)),
+    result<Choice | undefined>(tx.objectStore('meta').get('choice'))
+  ])
   const rows = await rowsOf([...ids as string[], ...strangers.filter(s => typeof s === 'string')])
   looked = Date.now()
   if (all) lookedAtAll = performance.now()
@@ -539,6 +775,7 @@ async function check() {
     namesChanged()
   }
   sync.onStatus()
+  sync.onStored(choice)
 }
 
 /** How a number made at this time begins. */
@@ -574,6 +811,8 @@ const answers = new Map<number, (answer: Answer) => void>()
 /** Notes to fetch, and those the server was asked for. */
 const missing = new Set<string>()
 const asked = new Set<string>()
+/** Those of them that somebody waits for. */
+const urgent = new Set<string>()
 /** The beginning of a long message. */
 let parts: Uint8Array[] = []
 
@@ -608,6 +847,7 @@ export function edited({ doc, data, at, offline }: Pick<Entry, 'doc' | 'data' | 
 }
 
 function push(id: string, data: Uint8Array[], edits: Edit[], again = false) {
+  if (sync.state !== 'online') return void outbox.push(...edits)
   inflight.set(++counter, { id, edits, again })
   sendBinary(PUSH, id, counter, data.length === 1 ? data[0] : merge(data))
 }
@@ -623,9 +863,12 @@ function pushWritten(id: string, edits: Edit[]) {
 
 /** Asks for the next notes, the open one first. */
 function pull(id?: string) {
+  // The line may have broken while something was being stored. The next welcome asks for everything again, but not for what counts as asked for.
+  if (sync.state !== 'online') return
   if (id) missing.add(id)
   while (missing.size && asked.size < PULLS) {
-    const next = missing.has(sync.open) ? sync.open : missing.values().next().value!
+    for (const id of urgent) { if (missing.has(id)) break; if (!notes.get(id)?.wanted) urgent.delete(id) }
+    const next = missing.has(sync.open) ? sync.open : [...urgent].find(id => missing.has(id)) ?? missing.values().next().value!
     missing.delete(next)
     const note = notes.get(next)
     if (!note || asked.has(next)) continue
@@ -662,7 +905,7 @@ function sendAll() {
 }
 
 /** Everything typed until now is in IndexedDB: writes happen in their order. */
-const allStored = () => save(w => result(w.meta.count()))
+const allStored = () => save(w => result(w.meta.get('seq')))
 /** Starts this window again, with the vault that the address names. */
 export async function startAgain() {
   if (db) await allStored()
@@ -811,7 +1054,11 @@ async function connect() {
   starting = false
   const socket = ws = new WebSocket(socketTo(id!), 'vault-sync.v1')
   socket.binaryType = 'arraybuffer'
-  socket.onopen = () => send({ t: 'hello', proto: 1 })
+  let known: typeof base
+  socket.onopen = () => {
+    known = sync.lean ? base : undefined
+    send({ t: 'hello', proto: 1, ...sync.lean && { lean: true }, ...known && { run: known.run, since: known.seq, seen: Math.max(high, seen) } })
+  }
   socket.onclose = () => drop(socket)
   let queue = Promise.resolve()
   socket.onmessage = e => {
@@ -821,7 +1068,7 @@ async function connect() {
       if (ws !== socket) return
       if (typeof e.data !== 'string') return receive(new Uint8Array(e.data))
       const m = JSON.parse(e.data)
-      if (m.t === 'welcome') await welcome(m, high, socket)
+      if (m.t === 'welcome') await welcome(m, high, socket, known)
       else await control(m)
     }).catch(error => { console.error(error); drop(socket) })
   }
@@ -841,6 +1088,8 @@ function drop(socket: WebSocket) {
   parts = []
   for (const resolve of answers.values()) resolve({ refused: 'lost' })
   answers.clear()
+  // Who waits for a text has to say that it does not come.
+  if (sync.lean) namesChanged(false)
   if (sync.state !== 'reset') tryAgain('offline')
 }
 
@@ -850,7 +1099,13 @@ function wake() {
   else connect()
 }
 
-async function welcome(m: { vault: string; user?: string; seq: number; docs: Listed[]; problems: string[]; files: FileInfo[] | null; attachments: string }, high: number, socket: WebSocket) {
+/** What follows `attachments` is missing from an older server. */
+interface Welcome {
+  vault: string; user?: string; seq: number; docs: Listed[]; problems: string[]; files: FileInfo[] | null; attachments: string
+  run?: string; partial?: boolean; gone?: string[]; size?: { notes: number; bytes: number }; lean?: boolean
+}
+/** `known` is what this window has said that it knows. */
+async function welcome(m: Welcome, high: number, socket: WebSocket, known: typeof base) {
   const own = m.user ? `${m.vault}-${m.user}` : m.vault
   // Another user has signed in.
   if (vault && own !== vault) {
@@ -869,6 +1124,11 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
     return sync.onStatus()
   }
   seen = m.seq
+  sync.size = m.size
+  // One that knows about it but cannot do it right now, for example because the index is broken, takes nothing away. All notes at once would.
+  sync.canLean = m.lean === true || m.size !== undefined && sync.lean
+  const before = sync.lean
+  if (sync.wantsLean() !== before) turn(!before)
   const listed = new Set(m.docs.map(d => d.id))
   let compared = false
   /** Brings the memory in line with the list. Returns what has to be done in IndexedDB. */
@@ -880,9 +1140,11 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
       const row = stored.get(id)
       const note = notes.get(id) ?? addNote({ id, path, seq: null, isNew: false })
       move(note, path)
+      note.listed = seq
       change(note, { isNew: false, complete: note.seq === seq })
       note.created = created
       note.edited = edited
+      if (!row && packed) continue
       if (row?.path !== path || row.isNew || row.created !== created || row.edited !== edited) changed.push({ id, path, seq: row?.seq ?? null, isNew: false, created, edited })
     }
     adopt(entries, rows)
@@ -890,15 +1152,22 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
     const edited = new Set(unconfirmed.map(e => e.id))
     for (const { id, at } of unconfirmed) { const note = notes.get(id); if (note) note.edited = Math.max(note.edited, at ?? 0) }
     const gone: string[] = []
-    for (const id of new Set([...notes.keys(), ...stored.keys()])) {
+    if (m.partial) for (const note of notes.values()) {
+      const complete = note.seq !== null && note.seq === note.listed
+      if (note.complete !== complete && !note.isNew) change(note, { complete })
+    }
+    // One that is not listed either before or now has been deleted for longer, and was kept because of edits.
+    const candidates = m.partial ? [...m.gone ?? [], ...[...notes.values()].filter(note => note.listed === null).map(note => note.id)] : [...notes.keys(), ...stored.keys()]
+    for (const id of new Set(candidates)) {
       const note = notes.get(id)
       if (listed.has(id) || note?.isNew) continue
-      if (note) change(note, { complete: false })
+      if (note) { note.listed = null; change(note, { complete: false }) }
       if (edited.has(id) || note?.storing) continue
       // A higher number means that another window already knows more than this welcome.
       if ((stored.get(id)?.seq ?? 0) <= m.seq) gone.push(id)
       if (note) remove(note)
     }
+    if (m.run) base = { run: m.run, seq: m.seq }
     return { changed, gone }
   }
   await save(async w => {
@@ -906,25 +1175,30 @@ async function welcome(m: { vault: string; user?: string; seq: number; docs: Lis
       result<Row[]>(w.docs.getAll()), result<Entry[]>(w.updates.index('pending').getAll(1))
     ]))
     for (const row of changed) w.docs.put(row)
-    for (const id of gone) await forget(w, id)
+    await forget(w, gone)
+    if (packed) await packWelcome(w, m, known)
     await seeSeq(w, m.seq)
   })
   if (!compared) compare([], [])
+  if (before && !sync.lean) void storeAgain(notes.values())
   if (ws !== socket) return
   sync.state = 'online'
   sync.problems = m.problems
   delay = 1000
   sendAll()
-  for (const id of listed) if (!notes.get(id)!.complete) missing.add(id)
-  pull()
+  pullAll()
   namesChanged()
   sync.onFiles({ all: m.files !== null, set: m.files ?? [], gone: [], folder: m.attachments })
+  sync.onWelcome()
   sync.onStatus()
 }
 
-async function forget(w: Write, id: string) {
-  w.docs.delete(id)
-  for (const key of await result(w.updates.index('doc').getAllKeys(id))) w.updates.delete(key)
+async function forget(w: Write, ids: string[]) {
+  for (const id of ids) {
+    w.docs.delete(id)
+    for (const key of await result(w.updates.index('doc').getAllKeys(id))) w.updates.delete(key)
+  }
+  if (packed) for (const kind of ['list', 'facts'] as const) await repack(w.meta, kind, ids.map(id => [id, undefined]))
 }
 
 async function seeSeq(w: Write, seq: number) {
@@ -943,28 +1217,30 @@ async function control(m: any) {
   const note = notes.get(m.id)
   if (m.t === 'doc') {
     const now = note ?? addNote({ id: m.id, path: m.path, seq: null, isNew: false })
+    now.listed = m.seq
     move(now, m.path)
     change(now, { isNew: false })
     now.created = m.created
     now.edited = Math.max(m.edited, ...unsent().filter(e => e.id === m.id).map(e => e.at ?? 0))
     await save(async w => {
       const row = await result<Row | undefined>(w.docs.get(m.id))
-      w.docs.put({ ...timesOf(now), id: m.id, path: m.path, seq: row?.seq ?? null, isNew: false })
+      if (row || !packed) w.docs.put({ ...timesOf(now), id: m.id, path: m.path, seq: row?.seq ?? null, isNew: false })
+      if (packed) await repack<ListEntry>(w.meta, 'list', [[m.id, entryOf(now)]])
       await seeSeq(w, m.seq)
     })
-    if (!now.complete) pull(m.id)
+    if (!now.complete && needed(now)) pull(m.id)
     namesChanged()
   } else if (m.t === 'gone') {
     pulled(m.id)
     // Or it would be stored again after it was removed.
     if (note) arrived.delete(note)
-    if (note) change(note, { complete: false, isNew: false })
+    if (note) { note.listed = null; change(note, { complete: false, isNew: false }) }
     let pending: Entry[] = []
     await save(async w => {
       const row = await result<Row | undefined>(w.docs.get(m.id))
       pending = (await result<Entry[]>(w.updates.index('doc').getAll(m.id))).filter(e => e.pending)
       // A higher number means that another window already saw it come back.
-      if (!pending.length && (row?.seq ?? 0) <= seen) await forget(w, m.id)
+      if (!pending.length && (row?.seq ?? 0) <= seen) await forget(w, [m.id])
       else if (row?.isNew) w.docs.put({ ...row, isNew: false })
     })
     // Another window may have typed in it. The server answers with `gone` again if it knows that already.
@@ -984,6 +1260,7 @@ async function control(m: any) {
       const [number, { edits }] = [...inflight].find(([, p]) => p.id === note.id)!
       inflight.delete(number)
       await rescue(note)
+      change(note, { loaded: true, wanted: false })
       send({ t: 'create', id: note.id, path: note.path })
       push(note.id, [whole(note)], edits)
     }
@@ -991,6 +1268,7 @@ async function control(m: any) {
   else if (m.t === 'files') sync.onFiles(m)
   else if (m.t === 'signin') sync.onSignin(m.name)
   else if (m.t === 'vaults') setVaults(m.list)
+  else if (m.t === 'facts') sync.onFacts(m)
   answers.get(m.re)?.({ refused: m.t === 'refused' ? m.reason : '', links: m.links, notes: m.notes })
   answers.delete(m.re)
   sync.onStatus()
@@ -1016,8 +1294,11 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
   const before = note?.seq ?? null
   // What an edit in line was missing may come with this.
   if ((kind === UPDATE || kind === DIFF) && outbox.some(e => e.id === id)) outboxTimer ||= window.setTimeout(flush, 80)
+  if (note && note.listed !== null) note.listed = Math.max(note.listed, kind === ACK ? Number(new DataView(data.buffer).getBigUint64(0)) : kind === RESYNC ? 0 : number)
   if (kind === UPDATE) {
     seen = Math.max(seen, number)
+    // Nobody fetches it, but a base may show when it was changed.
+    if (note && !needed(note)) note.edited = Date.now()
     if (!note?.complete) return
     note.edited = Date.now()
     apply(note, data)
@@ -1033,7 +1314,7 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     apply(note, data)
     note.seq = Math.max(before ?? 0, number)
     const first = !note.loaded
-    change(note, { complete: true, loaded: true })
+    change(note, { complete: true, loaded: true, wanted: false })
     if (first) namesChanged(false)
     arrived.add(note)
     storing ??= storeArrived()
@@ -1048,7 +1329,9 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     // IndexedDB lacks one of these edits. The answer to a PULL stores the whole note.
     if (note && edits.some(e => e.key === undefined)) { change(note, { complete: false }); pull(id) }
     if (note?.complete) note.seq = Math.max(before ?? 0, seq)
+    let off = false
     const ok = await save(async w => {
+      off = !await result(w.docs.count(id))
       for (const { key } of edits) {
         const entry = key !== undefined && await result<Entry | undefined>(w.updates.get(key))
         if (entry) w.updates.put({ ...entry, pending: 0 })
@@ -1057,6 +1340,8 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
       else await seeSeq(w, seq)
     })
     if (!ok && note) change(note, { unstored: true })
+    // Another window has taken the rest of it off the device before this was written.
+    else if (off && packed && note?.complete && notes.get(id) === note) { arrived.add(note); storing ??= storeArrived() }
     sync.onStatus()
   } else if (kind === RESYNC) {
     const p = inflight.get(number)
@@ -1064,7 +1349,7 @@ async function receive(frame: Uint8Array<ArrayBuffer>) {
     inflight.delete(number)
     // Asked twice, we do not have it either: another window could not store it. It has to bring it itself.
     if (p.again) outbox.push(...p.edits)
-    else push(id, [Y.encodeStateAsUpdate(textOf(note).doc!, data)], p.edits, true)
+    else push(id, [Y.encodeStateAsUpdate(open(note).doc!, data)], p.edits, true)
   }
 }
 
@@ -1122,7 +1407,8 @@ export async function leftovers(everybody = false) {
       notes: [...pending].map(([id, [first]]) => {
         const doc = new Y.Doc()
         for (const e of entries) if (e.doc === id) Y.applyUpdate(doc, e.data)
-        return { path: rows.find(r => r.id === id)?.path ?? first.path, text: doc.getText('md').toString() }
+        const lost = doc.store.pendingStructs
+        return { path: rows.find(r => r.id === id)?.path ?? first.path, text: doc.getText('md').toString() + (lost ? wordsIn(lost) : '') }
       })
     })
   }
