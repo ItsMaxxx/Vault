@@ -142,7 +142,8 @@ export function readBase(source: string): Base {
   return { views: (views.length ? views : [{}]).map(view), formulas }
 }
 
-export interface Row { file: FileLike; values: Value[]; image: Value }
+/** What stands in its columns is calculated when somebody asks: usually only the first rows are drawn. */
+export interface Row { file: FileLike; readonly values: Value[]; readonly image: Value }
 export interface Group { /** Nothing if the view has no groups. */ value: Value | undefined; rows: Row[] }
 
 const alphabet = new Intl.Collator('de', { numeric: true })
@@ -177,7 +178,8 @@ export function runView(base: Base, view: View, files: Iterable<FileLike>, self:
     }
     if (!view.filter.every(f => holds(f, world))) continue
     const get = (e: Expression | undefined) => e ? calculate(e, world) : null
-    rows.push({ file, values: view.columns.map(c => get(c.value)), image: get(view.image), keys: view.sort.map(s => get(s.value)), group: get(view.group?.value) })
+    let values: Value[] | undefined
+    rows.push({ file, get values() { return values ??= view.columns.map(c => get(c.value)) }, get image() { return get(view.image) }, keys: view.sort.map(s => get(s.value)), group: get(view.group?.value) })
   }
   rows.sort((a, b) => {
     for (const [i, { down }] of view.sort.entries()) { const by = ordered(a.keys[i], b.keys[i], down); if (by) return by }

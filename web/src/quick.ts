@@ -1,10 +1,11 @@
 import { hasPage, searchFor, startSearch } from './finder'
 import { fileName, files, onFiles } from './files'
 import { onIndex } from './index'
-import { fittingNotes, MOST, recentNotes } from './names'
-import { address, allowedPath, baseName, folderOf, nameKey, pathOf, stem } from './notes'
-import { byTitle, fitsName } from './search'
-import { notes, onNames, ready } from './sync'
+import { fold } from './fold'
+import { bestOf, fittingNotes, MOST, recentNotes } from './names'
+import { address, allNotes, allowedPath, baseName, folderOf, noteAt, pathOf, stem } from './notes'
+import { fitsFolded } from './search'
+import { onNames, ready } from './sync'
 import { $, dialogOpen, drop, el, openDialog, uncover } from './ui'
 import { settings } from './views'
 
@@ -25,22 +26,23 @@ function entriesFor(input: string): Entry[] {
   })
   if (!input) {
     const before = recentNotes()
-    return (before.length ? before : [...notes.values()].sort(byTitle)).slice(0, MOST).map(n => note(n.id, n.path))
+    return (before.length ? before : allNotes()).slice(0, MOST).map(n => note(n.id, n.path))
   }
-  const found = fittingNotes(input).map(({ note: n, score, alias }) => ({ score, entry: note(n.id, n.path, alias) }))
+  const found = fittingNotes(input).map(({ note: n, score, alias }) => ({ score, title: baseName(n.path), entry: () => note(n.id, n.path, alias) }))
+  const typed = fold(input).text
   for (const { path } of files.values()) {
-    const { score } = fitsName(input, path)
+    const { score } = fitsFolded(typed, fold(path).text)
     // Whoever looks for a name means a note first.
-    if (score) found.push({ score: score / 2, entry: { title: fileName(path), below: [folderOf(path), 'Anhang'].filter(Boolean).join(' · '), run: () => settings.openFile({ name: path, anchor: '' }) } })
+    if (score) found.push({ score: score / 2, title: fileName(path), entry: () => ({ title: fileName(path), below: [folderOf(path), 'Anhang'].filter(Boolean).join(' · '), run: () => settings.openFile({ name: path, anchor: '' }) }) })
   }
-  const out = found.sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title, 'de')).slice(0, MOST).map(f => f.entry)
+  const out = bestOf(found).map(f => f.entry())
   out.push({ title: `„${input}“ in allen Texten suchen`, below: '', run: () => { searchFor(input) } })
   if (mayAdd(input)) out.push({ title: `„${stem(input)}“ neu anlegen`, below: '', run: () => { settings.addNote(stem(input)) } })
   return out
 }
 function mayAdd(input: string) {
   const path = pathOf(input)
-  return ready() && allowedPath(path) && ![...notes.values()].some(n => nameKey(n.path) === nameKey(path))
+  return ready() && allowedPath(path) && !noteAt(path)
 }
 
 let drawn = ''
@@ -68,7 +70,7 @@ function show(stay = false) {
   choose(stay && before ? Math.max(0, shown.findIndex(e => key(e) === key(before))) : 0)
 }
 const refresh = () => { if (dialog.open) show(true) }
-onNames.add(refresh)
+onNames.add(({ names }) => { if (names) refresh() })
 onFiles.add(refresh)
 onIndex.add(refresh)
 function choose(i: number) {

@@ -3,9 +3,10 @@ import { embedAt } from './editor'
 import { plain } from './facts'
 import { allTags, known, linksTo, onIndex, TagCount } from './index'
 import { byLine, Excerpt, excerpt, hitsIn, hitsInName, parse } from './match'
-import { address, baseName, folderOf, nameKey } from './notes'
-import { byTitle, hitsInPart, Part, partsOf, search } from './search'
+import { address, allNotes, baseName, folderOf, nameKey } from './notes'
+import { hitsInPart, Part, partsOf, search } from './search'
 import { showHits, until } from './reveal'
+import { LongList, Rows } from './rows'
 import { Note, notes } from './sync'
 import { $, button, count, cover, el, layers, uncover } from './ui'
 import { Hit, live, settings } from './views'
@@ -46,39 +47,52 @@ function titleLink(note: Note, title: (string | Node)[], below: string, run = ()
   return a
 }
 
-/** Nothing is drawn again as long as it looks the same: whoever is about to tap must not lose it. */
-let shown = ''
-function draw(what: unknown, nodes: () => (string | Node)[]) {
-  const now = JSON.stringify(what)
-  if (now === shown) return
-  shown = now
-  entries.replaceChildren(...nodes())
+const list = new LongList(entries, markOpen)
+function markOpen() {
+  for (const a of list.dom.querySelectorAll<HTMLAnchorElement>('a.note')) a.ariaCurrent = page && a.hash === address(page.note.id) ? 'page' : null
+}
+entries.append(list.dom)
+/** What stands above and below the list. It is not drawn again as long as it looks the same: whoever is about to tap must not lose it. */
+const around = { before: { sign: '', nodes: [] as Element[] }, after: { sign: '', nodes: [] as Element[] } }
+function put(where: 'before' | 'after', what: unknown, nodes: () => Element[]) {
+  const old = around[where], sign = JSON.stringify(what)
+  if (sign === old.sign) return
+  for (const node of old.nodes) node.remove()
+  around[where] = { sign, nodes: nodes() }
+  list.dom[where](...around[where].nodes)
+}
+/** What the list was made of. As long as it is the same, there is nothing to look at again. */
+let source: unknown
+function fill(from: unknown, rows: () => Rows) {
+  if (from === source) return markOpen()
+  source = from
+  list.show(rows())
 }
 
 export function showList() {
-  drawList()
-  for (const a of entries.querySelectorAll<HTMLAnchorElement>('a.note')) a.ariaCurrent = page && a.hash === address(page.note.id) ? 'page' : null
-}
-function drawList() {
   const input = field.value.trim()
   $('scope').hidden = !page || !input && !only.checked
   $('tags-open').ariaPressed = String(tagsShown && !input)
   if (input && only.checked && page) showPageHits(page.note, input)
   else if (input) showFound(input)
   else if (tagsShown) showTags()
-  else {
-    const all = [...notes.values()].sort(byTitle)
-    draw(['all', last, all.map(n => [n.id, n.path])], () => [
-      ...last ? [button(`Letzte Suche: ${last}`, () => searchFor(last))] : [],
-      ...all.map(note => titleLink(note, [baseName(note.path)], folderOf(note.path))),
-      ...all.length ? [] : [el('p', 'muted', 'Noch keine Notizen.')]
-    ])
-  }
+  else showAll()
+}
+function showAll() {
+  const all = allNotes()
+  put('before', ['all', last], () => last ? [button(`Letzte Suche: ${last}`, () => searchFor(last))] : [])
+  put('after', ['all', !all.length], () => all.length ? [] : [el('p', 'muted', 'Noch keine Notizen.')])
+  fill(all, () => ({
+    length: all.length, key: i => all[i].id, kind: i => String(all[i].path.includes('/')),
+    look: i => ({ sign: all[i].path, draw: () => titleLink(all[i], [baseName(all[i].path)], folderOf(all[i].path)) })
+  }))
 }
 
 function showTags() {
   const all = allTags()
-  draw(['tags', all], () => all.length ? all.map(tagButton) : [el('p', 'muted', 'Noch keine Tags. Ein Tag schreibst du mit # davor, zum Beispiel #Idee.')])
+  put('before', ['tags'], () => [])
+  put('after', ['tags', !all.length], () => all.length ? [] : [el('p', 'muted', 'Noch keine Tags. Ein Tag schreibst du mit # davor, zum Beispiel #Idee.')])
+  fill(all, () => ({ length: all.length, key: i => all[i].key, look: i => ({ sign: JSON.stringify(all[i]), draw: () => tagButton(all[i]) }) }))
 }
 function tagButton({ name, count }: TagCount) {
   const depth = name.split('/').length - 1
@@ -125,36 +139,54 @@ function showFound(input: string) {
   // While a tag is being typed, those it may become.
   const typed = nameKey(input.slice(1))
   const tags = /^#[^\s#]+$/.test(input) ? allTags().filter(t => t.key.includes(typed) && t.key !== typed).slice(0, 8) : []
-  const rows = found.slice(0, limit).map(({ note }) => {
-    const content = known.get(note)!
-    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).map(l => baseName(l.from.path))
-    const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
-    return { note, text: content.text, below, lines: byLine(content.text, hitsIn(content, query)) }
-  })
-  const missing = [...notes.values()].filter(n => !known.has(n)).length
-  draw(['found', input, tags, found.length, missing, limit, rows.map(r => [r.note.id, r.note.path, r.below, opened.has(r.note.id), r.lines.map((h, i) => i < PLACES || opened.has(r.note.id) ? [h, snippetKey(r.text, h)] : 0)])], () => [
+  const missing = notes.size - known.size
+  put('before', ['found', input, tags, found.length, missing], () => [
     ...tags.map(tagButton),
     el('p', 'muted', found.length ? count(found.length, 'Notiz', 'Notizen') : 'Nichts gefunden.'),
-    ...missing ? [el('p', 'muted', `Noch nicht durchsucht: ${count(missing, 'Notiz', 'Notizen')}`)] : [],
-    ...rows.map(({ note, text, below, lines }) => el('div', 'source',
-      titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id))),
-      ...placesOf(note.id, note, text, lines, hits => leave(() => settings.openNote(note.id, hits[0].from, hits))))),
-    ...found.length > limit ? [button('Mehr anzeigen', () => { limit += NOTES; showList() })] : []
+    ...missing ? [el('p', 'muted', `Noch nicht durchsucht: ${count(missing, 'Notiz', 'Notizen')}`)] : []
   ])
+  const look = (note: Note) => {
+    const content = known.get(note)
+    // Deleted a moment ago.
+    if (!content) return { sign: '', draw: () => el('div', 'source', titleLink(note, [baseName(note.path)], folderOf(note.path))) }
+    const { text } = content
+    const embedding = linksTo(note).filter(l => l.places.some(p => p.embed)).map(l => baseName(l.from.path))
+    const below = [folderOf(note.path), embedding.length ? `eingebettet in ${embedding.slice(0, 2).join(', ')}${embedding.length > 2 ? ` und ${embedding.length - 2} mehr` : ''}` : ''].filter(Boolean).join(' · ')
+    const lines = byLine(text, hitsIn(content, query))
+    return {
+      sign: signOf([input, note.path, below], note.id, text, lines),
+      draw: () => el('div', 'source',
+        titleLink(note, inName(baseName(note.path), hitsInName(baseName(note.path), query)), below, () => leave(() => settings.openNote(note.id))),
+        ...placesOf(note.id, note, text, lines, hits => leave(() => settings.openNote(note.id, hits[0].from, hits))))
+    }
+  }
+  source = undefined
+  list.show({ length: Math.min(limit, found.length), total: found.length, key: i => found[i].note.id, look: i => look(found[i].note) })
+  put('after', ['found', found.length > limit], () => found.length > limit ? [button('Mehr anzeigen', () => { limit += NOTES; showList() })] : [])
 }
 /** A line that has changed must be drawn again, even if the places in it are the same. */
-const snippetKey = (text: string, [{ from }]: Hit[]) => text.slice(Math.max(0, from - 60), from + 160)
+const signOf = (what: unknown[], key: string, text: string, lines: Hit[][]) =>
+  JSON.stringify([what, opened.has(key), lines.map((hits, i) => i < PLACES || opened.has(key) ? [hits, text.slice(Math.max(0, hits[0].from - 60), hits[0].from + 160)] : 0)])
 
 function showPageHits(note: Note, input: string) {
   const parts = partsOf(note).map(part => ({ part, text: known.get(part.note)!.text, hits: hitsInPart(part, input) })).filter(p => p.hits.length)
     .map(p => ({ ...p, key: `${p.part.note.id} ${p.part.from}`, lines: byLine(p.text, p.hits) }))
   const sum = parts.reduce((n, p) => n + p.hits.length, 0)
-  draw(['page', input, note.id, sum, parts.map(({ part, text, key, lines }) => [key, part.note.path, part.steps, opened.has(key), lines.map((h, i) => i < PLACES || opened.has(key) ? [h, snippetKey(text, h)] : 0)])], () => [
-    el('p', 'muted', sum ? count(sum, 'Stelle', 'Stellen') : known.has(note) ? 'Nichts gefunden.' : 'Wird geladen …'),
-    ...parts.map(({ part, text, key, lines }) => el('div', 'source',
-      titleLink(part.note, [baseName(part.note.path)], part.steps.length ? 'eingebettet' : 'diese Seite', () => reveal(part, lines[0])),
-      ...placesOf(key, part.note, text, lines, hits => reveal(part, hits))))
-  ])
+  put('before', ['page', sum, known.has(note)], () => [el('p', 'muted', sum ? count(sum, 'Stelle', 'Stellen') : known.has(note) ? 'Nichts gefunden.' : 'Wird geladen …')])
+  put('after', ['page'], () => [])
+  source = undefined
+  list.show({
+    length: parts.length, key: i => `${parts[i].key} ${parts[i].part.to}`,
+    look: i => {
+      const { part, text, key, lines } = parts[i]
+      return {
+        sign: signOf([input, part.note.path, part.steps], key, text, lines),
+        draw: () => el('div', 'source',
+          titleLink(part.note, [baseName(part.note.path)], part.steps.length ? 'eingebettet' : 'diese Seite', () => reveal(part, lines[0])),
+          ...placesOf(key, part.note, text, lines, hits => reveal(part, hits)))
+      }
+    }
+  })
 }
 
 /** Goes to a place in the page, also inside of the notes embedded in it. */
@@ -211,7 +243,8 @@ export function pageShown(now: typeof page) {
   const other = now?.note !== page?.note
   page = now
   if (other && only.checked) { only.checked = false; field.value = '' }
-  showList()
+  // What was found stays the same.
+  if (field.value.trim() && !only.checked) { $('scope').hidden = !page; markOpen() } else showList()
 }
 
 field.oninput = () => { limit = NOTES; opened.clear(); showList(); entries.scrollTop = 0 }

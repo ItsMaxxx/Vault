@@ -7,9 +7,9 @@ import { files, fileName, linkTo } from './files'
 import { formatDate } from './fill'
 import { insertBlock, inside, setHeading, toggleBullets, toggleNumbers, toggleQuote, toggleTask, wrapLink } from './format'
 import { allTags } from './index'
-import { fittingNotes, linkToNote, MOST, recentNotes } from './names'
+import { bestOf, fittingNotes, MOST, recentNotes } from './names'
 import { askProperty } from './panel'
-import { allowedPath, baseName, findNote, folderOf, getNote, nameKey, pathOf } from './notes'
+import { allowedPath, baseName, findNote, folderOf, getNote, linkToNote, nameKey, pathOf } from './notes'
 import { fitsName } from './search'
 import { findSection, loose, rowsOf } from './section'
 import { tagAt } from './tags'
@@ -55,12 +55,12 @@ function noteOptions(open: Open): LinkOption[] {
     apply: (view, _, from) => complete(view, from, linkToNote(note), alias), goOn: () => linkToNote(note)
   })
   if (!typed) return recentNotes().map(note => option(note))
-  const found = fittingNotes(typed).map(({ note, score, alias }) => ({ score, option: option(note, alias) }))
+  const found = fittingNotes(typed).map(({ note, score, alias }) => ({ score, title: alias || baseName(note.path), option: () => option(note, alias) }))
   for (const { path } of files.values()) {
     const { score } = fitsName(typed, path)
-    if (score) found.push({ score: score / 2, option: { label: fileName(path), detail: [folderOf(path), 'Anhang'].filter(Boolean).join(' · '), apply: (view, _, from) => complete(view, from, linkTo(path)) } })
+    if (score) found.push({ score: score / 2, title: fileName(path), option: () => ({ label: fileName(path), detail: [folderOf(path), 'Anhang'].filter(Boolean).join(' · '), apply: (view, _, from) => complete(view, from, linkTo(path)) }) })
   }
-  const out = found.sort((a, b) => b.score - a.score || a.option.label.localeCompare(b.option.label, 'de')).slice(0, MOST).map(f => f.option)
+  const out = bestOf(found).map(f => f.option())
   if (!findNote(typed) && allowedPath(pathOf(typed))) out.push({ label: typed, detail: 'gibt es noch nicht', apply: (view, _, from) => complete(view, from, typed) })
   return out
 }

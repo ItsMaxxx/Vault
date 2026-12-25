@@ -4,18 +4,18 @@ import { createEditor, destroyEditor } from './editor'
 import { download, fileName, files, keepsAll, keptStatus, leftFiles, setKeepsAll, waitingCount } from './files'
 import { noteLink, pageShown, searchFor, showList } from './finder'
 import { allRead, linksTo, onIndex } from './index'
-import { address, allowedPath, baseName, findNote, folderOf, getNote, isBase, nameKey, pathOf, stem } from './notes'
+import { address, allowedPath, baseName, byTitle, findNote, folderOf, getNote, isBase, noteAt, pathOf, stem } from './notes'
 import { NEW_BASE } from './base-view'
 import { askProperty, focusText } from './panel'
 import { remember } from './names'
 import './quick'
 import { showWords, wordsLater } from './bar'
+import * as probe from './probe'
 import { showHits } from './reveal'
-import { byTitle } from './search'
 import { isFile } from './render'
 import { findSection, guard, unguarded } from './section'
 import { agrees } from './shared'
-import { create, leftovers, named, Note, notes, onNames, onVault, onVaults, ready, start, startAgain, sync, textOf, unsentCount } from './sync'
+import { create, leftovers, named, Note, noteOf, notes, onNames, onVault, onVaults, ready, start, startAgain, sync, textOf, undone, unsentCount } from './sync'
 import { $, askName, button, count, cover, drop, el, info, layers, lift, online, showInfo, storage, toast, uncover } from './ui'
 import { Hit, live, settings } from './views'
 import { followLogin, signIn } from './account'
@@ -63,7 +63,7 @@ settings.openLink = ({ name, anchor, url, tag }, view, aside) => {
   if (tag) return void searchFor(`#${tag}`)
   if (url) return void open(url, '_blank', 'noopener,noreferrer')
   const text = live.get(view)
-  const note = name ? findNote(name) : [...notes.values()].find(n => n.text === text)
+  const note = name ? findNote(name) : noteOf(text)
   if (note && aside) open(`/${address(note.id, anchor)}`, '_blank')
   else if (note) go(note.id, anchor)
   else if (isFile(name)) settings.openFile({ name, anchor })
@@ -216,8 +216,8 @@ attachButton($('sheet-attach'), () => sheetOpen?.view)
 $('properties').onclick = () => { if (page) askProperty($('properties'), page.view) }
 
 onVaults.add(() => showPage())
-onNames.add(() => {
-  showList()
+onNames.add(({ names }) => {
+  if (names) showList()
   showPage()
   const note = sheetOpen && notes.get(sheetOpen.note.id)
   if (!sheetOpen || note === sheetOpen.note) return
@@ -234,7 +234,7 @@ $('new').onclick = async () => {
   if (name) await settings.addNote(name)
 }
 settings.addNote = async name => {
-  const same = [...notes.values()].find(n => nameKey(n.path) === nameKey(pathOf(name)))
+  const same = noteAt(pathOf(name))
   if (same) toast('Diese Notiz gibt es schon.')
   await go((same ?? make(name)).id)
   if (page && !isBase(page.note.path)) focusText(page.view, false)
@@ -265,20 +265,19 @@ const megabytes = (bytes: number) => bytes && bytes < 1e5 ? 'unter 0,1 MB' : `${
 function showStatus() {
   let wrong = 0
   for (const [view, text] of live) if (!agrees(view, text)) wrong++
-  const all = [...notes.values()]
-  const refused = all.filter(n => n.refused)
-  const storing = all.some(n => n.storing)
-  const unsent = unsentCount() + all.filter(n => n.isNew).length
+  const refused = undone.refused.size
+  const storing = undone.storing.size
+  const unsent = unsentCount() + undone.isNew.size
   const local = unsent ? `${count(unsent, 'Änderung', 'Änderungen')} nur auf diesem Gerät` : ''
-  const missing = all.filter(n => !n.complete && !n.isNew).length
+  const missing = undone.incomplete.size
   const attached = waitingCount()
-  const { all: allFiles, here, full } = keptStatus()
-  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused.length || old.length || oldFiles.length
+  const { all: allFiles, here, full } = sync.state === 'online' && !missing && keepsAll() ? keptStatus() : { all: 0, here: 0, full: false }
+  const bad = wrong || guard.breaches || sync.broken || sync.state === 'reset' || refused || old.length || oldFiles.length
   const text = [
     wrong || guard.breaches ? 'Fehler in der Anzeige, bitte neu laden' : '',
     sync.broken ? 'Dieses Gerät kann nichts speichern' : '',
     sync.state === 'reset' ? 'Server-Datenbank wurde zurückgesetzt, Abgleich angehalten' : '',
-    refused.length ? `${count(refused.length, 'Notiz nimmt', 'Notizen nimmt')} der Server nicht an` : '',
+    refused ? `${count(refused, 'Notiz nimmt', 'Notizen nimmt')} der Server nicht an` : '',
     old.length || oldFiles.length ? 'Ungesicherte Notizen aus einem früheren Vault' : '',
     sync.state === 'connecting' ? 'Verbinde …' : sync.state === 'offline' ? 'Keine Verbindung' : '',
     sync.state === 'signedout' || sync.state === 'setup' ? 'Abgemeldet' : '',
@@ -290,7 +289,7 @@ function showStatus() {
       return `„${v.name}“: ${count(notes + files, 'Änderung', 'Änderungen')} nur auf diesem Gerät`
     }),
     sync.state === 'online' && missing ? `${count(missing, 'Notiz wird', 'Notizen werden')} geladen` : '',
-    sync.state === 'online' && !missing && keepsAll() && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
+    sync.state === 'online' && !full && here < allFiles ? `${count(allFiles - here, 'Anhang wird', 'Anhänge werden')} geladen` : '',
     sync.state === 'online' && !storing && !unsent && !attached && !missing && !bad && !elsewhere.size ? 'Alles auf dem Server' : '',
     sync.problems.length ? count(sync.problems.length, 'Hinweis zum Ordner', 'Hinweise zum Ordner') : '',
     import.meta.env.MODE === 'test' ? `geöffnet in ${openedIn} ms` : ''
@@ -318,7 +317,7 @@ sync.onSignin = name => toast(`Neu angemeldet: ${name}. Warst du das nicht? Dann
 $('signin').onclick = signIn
 
 status.onclick = () => {
-  const refused = [...notes.values()].filter(n => n.refused)
+  const refused = [...undone.refused]
   showInfo('Stand',
     el('p', '', status.textContent!),
     ...sync.state === 'signedout' ? [el('p', '', 'Du kannst weiterlesen und weiterschreiben. Gesendet und geholt wird wieder, sobald du dich anmeldest.')] : [],
@@ -389,4 +388,4 @@ async function lookBack() {
 for (const known of [onVault, onVaults]) known.add(() => { lookBack().catch(console.warn) })
 start().catch(error => { console.error(error); sync.broken = true; showStatus() })
 
-if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded } })
+if (import.meta.env.MODE === 'test') Object.assign(window, { vault: { live, getNote, guard, unguarded, ...probe } })

@@ -1,5 +1,5 @@
 import { chromium, Page } from '@playwright/test'
-import { cp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from './fixture'
 import { create, device, editor, has, openAt, openNote, saved, status, stored, text, type, wake, wire } from './page'
@@ -659,6 +659,33 @@ test('an open window sends what a closed one without connection left behind', as
   await expect.poll(() => text(other, 'Neue Idee'), { timeout: 10_000 }).toBe('')
   await has(other, 'Schlafdruck', 'Hinterlassen')
   await saved(page)
+})
+
+test('a new note of a closed window is found although the clock was set back', async ({ page, context, server }) => {
+  await server.start()
+  await page.addInitScript(() => {
+    const now = performance.now.bind(performance)
+    performance.now = () => now() + ((window as any).ahead ?? 0)
+  })
+  await openAt(page, server)
+  await saved(page)
+  // All numbers are looked at once at the start, and then once a minute.
+  await page.waitForTimeout(2500)
+  const second = await context.newPage()
+  await second.addInitScript(() => { const now = Date.now; Date.now = () => now() - 864e5 })
+  const line = await wire(second)
+  await openAt(second, server)
+  await saved(second)
+  await line.cut()
+  await create(second, 'Von gestern')
+  await stored(second)
+  await second.close()
+  await page.waitForTimeout(5000)
+  expect(await text(page, 'Von gestern')).toBeUndefined()
+  await page.evaluate(() => { (window as any).ahead = 61_000 })
+  await expect.poll(() => text(page, 'Von gestern'), { timeout: 10_000 }).toBe('')
+  await saved(page)
+  await expect.poll(() => readFile(join(server.notes, 'Von gestern.md'), 'utf8').catch(() => undefined)).toBe('')
 })
 
 test('a note deleted elsewhere disappears from all windows although one is slower', async ({ page, context, browser, server }) => {

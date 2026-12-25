@@ -10,7 +10,7 @@ import { isPicture, picture } from './pictures'
 import { focusAt, follow, linkIn } from './preview'
 import { shownNumber } from './properties'
 import { element, linkAttributes, linkText, renderWords } from './render'
-import { notes } from './sync'
+import { noteOf } from './sync'
 import { button, count, date, el } from './ui'
 import { host, live, measure, settings } from './views'
 
@@ -108,7 +108,7 @@ class BaseView {
     const text = widget.self ?? view.state.facet(host).text
     const { all, find, of } = library()
     const shown = base && this.wantedView(base)
-    const self = [...notes.values()].find(n => n.text === text)
+    const self = noteOf(text)
     const groups = shown && !shown.wrong ? runView(base, shown, all, of(self), find) : []
     const total = groups.reduce((sum, g) => sum + g.rows.length, 0)
     const { wanted, key } = widget
@@ -119,8 +119,9 @@ class BaseView {
     ].filter(Boolean)
     const most = whole.has(key) ? Infinity : MOST
 
-    // The definition, and everything that comes from the notes.
-    const now = JSON.stringify([this.read, widget.editAt, view.state.readOnly, problems, shown?.name, total, most, groups.map(g => [g.value === undefined ? 0 : signOf(g.value), g.rows.map(r => [r.file.path, signOf(r.image), r.values.map(signOf)])])])
+    // The definition, and everything that comes from the notes, as far as it is drawn.
+    const now = JSON.stringify([this.read, widget.editAt, view.state.readOnly, problems, shown?.name, total, most,
+      [...rowsOf(groups, most)].map(({ group: g, rows }) => [g.value === undefined ? 0 : signOf(g.value), g.rows.length, rows.map(r => [r.file.path, signOf(r.image), r.values.map(signOf)])])])
     if (now === this.drawn) return
     this.drawn = now
     this.notice.textContent = problems.join(' ')

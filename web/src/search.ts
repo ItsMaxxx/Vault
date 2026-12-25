@@ -1,7 +1,7 @@
 import { fold } from './fold'
 import { known } from './index'
-import { compareTitles, judge, places, Query, tagged, wordOf } from './match'
-import { findNote, isBase, nameKey } from './notes'
+import { judge, places, Query, tagged, wordOf } from './match'
+import { byTitle, findNote, isBase, nameKey } from './notes'
 import { isFile } from './render'
 import { embedIn, findSection, MAX_DEPTH } from './section'
 import { Note } from './sync'
@@ -10,7 +10,6 @@ import { Hit } from './views'
 
 // Searches the notes on this device. What can be written into the field: docs/speichern-und-abgleich.md, "Suchen".
 
-export const byTitle = (a: Note, b: Note) => compareTitles(a.path, b.path)
 export interface Found { note: Note; score: number }
 
 /** All notes that fit, the best first. */
@@ -91,9 +90,9 @@ function fits(word: string, name: string): number {
 }
 
 /** How well what was typed fits to a note or file. `alias` is the one that fits better than the name. */
-export function fitsName(input: string, path: string, aliases: string[] = []): { score: number; alias?: string } {
-  const typed = fold(input.trim()).text
-  const whole = fold(path).text
+export const fitsName = (input: string, path: string, aliases?: string[]) => fitsFolded(fold(input.trim()).text, fold(path).text, aliases)
+/** The same for what is folded already. */
+export function fitsFolded(typed: string, whole: string, aliases: string[] = []): { score: number; alias?: string } {
   const name = whole.split('/').pop()!
   const others = aliases.map(alias => ({ alias, text: fold(alias).text }))
   let score = 0, alias: string | undefined

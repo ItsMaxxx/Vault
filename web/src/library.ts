@@ -1,6 +1,6 @@
 import { DateValue, FileLike, fromProperty, LinkValue, ObjectValue, property, Value } from './expression'
 import { FileInfo, files, findFile } from './files'
-import { Content, known } from './index'
+import { Content, known, linkingTo } from './index'
 import { findNote, nameKey, stem } from './notes'
 import { valuesOf, isListKey, Property } from './properties'
 import { Note } from './sync'
@@ -26,25 +26,12 @@ export function library(): Library {
     return file && byFile.get(file)
   }
   const link = (target: string) => new LinkValue(target, undefined, find(target.split('#')[0]))
-  /** Who leads to whom, asked for only if a base wants to know. */
-  let leading: Map<FileLike, Set<Note>> | undefined
-  const backlinks = (to: FileLike) => {
-    if (!leading) {
-      leading = new Map()
-      for (const [from, { links }] of known) {
-        for (const { name } of links) {
-          const target = name && find(name)
-          if (target && target !== byNote.get(from)) leading.set(target, (leading.get(target) ?? new Set()).add(from))
-        }
-      }
-    }
-    return [...leading.get(to) ?? []].map(note => link(stem(note.path)))
-  }
+  const backlinks = (to: FileLike) => linkingTo(to.path, name => find(name) === to).filter(({ from }) => byNote.get(from) !== to).map(({ from }) => link(stem(from.path)))
 
   const ofNote = (note: Note, content: Content): FileLike => {
     let read: Record<string, Value> | undefined
     const properties = () => read ??= Object.fromEntries(content.properties.map(p => [p.key, fromProperty(valueIn(p), find)]))
-    const tags = content.tags.map(t => nameKey(t.name))
+    let tags: string[] | undefined
     const links = (embed: boolean) => content.links.filter(l => l.name && l.embed === embed).map(l => link(l.name + (l.anchor && `#${l.anchor}`)))
     const self: FileLike = {
       path: note.path,
@@ -64,7 +51,7 @@ export function library(): Library {
       },
       properties,
       property: name => property(properties(), name),
-      hasTag: wanted => wanted.some(w => { const key = nameKey(w.replace(/^#/, '')); return tags.some(t => t === key || t.startsWith(`${key}/`)) }),
+      hasTag: wanted => (tags ??= content.tags.map(t => nameKey(t.name))).length > 0 && wanted.some(w => { const key = nameKey(w.replace(/^#/, '')); return tags!.some(t => t === key || t.startsWith(`${key}/`)) }),
       hasLink(to) {
         const target = to instanceof LinkValue ? to.file ?? to.target : typeof to === 'string' ? find(to.replace(/^\[\[|\]\]$/g, '').split(/[#|]/)[0]) ?? to : to
         return typeof target === 'string' ? content.links.some(l => nameKey(l.name) === nameKey(target)) : target !== null && content.links.some(l => l.name && find(l.name) === target)

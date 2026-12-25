@@ -46,12 +46,14 @@ web/                   Website; darin src/
                        fold.ts       Vergleich ohne Groß/Klein und Akzente
                        match.ts      welche Notiz zu einer Suche passt, nach denselben Regeln wie vault-md
                        search.ts     Suche in Texten und Namen, finder.ts die Liste neben der Notiz,
+                                     rows.ts zeichnet von langen Listen nur, was in der Nähe des Bildschirms ist,
                                      quick.ts der Schnellöffner, reveal.ts zeigt eine Fundstelle
                        history.ts    Verlauf einer Notiz, compare.ts das Fenster zum Vergleichen, diff.ts findet die Unterschiede,
                                      writers.ts sagt, wer welche Stelle geschrieben hat
                        marks.ts      Stände des ganzen Vaults, trash.ts Papierkorb, server.ts fragt den Server und meldet Fehler
                        paths.ts      was der Pfad einer Notiz sagt
-                       names.ts      welche Notiz jemand meint, und der kürzeste Link zu ihr
+                       notes.ts      alle Namen: welche Notiz ein Link meint, der kürzeste Link, die Reihenfolge der Liste
+                       names.ts      welche Notiz jemand meint, der ein paar Buchstaben tippt
                        suggest.ts    Vorschläge nach `[[`, `#` und `/`
                        format.ts     Formatieren, Listen, Tab; bar.ts die Leiste dazu und die Wörterzahl
                        templates.ts  Vorlagen einfügen, fill.ts füllt sie aus
@@ -317,10 +319,10 @@ Beim Öffnen lädt ein Fenster alles in einer Transaktion in den Speicher (Eintr
 - Nach `welcome`: neue Notizen anlegen, dann Ausstehendes senden, dann alle nicht vollständigen Notizen mit PULL holen. So sind alle Notizen auch ohne Netz da.
 - Höchstens 20 PULL sind gleichzeitig ohne Antwort, und die geöffnete Notiz kommt immer als nächste dran. So wartet sie auf einer langsamen Leitung nicht hinter allen anderen.
 - Unter dem Ausstehenden sind auch Änderungen anderer Fenster. Das Fenster nimmt sie zuerst in seinen Speicher auf, denn der Server schickt sie ihm nicht zurück.
-- Alle 2 Sekunden sieht jedes Fenster nach, ob andere etwas ausstehen haben: Änderungen oder neue Notizen. Steht dasselbe beim nächsten Mal noch da, ist das andere Fenster geschlossen oder ohne Verbindung, und dieses übernimmt es wie nach `welcome`.
+- Alle 2 Sekunden sieht jedes Fenster nach, ob andere etwas ausstehen haben: Änderungen oder neue Notizen. Steht dasselbe beim nächsten Mal noch da, ist das andere Fenster geschlossen oder ohne Verbindung, und dieses übernimmt es wie nach `welcome`. Dafür liest es nicht alle Notizen: Die Nummer einer Notiz beginnt mit der Zeit, zu der sie entstand, also reichen die Nummern seit dem letzten Mal, mit einer Minute Spielraum. Weil eine Uhr auch zurückgestellt werden kann, sieht es einmal in der Minute alle Nummern durch.
 - Bei `doc` für eine nicht vollständige Notiz: sofort PULL. `doc` erhöht nie die gespeicherte `seq` der Notiz, weil es keinen Inhalt bringt.
 - UPDATE für eine nicht vollständige Notiz wird verworfen. Das DIFF kommt später und enthält es.
-- Ein DIFF speichert nicht den Unterschied, sondern den ganzen Stand, den das Fenster danach hat, zusammen mit der `seq` in einer Transaktion. Eigene Änderungen, die noch nicht gespeichert sind, werden vorher mit `pending: 1` gespeichert; gelingt das nicht, bleibt der alte Stand.
+- Ein DIFF speichert nicht den Unterschied, sondern den ganzen Stand, den das Fenster danach hat, zusammen mit der `seq` in einer Transaktion. Eigene Änderungen, die noch nicht gespeichert sind, werden vorher mit `pending: 1` gespeichert; gelingt das nicht, bleibt der alte Stand. Kommen viele DIFF hintereinander, stehen mehrere Notizen in einer Transaktion: Während eine läuft, sammeln sich die nächsten, höchstens etwa 100. Dass alles geladen ist, sagt die Website erst, wenn es auch gespeichert ist.
 - UPDATE und ACK schreiben Eintrag und `seq` in einer Transaktion. Die `seq` steigt nur, wenn die Notiz vollständig ist und die Zeile in `docs` noch da ist und mindestens die `seq` hat, die das Fenster vorher im Speicher hatte; sonst bleibt sie, wie sie ist, und die Notiz wird beim nächsten Mal geholt.
 - Fehlt eine Notiz im `welcome` oder kommt `gone`: lokal entfernen, aber nur, wenn nichts aussteht und die gespeicherte `seq` nicht neuer ist als alles, was dieses Fenster auf dieser Verbindung gesehen hat. Steht etwas aus, bleibt alles liegen und wird gesendet, auch wenn es aus einem anderen Fenster stammt. Kennt der Server es schon, antwortet er wieder mit `gone`.
 - Hat ein anderes Fenster die Notiz so entfernt, während dieses ohne Verbindung weiterschreibt, wäre eine einzelne Änderung ohne den Rest des Textes nicht mehr lesbar. Fehlt nach dem Speichern die Zeile in `docs`, bekommt der Eintrag deshalb den ganzen Text. Trifft ein Fenster doch auf eine Änderung, zu der der Rest überall fehlt, hängt es an den Text der Notiz an, was sich davon noch lesen lässt.
@@ -344,6 +346,10 @@ Am Rand einer Zeile steht die Schreibmarke immer außerhalb ausgeblendeter Zeich
 **Links.** Ein Klick oder Tipp öffnet, wohin der Link führt. Steht die Schreibmarke darin, ist er Text: dann mit Strg oder mit Alt+Enter. Führt er zu einer Notiz, die es nicht gibt, bietet die Website an, sie anzulegen; von allein geschieht das nie. Ins Internet führen nur `http`, `https`, `mailto`, `tel` und `obsidian`, immer in einem neuen Tab, der nichts über Vault erfährt. Eine Überschrift wird wie in Obsidian auch gefunden, wenn im Link Satzzeichen fehlen.
 
 **Verlinkt von.** Unter jeder Notiz steht, welche anderen hierher verlinken, mit der Zeile um den Link. Das berechnet jedes Gerät selbst aus den Notizen, die es hat, also auch ohne Verbindung.
+
+**Alle Notizen zusammen.** Was über alle Notizen gefragt wird (Namen, Reihenfolge, wer wohin verlinkt, Tags), rechnet das Gerät nicht jedes Mal neu aus, sondern hält es mit jeder Änderung aktuell. Es muss immer dasselbe sein wie neu gezählt; das prüft ein Test mit zufälligen Änderungen (`kept.spec.ts`). Namen gelten sofort, der Inhalt eines Textes nach etwa einer halben Sekunde. Gelesen werden die Texte in kurzen Stücken, damit die Seite dabei benutzbar bleibt, und jede Notiz nur einmal, auch wenn noch weitere ankommen.
+
+**Lange Listen.** Bis 500 Einträge steht die ganze Liste in der Seite. Darüber sind es nur die Einträge auf dem Bildschirm, etwa eine Bildschirmhöhe darüber und darunter, der erste, der letzte und die Nachbarn des Eintrags mit dem Tastaturfokus (`rows.ts`). Tab führt deshalb durch alle, und ein Vorleseprogramm erfährt die Nummer des Eintrags und wie viele es sind. Was oben auf dem Bildschirm steht, bleibt dort, wenn darüber Notizen dazukommen oder verschwinden, und die Liste ist beim nächsten Öffnen an derselben Stelle.
 
 **Suchen.** Gesucht wird auf dem Gerät, denn es hat alle Notizen; der Server hat damit nichts zu tun, und ohne Verbindung geht dasselbe. Sollte ein Gerät einmal nicht mehr alle Notizen bekommen (Rechte, fremder Rechner), sucht es nur in denen, die es hat. Neues ist nach etwa einer halben Sekunde auffindbar, in sehr langen Notizen nach ein paar Sekunden. Fehlen noch Notizen, sagt die Liste, wie viele.
 

@@ -15,7 +15,7 @@ export type Query = Term[][]
 /** What is searched in of a note. */
 export type Searched = Pick<Content, 'text' | 'folded' | 'aliases' | 'tags'>
 
-const byName = new Intl.Collator('de', { numeric: true })
+export const byName = new Intl.Collator('de', { numeric: true })
 /** The order of notes, by their paths. */
 export const compareTitles = (a: string, b: string) => byName.compare(baseName(a), baseName(b)) || byName.compare(a, b)
 

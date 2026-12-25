@@ -451,6 +451,9 @@ async function measureDevice(server, results, kind) {
   const slow = rate => kind === 'phone' ? cdp.send('Emulation.setCPUThrottlingRate', { rate }) : undefined
   await slow(SLOWER)
   results.set('Vergleichsrechnung in der Seite (ms)', await page.evaluate(`(${calibrate})()`))
+  /** Seconds of a processor the page has used, not counting threads of the browser. Other programs hardly change it. */
+  await cdp.send('Performance.enable')
+  const used = async () => (await cdp.send('Performance.getMetrics')).metrics.find(m => m.name === 'ThreadTime').value
   const line = await Line.open(server)
   const id = name => line.find(MARKS[name])
   const at = name => `#${server.vault}/${id(name)}`
@@ -469,11 +472,16 @@ async function measureDevice(server, results, kind) {
   const allSearched = () => /^Nichts gefunden\.$/.test(document.getElementById('entries').textContent) && Math.round(performance.now())
   /** From the start of the page: list, open note, everything there, everything read. Returns how far it got. */
   const begin = async (prefix, go) => {
-    const from = performance.now(), load = busy()
+    const from = performance.now(), load = busy(), before = await used()
     const got = {}
     const reach = async (name, fits) => {
       const left = Math.max(1000, LIMIT - since(from))
       got[name] = await results.step(`${prefix}: ${name} (ms)`, () => until(fits, undefined, left), left)
+      await results.step(`${prefix}: ${name}, Prozessorzeit der Seite (s)`, async () => {
+        const now = await used()
+        // A new address may get a new process.
+        return Math.round(10 * (now < before ? now : now - before)) / 10
+      })
     }
     const all = async () => {
       await go()

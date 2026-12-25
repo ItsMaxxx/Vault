@@ -1,22 +1,27 @@
 import { EditorView } from '@codemirror/view'
 import { addProperties, fillIn } from './fill'
 import { frontMatter } from './links'
-import { baseName } from './notes'
-import { byTitle } from './search'
+import { allNotes, baseName } from './notes'
 import { visibleRange } from './section'
-import { Note, notes, textNow } from './sync'
+import { Note, noteOf, textNow } from './sync'
 import { toast } from './ui'
 import { live } from './views'
 
 // Notes in a folder called "Vorlagen" or "Templates" can be put into others.
 
-export const templates = (): Note[] => [...notes.values()].filter(n => n.path.split('/').slice(0, -1).some(folder => /^(vorlagen?|templates?)$/i.test(folder))).sort(byTitle)
+let all: readonly Note[] = [], found: Note[] = []
+export function templates(): Note[] {
+  const now = allNotes()
+  if (now !== all) found = now.filter(n => /(^|\/)(vorlagen?|templates?)\//i.test(n.path))
+  all = now
+  return found
+}
 
 /** Puts a template at this place. Its properties go to the top of the note. */
 export function insertTemplate(view: EditorView, template: Note, from: number, to: number) {
   if (!template.loaded) return toast('Diese Vorlage wird noch geladen.')
   const text = live.get(view)
-  const note = [...notes.values()].find(n => n.text === text)
+  const note = noteOf(text)
   const filled = fillIn(textNow(template), note ? baseName(note.path) : '', new Date())
   const length = frontMatter(filled)
   const body = filled.slice(length).replace(/\n$/, '')

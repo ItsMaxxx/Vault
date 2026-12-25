@@ -2,7 +2,7 @@ import { EditorView } from '@codemirror/view'
 import * as Y from 'yjs'
 import { add, linked, linkTo, MAX_SIZE } from './files'
 import { isPicture } from './pictures'
-import { Note, notes } from './sync'
+import { noteOf } from './sync'
 import { button, drop, el, info, showInfo, toast } from './ui'
 import { live } from './views'
 
@@ -28,7 +28,7 @@ function pastedName(type: string) {
 
 async function insertFiles(list: File[], place: Place | undefined, pasted = false) {
   if (!place) return toast('Hier lässt sich nichts einfügen.')
-  const note: Note | undefined = [...notes.values()].find(n => n.text === place.text)
+  const note = noteOf(place.text)
   if (!note) return toast('Diese Notiz gibt es nicht mehr.')
   const wrong = (why: string, files: File[]) => { if (files.length) toast(`${why}: ${files.map(f => f.name).join(', ')}`) }
   const markdown = list.filter(f => /\.(md|base)$/i.test(f.name))
