@@ -848,6 +848,27 @@ fn files_with_the_same_size_and_time_that_trade_places_are_noticed() {
     assert_eq!(w.notes()["a.md"], w.files()["a.md"]);
 }
 
+/// Two changes in the same moment have the same time. Only a file that was left alone before it was read is not read again.
+#[test]
+fn a_change_right_after_the_first_import_is_noticed_without_another_size_or_time() {
+    for (age, noticed) in [(Duration::ZERO, true), (Duration::from_secs(3600), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        let put = |text: &str, time: SystemTime| {
+            fs::write(&file, text).unwrap();
+            File::options().write(true).open(&file).unwrap().set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+        };
+        let time = SystemTime::now() - age;
+        put("eins\n", time);
+        let db = Arc::<Mutex<Db>>::default();
+        let mut folder = Folder::open(dir.path(), Box::new(Store(db.clone()))).unwrap();
+        put("zwei\n", time);
+        (0..3).for_each(|_| folder.pass().unwrap());
+        let text = lock(&db).docs.values().next().unwrap().file.text.clone();
+        assert_eq!(text == "zwei\n", noticed);
+    }
+}
+
 /// The name still belongs to the other note, although it is spelled differently now.
 #[test]
 fn a_file_that_takes_the_place_of_another_one() {
@@ -1511,6 +1532,7 @@ struct Chaos {
     /// Lines that someone deleted, so nobody may expect them.
     dropped: HashSet<String>,
     crash_in: Option<usize>,
+    old_times: bool,
 }
 
 impl Chaos {
@@ -1570,6 +1592,15 @@ impl Chaos {
         }
     }
 
+    /// Some programs give a file the time it had elsewhere.
+    fn write(&self, file: &Path, text: &str) {
+        fs::write(file, text).unwrap();
+        if self.old_times {
+            let time = SystemTime::now() - Duration::from_secs(3600);
+            File::options().write(true).open(file).unwrap().set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+        }
+    }
+
     fn act_outside(&mut self) {
         let (path, other) = (self.path(), self.path());
         let (file, target) = (self.root.join(&path), self.root.join(&other));
@@ -1579,14 +1610,20 @@ impl Chaos {
         // Only the spelling changes, unless case matters here and both files exist.
         let respelled = path_key(&path) == path_key(&other) && fs::read_to_string(&target).ok() == text;
         match (self.rng.random_range(0..10), text) {
-            (0, None) => fs::write(&file, self.line()).unwrap(),
-            (0..=5, Some(text)) => fs::write(&file, self.edit(&text)).unwrap(),
+            (0, None) => {
+                let line = self.line();
+                self.write(&file, &line)
+            }
+            (0..=5, Some(text)) => {
+                let text = self.edit(&text);
+                self.write(&file, &text)
+            }
             (6..=7, Some(_)) if respelled || !target.exists() => fs::rename(&file, &target).unwrap(),
             (8, Some(text)) => {
                 self.drop_lines(&text);
                 fs::remove_file(&file).unwrap();
             }
-            (9, Some(text)) if !target.exists() => fs::write(&target, text).unwrap(),
+            (9, Some(text)) if !target.exists() => self.write(&target, &text),
             _ => {}
         }
     }
@@ -1623,6 +1660,7 @@ fn after_any_chaos_folder_and_notes_agree() {
             lines: 0,
             dropped: HashSet::new(),
             crash_in: None,
+            old_times: seed % 2 == 1,
         }));
         let hook = || {
             let chaos = chaos.clone();

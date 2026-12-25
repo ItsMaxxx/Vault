@@ -194,3 +194,53 @@ async fn a_history_is_exact_after_the_program_was_killed() {
     println!("{} versions survived 15 kills", known.len());
     assert!(known.len() > 100, "{}", known.len());
 }
+
+/// Many files share a transaction. None may be missing or be there twice afterwards, and none may be touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_folder_for_the_first_time_survives_every_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    let mut random = Random(9);
+    let mut files = HashMap::new();
+    for n in 0..1500 {
+        let folder = dir.path().join(format!("notes/{}", n % 7));
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = format!("Notiz {n}\n{}", "Wasser und Tee \n".repeat(random.below(40)));
+        std::fs::write(folder.join(format!("{n}.md")), &text).unwrap();
+        files.insert(format!("{}/{n}.md", n % 7), text);
+    }
+    let count = || {
+        let database = Connection::open(dir.path().join("state/vault.db")).unwrap();
+        // The program may have been killed before it had made any table.
+        database.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+    };
+    let mut partly = 0;
+    for _ in 0..12 {
+        let mut running = begin(dir.path(), &["--notes", "notes"]);
+        tokio::time::sleep(Duration::from_millis(60 + random.below(500) as u64)).await;
+        running.kill().unwrap();
+        running.wait().unwrap();
+        partly += usize::from((1..files.len() as i64).contains(&count()));
+    }
+    // What is still missing comes once a file has been the same for two rounds.
+    for _ in 0..10 {
+        let running = start(dir.path(), &["--notes", "notes"]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(running);
+        if count() >= files.len() as i64 {
+            break;
+        }
+    }
+    let database = Connection::open(dir.path().join("state/vault.db")).unwrap();
+    let mut query = database.prepare("SELECT path, state, (SELECT count(*) FROM revisions WHERE doc_id = docs.id) FROM docs").unwrap();
+    let docs = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    let docs: Vec<(String, Vec<u8>, i64)> = docs.map(Result::unwrap).collect();
+    assert_eq!(docs.len(), files.len());
+    for (path, state, revisions) in docs {
+        let text = files.remove(&path).expect("no note is there twice");
+        assert_eq!((Note::load(&state).unwrap().text(), revisions), (text.clone(), 1));
+        assert_eq!(std::fs::read_to_string(dir.path().join("notes").join(path)).unwrap(), text);
+    }
+    println!("{partly} of 12 kills came in the middle");
+    assert!(partly > 2, "{partly}");
+}

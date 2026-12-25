@@ -28,7 +28,7 @@ use vault_md::path::{free_path, path_key};
 
 use crate::accounts::Who;
 use crate::crdt::{Applied, Note, check};
-use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, OnDisk, Outcome, Times, WriteJob};
+use crate::folder::{Attachment, FolderDoc, FolderStore, Hash, Kept, NewFile, OnDisk, Outcome, Times, WriteJob};
 use authorship::Author;
 pub use history::Damaged;
 pub use since::{Changed, Changes, Known};
@@ -953,9 +953,19 @@ impl FolderStore for Handle {
     fn docs(&self) -> Result<Vec<FolderDoc>> {
         self.wait(|s| s.docs())
     }
+    fn version(&self) -> Result<Option<u64>> {
+        // Never the same for two states that anybody has seen, also after something was taken back.
+        self.wait(|s| Ok(Some(s.db.total_changes())))
+    }
     fn found(&self, path: &str, file: &TextFile, hash: Hash, times: Times) -> Result<Outcome> {
         let (path, file) = (path.to_owned(), file.clone());
         self.wait(move |s| s.found(&path, &file, hash, times))
+    }
+    fn found_all(&self, files: Vec<NewFile>) -> Vec<Result<Outcome>> {
+        let count = files.len();
+        let one = |s: &mut Store, f: NewFile| s.guarded(|s| s.found(&f.path, &f.file, f.hash, f.times));
+        let all = self.wait(move |s| Ok(files.into_iter().map(|f| one(s, f)).collect()));
+        all.unwrap_or_else(|_| (0..count).map(|_| Err(anyhow!("these files are not saved"))).collect())
     }
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()> {
         let file = file.clone();

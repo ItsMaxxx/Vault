@@ -141,15 +141,16 @@ pub fn start(dir: &Path, notes: &[&str]) -> (Running, u16) {
     (server, port)
 }
 
+/// The program as it begins. Nobody waits until it is ready.
+pub fn begin(dir: &Path, notes: &[&str]) -> Child {
+    let mut command = command(env!("CARGO_BIN_EXE_vault-server"));
+    command.args(["--port", "0", "--state", "state", "--web", "web"]).args(notes).current_dir(dir);
+    command.stdout(Stdio::piped()).spawn().unwrap()
+}
+
 /// Also returns as many lines as the program prints after its address.
 pub fn start_and_read(dir: &Path, notes: &[&str], lines: usize) -> (Running, u16, Vec<String>) {
-    let mut child = command(env!("CARGO_BIN_EXE_vault-server"))
-        .args(["--port", "0", "--state", "state", "--web", "web"])
-        .args(notes)
-        .current_dir(dir)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = begin(dir, notes);
     let mut line = String::new();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut before = Vec::new();

@@ -114,24 +114,24 @@ mod tests {
         }
 
         /// Paths, texts, and what the steps have kept to be undone. The numbers of changes and the times are not the same everywhere.
-        fn all(&self) -> (BTreeMap<Uuid, (String, bool, String)>, Vec<Vec<Value>>, Vec<BTreeMap<Uuid, serde_json::Value>>) {
+        fn all(&self) -> [String; 3] {
             let mut query = self.db.prepare("SELECT id FROM docs").unwrap();
             let ids: Vec<Uuid> = query.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
             let docs = ids.into_iter().map(|id| {
                 let row = self.row(id).unwrap().unwrap();
                 (id, (row.path, row.deleted, Note::load(&row.state).unwrap().text()))
             });
-            let docs = docs.collect();
+            let docs: BTreeMap<_, _> = docs.collect();
             let mut query =
                 self.db.prepare("SELECT kind, doc_id, from_path, to_path, links, notes, mark, undone, data FROM steps").unwrap();
-            let (mut steps, mut targets) = (Vec::new(), Vec::new());
+            let (mut steps, mut targets) = (Vec::<Vec<Value>>::new(), Vec::<BTreeMap<Uuid, serde_json::Value>>::new());
             let mut rows = query.query([]).unwrap();
             while let Some(r) = rows.next().unwrap() {
                 steps.push((0..8).map(|n| r.get(n).unwrap()).collect());
                 let data: Option<Vec<u8>> = r.get(8).unwrap();
                 targets.push(data.map_or_else(BTreeMap::new, |d| serde_json::from_slice(&zstd::decode_all(&d[..]).unwrap()).unwrap()));
             }
-            (docs, steps, targets)
+            [format!("{docs:?}"), format!("{steps:?}"), format!("{targets:?}")]
         }
     }
 

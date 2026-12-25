@@ -55,6 +55,14 @@ impl Times {
     }
 }
 
+/// A file that belongs to no note yet.
+pub struct NewFile {
+    pub path: String,
+    pub file: TextFile,
+    pub hash: Hash,
+    pub times: Times,
+}
+
 /// A note's content as the file should have it.
 pub struct WriteJob {
     pub bytes: Vec<u8>,
@@ -118,9 +126,17 @@ pub trait FolderStore: Send {
     fn vault(&self) -> Result<(Uuid, bool)>;
     /// All notes that are not deleted or still have a file.
     fn docs(&self) -> Result<Vec<FolderDoc>>;
+    /// Another number than before if `docs` may have changed since then. `None` if nobody knows.
+    fn version(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     /// A file that belongs to no note. A note without a file at this path makes room, or adopts the file if the text is the same.
     fn found(&self, path: &str, file: &TextFile, hash: Hash, times: Times) -> Result<Outcome>;
+    /// `found` for several files, one after the other. An error still concerns only its own note, but all may become durable together.
+    fn found_all(&self, files: Vec<NewFile>) -> Vec<Result<Outcome>> {
+        files.iter().map(|f| self.found(&f.path, &f.file, f.hash, f.times)).collect()
+    }
     /// A note's file has new content. Brings a deleted note back.
     fn changed(&self, id: Uuid, file: &TextFile, hash: Hash) -> Result<()>;
     /// The text the note's file last had.
@@ -165,6 +181,14 @@ pub trait FolderStore: Send {
 }
 
 const ROUND: Duration = Duration::from_secs(2);
+/// A slow disk gets a rest after every round, but nobody should wait for their changes because the server has just read all files.
+const REST: Duration = Duration::from_secs(10);
+/// A file that was changed longer ago than this when it was read cannot change without getting another time. Some disks count in steps of
+/// two seconds.
+const QUIET: Duration = Duration::from_secs(10);
+/// New files that the database takes in at once, and characters in them.
+const AT_ONCE: usize = 64;
+const TEXT_AT_ONCE: usize = 1_000_000;
 /// Measured in rounds: an hour and ten minutes.
 const FULL_CHECK: u64 = 1800;
 const VANISH_WINDOW: u64 = 300;
@@ -204,8 +228,10 @@ struct Seen {
     hash: Option<Hash>,
     /// Why the content cannot be a note.
     bad: Option<&'static str>,
-    /// Two rounds in a row found the same content.
+    /// Two rounds in a row found the same content, or the database has it already and it is `quiet`.
     settled: bool,
+    /// It had not been changed for a while when it was read.
+    quiet: bool,
 }
 
 struct Former {
@@ -250,6 +276,8 @@ pub struct Folder {
     vanished: Vec<u64>,
     problems: BTreeSet<String>,
     told: Option<BTreeSet<String>>,
+    /// What `docs` said last, and which version that was.
+    docs: Option<(u64, Arc<Vec<FolderDoc>>)>,
 }
 
 impl Folder {
@@ -273,6 +301,7 @@ impl Folder {
             vanished: Vec::new(),
             problems: BTreeSet::new(),
             told: None,
+            docs: None,
         };
         if !has_notes {
             let dir = folder.root.join(".vault");
@@ -299,7 +328,7 @@ impl Folder {
                 self.told = None;
                 let _ = self.store.problems(vec!["Der Notizordner lässt sich gerade nicht abgleichen.".into()]);
             }
-            if stop.recv_timeout(ROUND.max(start.elapsed())) != Err(RecvTimeoutError::Timeout) {
+            if stop.recv_timeout(start.elapsed().clamp(ROUND, REST)) != Err(RecvTimeoutError::Timeout) {
                 let _ = self.last_round();
                 return;
             }
@@ -351,9 +380,27 @@ impl Folder {
         self.problems.insert(format!("„{path}“ {what}."));
     }
 
+    /// Every step of a round asks for them, and mostly nothing has changed.
+    fn docs(&mut self) -> Result<Arc<Vec<FolderDoc>>> {
+        let version = self.store.version()?;
+        if let Some((known, docs)) = &self.docs
+            && Some(*known) == version
+        {
+            return Ok(docs.clone());
+        }
+        self.docs = None;
+        let docs = Arc::new(self.store.docs()?);
+        self.docs = version.map(|version| (version, docs.clone()));
+        Ok(docs)
+    }
+
     /// Notes with an unfinished write are left out until it is settled.
-    fn notes(&self) -> Result<Vec<FolderDoc>> {
-        Ok(self.store.docs()?.into_iter().filter(|d| d.writing.is_none()).collect())
+    fn notes(&mut self) -> Result<Arc<Vec<FolderDoc>>> {
+        let docs = self.docs()?;
+        if docs.iter().all(|d| d.writing.is_none()) {
+            return Ok(docs);
+        }
+        Ok(Arc::new(docs.iter().filter(|d| d.writing.is_none()).cloned().collect()))
     }
 
     fn temp(&self, id: Uuid) -> PathBuf {
@@ -362,6 +409,9 @@ impl Folder {
 
     /// The link or unreadable folder that hides this path.
     fn blocker(&self, path: &str) -> Option<String> {
+        if self.blocked.is_empty() {
+            return None;
+        }
         let key = path_key(path);
         let ends = key.match_indices('/').map(|(i, _)| i).chain([key.len()]);
         ends.into_iter().find_map(|end| self.blocked.get(&key[..end]).cloned())
@@ -373,8 +423,8 @@ impl Folder {
         let dir = self.root.join(TEMP);
         real_dir(&dir)?;
         let mut needed: HashSet<String> = self.former.iter().map(|f| f.kept.name.to_string()).collect();
-        for doc in self.store.docs()? {
-            let Some(writing) = doc.writing else { continue };
+        for doc in self.docs()?.iter() {
+            let Some(writing) = &doc.writing else { continue };
             // That the temporary file is missing proves nothing while the old file is still there.
             let settled = (|| {
                 let written = !self.temp(doc.id).try_exists()? && !self.untouched(&writing.path, doc.disk.as_ref())?;
@@ -384,7 +434,7 @@ impl Folder {
             if settled.is_err() {
                 self.problem(&writing.path, NOT_SAVED);
                 self.held.extend([&writing.path, &doc.path].map(|p| path_key(p)));
-                self.held.extend(doc.disk.map(|d| path_key(&d.path)));
+                self.held.extend(doc.disk.as_ref().map(|d| path_key(&d.path)));
                 needed.insert(doc.id.to_string());
             }
         }
@@ -480,6 +530,7 @@ impl Folder {
         let len = meta.as_ref().map_or(0, |m| m.len());
         let modified = meta.and_then(|m| m.modified()).ok();
         let before = before.filter(|b| b.len == len && b.modified == modified);
+        let now = SystemTime::now();
         let (hash, bad) = match before {
             Some(before) if before.settled && !full => return before,
             _ => match self.read(path) {
@@ -488,7 +539,8 @@ impl Folder {
             },
         };
         let settled = bad != Some(UNREADABLE) && before.is_some_and(|b| b.hash == hash);
-        Seen { identity: identity(&self.root.join(path)), len, modified, hash, bad, settled }
+        let quiet = modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age > QUIET));
+        Seen { identity: identity(&self.root.join(path)), len, modified, hash, bad, settled, quiet }
     }
 
     /// A huge file is not loaded and has no hash.
@@ -529,6 +581,9 @@ impl Folder {
 
     /// If somebody moves a file in the moment we replace it, there are two: the moved one and ours. Ours goes.
     fn undo_replacements(&mut self) -> Result<()> {
+        if self.former.iter().all(|f| f.seen.is_some()) {
+            return Ok(());
+        }
         let docs = self.notes()?;
         let strangers = self.strangers(&docs);
         for at in (0..self.former.len()).rev().filter(|at| self.former[*at].seen.is_none()).collect::<Vec<_>>() {
@@ -550,9 +605,14 @@ impl Folder {
 
     /// Finds the files of notes that are no longer where they were.
     fn follow_files(&mut self) -> Result<()> {
-        let mut docs = self.notes()?;
-        docs.sort_by(|a, b| a.path.cmp(&b.path));
+        let docs = self.notes()?;
         let mut new = self.strangers(&docs);
+        let gone = docs.iter().flat_map(|d| &d.disk).any(|d| !self.seen.contains_key(&d.path));
+        if !gone {
+            return Ok(());
+        }
+        let mut docs: Vec<&FolderDoc> = docs.iter().collect();
+        docs.sort_by(|a, b| a.path.cmp(&b.path));
         let by_key: HashMap<String, String> = new.iter().map(|p| (path_key(p), p.clone())).collect();
         let present = docs.iter().flat_map(|d| &d.disk).filter(|d| self.seen.contains_key(&d.path));
         let taken: HashSet<String> = present.map(|d| path_key(&d.path)).collect();
@@ -562,14 +622,20 @@ impl Folder {
         type SameContent<'a> = (Vec<(&'a FolderDoc, &'a OnDisk)>, Vec<String>);
         let mut same_hash: HashMap<Hash, SameContent> = HashMap::new();
 
+        // Of every name that a file of a note has, the first two notes are enough to know whether it is somebody else's.
+        let mut owners: HashMap<String, (Uuid, Option<Uuid>)> = HashMap::new();
         for doc in &docs {
+            if let Some(disk) = &doc.disk {
+                owners.entry(path_key(&disk.path)).and_modify(|o| o.1 = o.1.or(Some(doc.id))).or_insert((doc.id, None));
+            }
+        }
+        for &doc in &docs {
             let Some(disk) = &doc.disk else { continue };
             if self.seen.contains_key(&disk.path) || self.blocker(&disk.path).is_some() {
                 continue;
             }
             // A name that another note has stays with that note, like when a file is replaced by another one.
-            let foreign =
-                |path: &str| docs.iter().any(|d| d.id != doc.id && d.disk.as_ref().is_some_and(|d| path_key(&d.path) == path_key(path)));
+            let foreign = |path: &str| owners.get(&path_key(path)).is_some_and(|(first, second)| *first != doc.id || second.is_some());
             let same_file = self.identities.get(&doc.id).and_then(|i| by_identity.get(i)).filter(|p| !foreign(p));
             // Either only its spelling is different, or we were stopped right after renaming it.
             let respelled = by_key.get(&path_key(&disk.path));
@@ -641,9 +707,13 @@ impl Folder {
     /// Returns whether every new file has been taken in. Until then a missing note may still turn up in one of them.
     fn read_files(&mut self, first_import: bool) -> Result<bool> {
         let docs = self.notes()?;
-        for doc in &docs {
+        for doc in docs.iter() {
             let Some(disk) = &doc.disk else { continue };
-            let Some(seen) = self.seen.get(&disk.path).filter(|s| s.hash != Some(disk.hash)) else { continue };
+            let Some(seen) = self.seen.get_mut(&disk.path) else { continue };
+            if seen.hash == Some(disk.hash) {
+                seen.settled |= seen.quiet;
+                continue;
+            }
             if (seen.settled || seen.bad == Some(UNREADABLE))
                 && let Some((file, hash)) = self.load(&disk.path)
                 && self.store.changed(doc.id, &file, hash).is_err()
@@ -654,6 +724,7 @@ impl Folder {
 
         let taken: HashSet<String> = docs.iter().flat_map(|d| &d.disk).map(|d| path_key(&d.path)).collect();
         let mut all_in = self.held.is_empty();
+        let mut files: Vec<NewFile> = Vec::new();
         for path in self.strangers(&docs) {
             let seen = &self.seen[&path];
             if taken.contains(&path_key(&path)) {
@@ -665,24 +736,46 @@ impl Folder {
                     all_in &= settled && self.seen[&path].bad.is_some();
                     continue;
                 };
-                match self.store.found(&path, &file, hash, Times::of(&self.root.join(&path))) {
-                    Ok(Outcome::Done) => continue,
-                    Ok(Outcome::Taken) => self.problem(&path, SAME_NAME),
-                    Err(_) => self.problem(&path, NOT_SAVED),
+                let times = Times::of(&self.root.join(&path));
+                files.push(NewFile { path, file, hash, times });
+                if files.len() == AT_ONCE || files.iter().map(|f| f.file.text.len()).sum::<usize>() > TEXT_AT_ONCE {
+                    all_in &= self.take_in(std::mem::take(&mut files));
                 }
-                all_in = false;
             } else {
                 all_in = false;
             }
         }
-        Ok(all_in)
+        Ok(self.take_in(files) && all_in)
+    }
+
+    /// Returns whether all of them are notes now.
+    fn take_in(&mut self, files: Vec<NewFile>) -> bool {
+        if files.is_empty() {
+            return true;
+        }
+        let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let mut all_in = true;
+        for (path, done) in paths.into_iter().zip(self.store.found_all(files)) {
+            if let Ok(Outcome::Done) = done {
+                if let Some(seen) = self.seen.get_mut(&path) {
+                    seen.settled |= seen.quiet;
+                }
+                continue;
+            }
+            self.problem(&path, if done.is_ok() { SAME_NAME } else { NOT_SAVED });
+            all_in = false;
+        }
+        all_in
     }
 
     /// Takes in what was written into files after we had replaced them. None is given up before everything in it has been read.
     fn read_former_files(&mut self) {
+        if self.former.is_empty() {
+            return;
+        }
         let files: HashSet<Identity> = self.seen.values().filter_map(|s| s.identity).collect();
         // Nobody needs those of a note that was removed for good, except for what has just been written into them.
-        let kept = if self.former.is_empty() { Vec::new() } else { self.store.kept().unwrap_or_default() };
+        let kept = self.store.kept().unwrap_or_default();
         let useless: HashSet<Uuid> = kept.into_iter().filter(|k| k.id.is_none()).map(|k| k.name).collect();
         for mut former in std::mem::take(&mut self.former) {
             if useless.contains(&former.kept.name) {
@@ -749,7 +842,7 @@ impl Folder {
     fn handle_missing(&mut self, all_in: bool) -> Result<()> {
         let before = std::mem::take(&mut self.missing);
         let mut gone = Vec::new();
-        for doc in self.notes()? {
+        for doc in self.notes()?.iter() {
             let Some(disk) = &doc.disk else { continue };
             self.identities.extend(self.seen.get(&disk.path).and_then(|s| s.identity).map(|i| (doc.id, i)));
             if let Some(blocker) = self.blocker(&disk.path) {
@@ -758,7 +851,7 @@ impl Folder {
                 let rounds = before.get(&doc.id).unwrap_or(&0) + 1;
                 self.missing.insert(doc.id, rounds);
                 if rounds >= 2 && all_in {
-                    gone.push(doc);
+                    gone.push(doc.clone());
                 }
             }
         }
