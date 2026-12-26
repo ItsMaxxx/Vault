@@ -134,6 +134,19 @@ test('notes that come and go above do not move a long list', async ({ page, serv
   await expect(items(page).first()).toContainText('Alpha')
 })
 
+test('the end of a long list stays where it is when many notes come above', async ({ page, server }) => {
+  await page.goto(server.url)
+  await expect(status(page)).toContainText('Alles auf dem Server', { timeout: 60_000 })
+  await opened(page)
+  await scroll(page, 1e9)
+  await filled(page)
+  const before = await top(page)
+  await Promise.all(Array.from({ length: 40 }, (_, i) => write(server, `Alpha ${i} ${i % 5 ? '' : 'mit einem langen Namen '.repeat(4)}.md`.replace(' .md', '.md'), 'neu')))
+  await expect.poll(() => page.evaluate(() => (window as any).vault.notes.size), { timeout: 20_000 }).toBe(COUNT + 40)
+  await filled(page)
+  expect(await top(page)).toEqual(before)
+})
+
 test('a new width measures a long list again', async ({ page, server }) => {
   await openAt(page, server, name(5))
   await opened(page)
@@ -145,4 +158,22 @@ test('a new width measures a long list again', async ({ page, server }) => {
   await page.setViewportSize({ width: width - 60, height: height - 200 })
   await filled(page)
   expect((await top(page)).name).toBe(before.name)
+})
+
+test('the list stays where it is when it becomes a long one', async ({ page, server, isMobile }) => {
+  test.skip(isMobile)
+  await server.stop()
+  for (let i = 501; i <= COUNT; i++) await rm(join(server.notes, i % 3 === 1 ? 'Ordner' : '', `${name(i)}.md`))
+  await rm(server.state, { recursive: true, force: true })
+  await server.start()
+  await page.goto(server.url)
+  await expect(status(page)).toContainText('Alles auf dem Server', { timeout: 60_000 })
+  const { count } = await page.evaluate(() => ({ count: (window as any).vault.notes.size }))
+  expect(count).toBe(500)
+  await scroll(page, 9000)
+  const before = await top(page)
+  await write(server, 'Ordner/Notiz 0000.md', 'Neu\n')
+  await expect(items(page).first()).toContainText('Notiz 0000', { timeout: 15_000 })
+  expect(await top(page)).toEqual(before)
+  await filled(page)
 })

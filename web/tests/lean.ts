@@ -30,6 +30,12 @@ export async function shrink(page: Page, notes = 0) {
     expect(left).toBeLessThanOrEqual(notes)
   }).toPass({ timeout: 15_000 })
 }
+/** Tries once, where something has to stay. */
+export const tidyOnce = (page: Page, notes = 0) => page.evaluate(async notes => {
+  const v = (window as any).vault
+  Object.assign(v.KEEP, { notes, rests: -1000 })
+  await v.tidy()
+}, notes)
 export const here = (page: Page) => page.evaluate(() => [...(window as any).vault.notes.values()].filter((n: any) => n.loaded).map((n: any) => n.path.replace(/\.md$/, '')).sort() as string[])
 /** What is stored on this device, as an older website sees it, and what is packed besides. */
 export const inStore = (page: Page) => page.evaluate(async () => {

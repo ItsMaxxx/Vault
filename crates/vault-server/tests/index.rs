@@ -107,6 +107,24 @@ async fn facts_come_in_portions_and_again_only_when_they_change() {
         assert_eq!(ask(&server, &format!("facts?{other}")).await.1["set"].as_array().unwrap().len(), 5, "{other}");
     }
 
+    // A new name, and a text as long as before: an open search has to ask again.
+    let (_, before) = ask(&server, "facts").await;
+    a.ask(json!({ "t": "rename", "id": id, "path": "2x.md" })).await;
+    let mut since = before["n"].as_i64().unwrap();
+    for _ in 0..2 {
+        let begun = Instant::now();
+        loop {
+            let (_, part) = ask(&server, &format!("facts?gen={}&since={since}", generation.as_str().unwrap())).await;
+            if part["set"][0]["id"] == json!(id) {
+                since = part["n"].as_i64().unwrap();
+                break;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(20), "{part}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        a.send(PUSH, *id, 2, &note.edit("Wasser und See #neu")).await;
+    }
+
     a.ask(json!({ "t": "delete", "id": id })).await;
     until_found(&server, "wasser", 4).await;
     a.ask(json!({ "t": "restore", "id": id })).await;

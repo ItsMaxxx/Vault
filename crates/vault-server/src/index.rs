@@ -696,11 +696,12 @@ fn marked(facts: &str) -> bool {
     !tags.is_empty() || !aliases.is_empty()
 }
 
+/// Also a new name or text of the same length gets a new number: an open search asks again when the number rises.
 fn add(db: &Connection, engine: &mut Facts, n: &mut i64, sure: bool, Changed { id, path, seq, state }: &Changed) -> Result<()> {
     let text = crdt::Note::load(state)?.text();
     let facts = read(engine, path, &text);
-    let known = db.prepare_cached("SELECT nr, n, size, facts FROM notes WHERE id = ?")?.query_row([id], |r| {
-        let same = sure && r.get_ref(2)?.as_i64()? == text.len() as i64 && r.get_ref(3)?.as_str()? == facts;
+    let known = db.prepare_cached("SELECT nr, n, path, facts, text FROM notes JOIN texts USING (nr) WHERE id = ?")?.query_row([id], |r| {
+        let same = sure && r.get_ref(2)?.as_str()? == path && r.get_ref(3)?.as_str()? == facts && r.get_ref(4)?.as_str()? == text;
         Ok((r.get::<_, i64>(0)?, same.then_some(r.get::<_, i64>(1)?)))
     });
     let known = known.optional()?;

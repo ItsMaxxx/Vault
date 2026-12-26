@@ -2,7 +2,7 @@ import { Page } from '@playwright/test'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, Server, test } from './fixture'
-import { choose, here, inStore, settled, shrink } from './lean'
+import { choose, here, inStore, settled, shrink, tidyOnce } from './lean'
 import { create, device, editor, has, openAt, openNote, reveal, saved, status, stored, text, type, wire, write } from './page'
 
 // A device that has only what it needs. Rules: docs/speichern-und-abgleich.md, "Nur was gebraucht wird".
@@ -140,6 +140,8 @@ test('kept for the time without a connection: a note, a folder and what is embed
   await write(server, 'Reise/Plan.md', '![[Packliste]]\n')
   await write(server, 'Reise/Tag 1.md', 'Früh los.\n')
   await write(server, 'Packliste.md', 'Zahnbürste\n')
+  await write(server, 'Fern/Süden/Ziel.md', 'Ziel\n')
+  await write(server, 'Fern/Süden/Weg.md', 'Weg\n')
   await server.start()
   await small(page, server)
   await go(page, 'Plan')
@@ -158,8 +160,15 @@ test('kept for the time without a connection: a note, a folder and what is embed
   await expect(editor(page)).toBeVisible()
   await page.reload()
   await settled(page)
-  await shrink(page, 4).catch(() => {})
+  await tidyOnce(page, 4)
   expect(await here(page)).toEqual(expect.arrayContaining(['Koffein', 'Packliste', 'Reise/Plan', 'Reise/Tag 1']))
+  // The same for a folder in another one.
+  await go(page, 'Ziel')
+  await expect(editor(page)).toContainText('Ziel')
+  await status(page).click()
+  await page.getByLabel('Ordner „Fern / Süden“').check()
+  await page.locator('#info-close').click()
+  await expect.poll(() => loaded(page, 'Weg')).toBe(true)
   // A new one in the folder comes by itself.
   await write(server, 'Reise/Tag 2.md', 'Spät zurück.\n')
   await expect.poll(() => loaded(page, 'Tag 2'), { timeout: 15_000 }).toBe(true)
@@ -192,7 +201,7 @@ test('what was not sent never goes, not even in another window', async ({ page, 
   await settled(page)
   await line.cut()
   await type(page, ' Offline geschrieben.')
-  await shrink(page).catch(() => {})
+  await tidyOnce(page)
   expect(await here(page)).toContain('Koffein')
   await line.join()
   await saved(page)
@@ -350,6 +359,8 @@ test('it breaks off while the server says what is in the notes', async ({ page, 
   }
   await settled(page)
   await shrink(page)
+  // One that fails now is only repeated after a minute.
+  await page.unroute(/\/facts/)
   await page.reload()
   await settled(page)
   expect(await here(page)).toEqual(['Getränke/Cola'])
@@ -653,4 +664,163 @@ test.describe('an older website in another window', () => {
     await saved(now)
     expect(await now.evaluate(() => (window as any).vault.allNotes().map((n: any) => n.path))).toEqual(should)
   })
+})
+
+test('removed for good elsewhere: the rest of the text is still in the storage of this browser', async ({ page, browser, server }) => {
+  await server.start()
+  const first = await wire(page)
+  await small(page, server)
+  const second = await page.context().newPage()
+  const line = await wire(second)
+  await openAt(second, server, 'Koffein')
+  await saved(second)
+  const before = await text(second, 'Koffein')
+  expect((await inStore(page)).texts).toContain('Koffein')
+  expect(await loaded(page, 'Koffein')).toBe(false)
+  await line.cut()
+  await first.cut()
+  await type(second, 'Nur hier')
+  const other = await device(browser, server)
+  const id = await idOf(other, 'Koffein')
+  for (const t of ['delete', 'purge']) expect(await ask(other, t, id)).toMatchObject({ refused: '' })
+  // It is gone only a moment after the answer.
+  await expect.poll(async () => (await ask(other, 'delete', id)).refused).toBeTruthy()
+  await second.close()
+  await first.join()
+  await expect.poll(() => text(other, 'Koffein')).toBe(before + 'Nur hier')
+})
+
+test('what is typed while a template is on its way stays', async ({ page, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await small(page, server)
+  await type(page, '\nZeile ')
+  const held: Buffer[] = []
+  line.fromServer = m => { if (is(DIFF)(m)) { held.push(m as Buffer); return false } return true }
+  await page.keyboard.type('/besprechung')
+  await page.locator('.cm-tooltip-autocomplete li').first().click()
+  await expect.poll(() => held.length).toBeGreaterThan(0)
+  await editor(page).focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type(' Hallo Anna')
+  line.fromServer = () => true
+  for (const m of held) line.socket!.send(m)
+  await expect.poll(async () => (await text(page, 'Cola'))!.split('Zeile ')[1].length).toBeGreaterThan(40)
+  const now = (await text(page, 'Cola'))!.split('Zeile ')[1]
+  expect(now).toMatch(/ Hallo Anna\n?$/)
+  expect(now).not.toContain('/besprechung')
+})
+
+test('an open search learns of a new name and of a change that is as long as before', async ({ page, browser, server }) => {
+  await write(server, 'Liste.md', 'Brot 2025\n')
+  await server.start()
+  const other = await device(browser, server, 'Liste')
+  await small(page, server)
+  await search(page, 'einkaufszettel')
+  await expect(page.locator('#entries')).not.toContainText('Der Server')
+  await expect(titles(page)).toHaveCount(0)
+  expect(await ask(other, 'rename', await idOf(other, 'Liste'), { path: 'Einkaufszettel.md' })).toMatchObject({ refused: '' })
+  await expect(titles(page)).toHaveText(['Einkaufszettel'], { timeout: 8000 })
+  await search(page, '2931')
+  await expect(page.locator('#entries')).not.toContainText('Der Server')
+  await other.evaluate(() => { const t = (window as any).vault.getNote('Einkaufszettel'); t.delete(5, 4); t.insert(5, '2931') })
+  await expect(titles(page)).toHaveText(['Einkaufszettel'], { timeout: 8000 })
+})
+
+test('a slow search ends although something changes all the time', async ({ page, browser, server }) => {
+  await write(server, 'Fund.md', 'Nadelbaum\n')
+  await server.start()
+  const other = await device(browser, server, 'Koffein')
+  await small(page, server)
+  let asked = 0
+  await page.route(/\/search\?/, async route => { asked++; await new Promise(ok => setTimeout(ok, 5000)); await route.continue().catch(() => {}) })
+  await search(page, 'nadelbaum')
+  await other.evaluate(() => { setInterval(() => (window as any).vault.getNote('Koffein').insert(0, 'x'), 700) })
+  await expect(titles(page)).toHaveText(['Fund'], { timeout: 9000 })
+  expect(asked).toBeLessThan(3)
+})
+
+test('the facts are asked for again when that has failed once', async ({ page, server }) => {
+  await server.start()
+  await page.clock.install()
+  await openAt(page, server, 'Cola')
+  await saved(page)
+  let asked = 0
+  await page.route(/\/facts/, route => asked++ ? route.continue() : route.abort())
+  await page.evaluate(() => (window as any).vault.choose({ mode: 'lean' }))
+  await expect.poll(() => asked).toBe(1)
+  await page.clock.runFor(61_000)
+  await settled(page)
+  expect(asked).toBeGreaterThan(1)
+  // Also after it has worked before.
+  let failed = 0
+  await page.unroute(/\/facts/)
+  await page.route(/\/facts/, route => failed++ ? route.continue() : route.abort())
+  await write(server, 'Cola.md', 'Neu mit #spaeter\n')
+  await expect.poll(async () => { await page.clock.runFor(1000); return failed }, { timeout: 15_000 }).toBe(1)
+  await page.clock.runFor(61_000)
+  await expect.poll(() => failed).toBeGreaterThan(1)
+  await settled(page)
+})
+
+test('a full device gets room when it is to have only what it needs', async ({ page, browser, server }) => {
+  await server.start()
+  const line = await wire(page)
+  await openAt(page, server, 'Cola')
+  await saved(page)
+  const { rows } = await inStore(page)
+  // Nothing fits any more as long as all texts are there.
+  await page.evaluate(() => {
+    const { put } = IDBObjectStore.prototype
+    ;(window as any).full = true
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, key?: any) {
+      const r = put.call(this, value, key)
+      if ((window as any).full && key?.[0] === 'list') this.transaction.abort()
+      return r
+    } as any
+  })
+  await page.evaluate(() => (window as any).vault.choose({ mode: 'lean' }))
+  await settled(page)
+  await expect(async () => { await tidyOnce(page); expect((await inStore(page)).texts).toEqual(['Getränke/Cola']) }).toPass({ timeout: 10_000 })
+  // The rows are still the only list.
+  expect((await inStore(page)).rows).toBe(rows)
+  // Renamed elsewhere while there is still no room for the list.
+  await line.cut()
+  const other = await device(browser, server)
+  expect(await ask(other, 'rename', await idOf(other, 'Koffein'), { path: 'Wachmacher.md' })).toMatchObject({ refused: '' })
+  await line.join()
+  await expect.poll(() => idOf(page, 'Wachmacher')).toBeTruthy()
+  await settled(page)
+  await page.evaluate(() => { (window as any).full = false })
+  await expect.poll(async () => (await inStore(page)).meta, { timeout: 15_000 }).toContain('list')
+  // What the server says about the notes is stored after all.
+  await expect.poll(async () => (await inStore(page)).meta, { timeout: 15_000 }).toContain('facts')
+  await kept(page)
+  await server.stop()
+  await page.reload()
+  await expect(editor(page)).toBeVisible()
+  expect(await page.evaluate(() => (window as any).vault.notes.size)).toBe(rows)
+  expect(await idOf(page, 'Wachmacher')).toBeTruthy()
+  await expect.poll(() => page.evaluate(() => { const v = (window as any).vault; return [...v.notes.values()].filter((n: any) => !v.known.has(n)).map((n: any) => `${n.path} ${n.loaded}`) })).toEqual([])
+  await server.start()
+  await page.evaluate(() => dispatchEvent(new Event('online')))
+  await saved(page)
+  await choose(page, 'whole')
+  await expect.poll(async () => (await inStore(page)).texts.length).toBe(rows)
+})
+
+test('a deletion counts for the number a device has seen', async ({ page, browser, server }) => {
+  await server.start()
+  await small(page, server)
+  const other = await device(browser, server, 'Koffein')
+  const seq = () => page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(d => d.name!.startsWith('vault-') && d.name !== 'vault-meta')!.name!
+    const db = await new Promise<IDBDatabase>(ok => { const r = indexedDB.open(name); r.onsuccess = () => ok(r.result) })
+    const value = await new Promise<number>(ok => { const r = db.transaction('meta').objectStore('meta').get('seq'); r.onsuccess = () => ok(r.result) })
+    db.close()
+    return value
+  })
+  const before = await seq()
+  expect(await ask(other, 'delete', await idOf(other, 'Matcha'))).toMatchObject({ refused: '' })
+  await expect.poll(seq).toBeGreaterThan(before)
 })

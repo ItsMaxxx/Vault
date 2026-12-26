@@ -24,6 +24,8 @@ const AGAIN = 3000
 const asker = Math.random().toString(36).slice(2)
 let last: Question | undefined, answer: Answer | undefined
 let failed = false
+/** `last` has not been answered yet. Something new does not take its place, or a slow search would never end. */
+let running = false
 let askedAt = -Infinity
 let timer = 0, again = 0
 let current = new AbortController()
@@ -39,11 +41,12 @@ export function far(input: string, limit: number): Answer | 'waiting' | 'failed'
   const same = last?.input === input, there = same && answer?.input === input ? answer : undefined
   if (sync.state !== 'online') { stop(); return 'offline' }
   // As long as something new arrives all the time, now and then is enough.
-  const old = same && (last!.until !== now.until || failed), wait = askedAt + AGAIN - performance.now()
+  const old = same && !running && (last!.until !== now.until || failed), wait = askedAt + AGAIN - performance.now()
   if (old && wait > 0) again ||= window.setTimeout(tell, wait)
   if (!same || last!.limit < limit || old && wait <= 0) {
     stop()
     last = now
+    running = true
     if (!same) { answer = undefined; failed = false }
     timer = window.setTimeout(() => void ask(now), same ? 0 : PAUSE)
   }
@@ -57,6 +60,7 @@ function stop() {
   clearTimeout(timer)
   current.abort()
   last = undefined
+  running = false
 }
 async function ask(question: Question) {
   askedAt = performance.now()
@@ -72,6 +76,7 @@ async function ask(question: Question) {
     }
   } catch {}
   if (signal.aborted || last !== question) return
+  running = false
   failed = !now
   if (now) answer = now
   tell()

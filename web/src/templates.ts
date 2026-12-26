@@ -22,11 +22,13 @@ export function templates(): Note[] {
 export async function insertTemplate(view: EditorView, template: Note, from: number, to: number) {
   if (!template.loaded) {
     if (!sync.lean) return toast('Diese Vorlage wird noch geladen.')
-    const place = placeIn(view, from, to)
+    const place = placeIn(view, from, to), typed = view.state.sliceDoc(from, to)
     if (!await fetchText(template)) return toast(notHere('Diese Vorlage'))
     const now = place && live.get(view) === place.text && placeNow(place)
     if (!now) return
-    ;({ from, to } = now)
+    // What was typed behind it in the meantime stays.
+    from = now.from
+    to = view.state.sliceDoc(from, from + typed.length) === typed ? from + typed.length : from
   }
   const text = live.get(view)
   const note = noteOf(text)

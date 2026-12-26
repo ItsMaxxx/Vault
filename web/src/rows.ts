@@ -51,24 +51,44 @@ export class LongList {
   /** Shows other entries, or the same if they look different now. What is at the top of the screen stays there if it is still in the list. */
   show(rows: Rows) {
     const { scrollTop } = this.scroller
-    const { at, off } = this.hidden ? this.place : this.top()
-    const key = at < this.rows.length ? this.rows.key(at) : undefined
     const was = this.rows
+    const grows = was.length <= ALL && rows.length > ALL && !this.hidden && this.view() > 0
+    const { at, off } = grows ? this.seen() : this.hidden ? this.place : this.top()
+    const key = at < was.length ? was.key(at) : undefined
     this.rows = rows
     let now = -1
-    if ((this.hidden || scrollTop > 0) && was.length > ALL && rows.length > ALL) for (let i = 0; i < rows.length; i++) if (rows.key(i) === key) { now = i; break }
+    if ((this.hidden || scrollTop > 0) && (grows || was.length > ALL) && rows.length > ALL) for (let i = 0; i < rows.length; i++) if (rows.key(i) === key) { now = i; break }
     this.place = now < 0 ? { at: Math.min(at, Math.max(0, rows.length - 1)), off } : { at: now, off }
     if (this.heights.size > 10_000) this.heights.clear()
     this.guess()
-    this.draw(true, now >= 0 && (now !== at || this.hidden))
+    this.draw(true, now >= 0 && (grows || now !== at || this.hidden))
   }
 
   private view() { return this.scroller.clientHeight }
   /** How far the top of the screen is below the start of the list. */
   private above() { return this.scroller.scrollTop - (this.dom.offsetTop - this.scroller.offsetTop) }
   private top() {
-    const above = Math.max(0, this.above()), at = this.at(above)
+    // Less than nothing if what stands above the list is on the screen.
+    const above = this.above(), at = this.at(above)
     return { at, off: above - this.tops[at] }
+  }
+  /** The same while all entries are in the page. They are measured before others are only guessed. */
+  private seen() {
+    this.heights.clear()
+    this.sums.clear()
+    const top = this.scroller.getBoundingClientRect().top + this.scroller.clientTop
+    let place: { at: number; off: number } | undefined
+    for (const { dom, key, at } of this.drawn) {
+      const { top: from, bottom, height } = dom.getBoundingClientRect()
+      this.remember(key, at, height)
+      if (!place && bottom > top) place = { at, off: top - from }
+    }
+    return place ?? { at: 0, off: 0 }
+  }
+  private remember(key: string, at: number, height: number) {
+    this.heights.set(key, height)
+    const kind = this.kind(at), all = this.sums.get(kind)
+    if (all) { all.sum += height; all.count++ } else this.sums.set(kind, { sum: height, count: 1 })
   }
   /** The entry at this height. */
   private at(height: number) {
@@ -112,7 +132,8 @@ export class LongList {
     // The browser would correct the place as well.
     scroller.style.overflowAnchor = long ? 'none' : ''
     if (stay && !this.hidden) this.goTo(this.place)
-    const end = long && !this.hidden && scroller.scrollTop > 0 && scroller.scrollHeight - scroller.scrollTop - this.view() < 2
+    // Whoever asks for more at the end wants to see where it goes on.
+    const end = long && !again && !this.hidden && scroller.scrollTop > 0 && scroller.scrollHeight - scroller.scrollTop - this.view() < 2
     for (let round = 0; round < 4; round++) {
       const place = long && !this.hidden && scroller.scrollTop > 0 ? this.top() : undefined
       const [from, to] = this.wanted()
@@ -124,12 +145,15 @@ export class LongList {
         for (const i of [0, rows.length - 1, ...focus < 0 ? [] : [focus - 1, focus, focus + 1]]) if (i >= 0 && i < rows.length) want.add(i)
       }
       for (let i = from; i < to; i++) want.add(i)
-      this.put([...want].sort((a, b) => a - b), again, active)
+      const list = [...want].sort((a, b) => a - b)
+      this.put(list, again, active)
       again = false
       if (!long) { dom.style.paddingBottom = ''; break }
       if (this.hidden || !this.measure()) break
       if (end) scroller.scrollTop = scroller.scrollHeight
       else if (place) this.goTo(place)
+      // Nothing comes after the last round, but the heights have changed once more.
+      if (round === 3) this.put(list, false, undefined)
     }
     if (!this.hidden) this.place = long ? this.top() : { at: 0, off: 0 }
     this.changed()
@@ -140,7 +164,13 @@ export class LongList {
   }
   private goTo({ at, off }: { at: number; off: number }) {
     const wanted = Math.round(this.scroller.scrollTop + this.tops[at] + off - this.above())
-    if (Math.abs(this.scroller.scrollTop - wanted) >= 1) this.scroller.scrollTop = wanted
+    if (Math.abs(this.scroller.scrollTop - wanted) < 1) return
+    this.scroller.scrollTop = wanted
+    // The page still ends where it did before. `put` gives it the right height.
+    const missing = wanted - this.scroller.scrollTop
+    if (missing < 1) return
+    this.dom.style.paddingBottom = `${(parseFloat(this.dom.style.paddingBottom) || 0) + missing}px`
+    this.scroller.scrollTop = wanted
   }
 
   /** Brings the page in line with these entries. What looks the same stays: whoever is about to tap must not lose it. */
@@ -184,10 +214,8 @@ export class LongList {
     let other = false
     for (const { dom, key, at } of this.drawn) {
       if (this.heights.has(key)) continue
-      const { height } = dom.getBoundingClientRect(), kind = this.kind(at)
-      this.heights.set(key, height)
-      const all = this.sums.get(kind)
-      if (all) { all.sum += height; all.count++ } else this.sums.set(kind, { sum: height, count: 1 })
+      const { height } = dom.getBoundingClientRect()
+      this.remember(key, at, height)
       if (Math.abs(this.tops[at + 1] - this.tops[at] - height) > .5) other = true
     }
     if (other) this.guess()

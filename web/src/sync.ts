@@ -124,6 +124,8 @@ export const sync = {
   onStored: (_choice: Choice | undefined) => {},
   /** The list of all notes has come. */
   onWelcome: () => {},
+  /** The list of all notes is stored after all, which was not possible before. */
+  onPacked: () => {},
   /** Somebody needs this text right now. */
   onUse: (_note: Note) => {},
   /** The server knows something new about what is in the notes. */
@@ -474,6 +476,8 @@ async function dropSettled(w: Write, doc: string): Promise<Entry[]> {
 
 /** The list of all notes is packed in IndexedDB. Then `docs` has only those whose text is there, and those that are new. */
 let packed = false
+/** That could not be stored, for example because the device is full. `check` tries again. */
+let unpacked = false, triedAt = 0
 /** The last welcome that this window has taken over completely. Whatever came later is told again. */
 let base: { run: string; seq: number } | undefined
 
@@ -485,6 +489,12 @@ async function packList(w: Write) {
   const list = [...notes.values()].filter(note => !note.isNew && (note.listed !== null || !base)), from = base
   await pack(w.meta, 'list', list.map(note => [note.id, JSON.stringify(entryOf(note))]))
   w.meta.put({ ...stored, on: sync.lean, packed: true, ...from } satisfies Lean, 'lean')
+  // What was new in a welcome that could not be stored is missing from the rows as well, and it does not come again.
+  for (const row of await result<Row[]>(w.docs.getAll())) {
+    const note = notes.get(row.id)
+    if (!note || note.isNew || row.isNew) continue
+    if (row.path !== note.path || row.created !== note.created || row.edited !== note.edited) w.docs.put({ ...row, ...timesOf(note), path: note.path })
+  }
 }
 /** The same after a welcome: only what is new in it, if IndexedDB has everything before. */
 async function packWelcome(w: Write, m: Welcome, asked: typeof base) {
@@ -503,10 +513,15 @@ async function packWelcome(w: Write, m: Welcome, asked: typeof base) {
 export async function setLean(on: boolean) {
   if (on === sync.lean) return
   turn(on)
-  await save(on ? packList : async w => { w.meta.put({ ...await result<Lean | undefined>(w.meta.get('lean')), on } satisfies Lean, 'lean') })
+  if (on) await storePacked()
+  else await save(async w => { w.meta.put({ ...await result<Lean | undefined>(w.meta.get('lean')), on } satisfies Lean, 'lean') })
   if (!on) await storeAgain(notes.values())
   if (sync.state === 'online') pullAll()
   sync.onStatus()
+}
+async function storePacked() {
+  triedAt = performance.now()
+  unpacked = !await save(packList)
 }
 function turn(on: boolean) {
   sync.lean = on
@@ -522,7 +537,7 @@ function pullAll() {
 /** Stores those of them that another window has taken off the device. This one still has them. */
 export async function storeAgain(list: Iterable<Note>) {
   if (!db) return
-  const rows = new Set(await result(db.transaction('docs').objectStore('docs').getAllKeys()))
+  const rows = new Set((await result<Row[]>(db.transaction('docs').objectStore('docs').getAll())).filter(row => row.seq !== null || row.isNew).map(row => row.id))
   for (const note of list) if (note.loaded && note.seq !== null && !note.isNew && notes.get(note.id) === note && !rows.has(note.id)) arrived.add(note)
   if (arrived.size) await (storing ??= storeArrived())
 }
@@ -532,11 +547,12 @@ export async function endPacked(): Promise<boolean> {
   await save(async w => {
     const rows = new Set(await result(w.docs.getAllKeys()))
     const stored = await result<Lean | undefined>(w.meta.get('lean'))
-    if (stored?.on || [...notes.keys()].some(id => !rows.has(id))) return
+    // Somebody may have changed that since it was asked above.
+    if (sync.lean || stored?.on || [...notes.keys()].some(id => !rows.has(id))) return
     for (const kind of ['list', 'facts'] as const) w.meta.delete(pieces(kind))
     w.meta.delete('used')
     w.meta.put({ on: false } satisfies Lean, 'lean')
-    packed = false
+    packed = unpacked = false
   })
   return !packed
 }
@@ -600,12 +616,14 @@ export async function evict(those: Note[], since: number) {
   }
   await save(async w => {
     const [stored, used] = await Promise.all([result<Lean | undefined>(w.meta.get('lean')), result<Record<string, number> | undefined>(w.meta.get('used'))])
-    if (!stored?.on) return
+    // While the packed list does not fit on this device, the rows are the only list. The texts have to go first.
+    if (!stored?.on && !unpacked) return
     await Promise.all(list.map(async ({ id }) => {
       if ((used?.[id] ?? 0) >= since) return
       const [row, entries] = await Promise.all([result<Row | undefined>(w.docs.get(id)), result<Entry[]>(w.updates.index('doc').getAll(id))])
       if (row?.isNew || entries.some(e => e.pending)) return
-      w.docs.delete(id)
+      if (stored?.on) w.docs.delete(id)
+      else if (row) w.docs.put({ ...row, seq: null })
       for (const e of entries) w.updates.delete(e.key)
     }))
   })
@@ -670,6 +688,10 @@ async function rebase(w: Write, note: Note, key: IDBValidKey) {
 
 /** An edit whose rest is nowhere any more. What can be read of it goes to the end of the text, or it could never be sent. */
 async function rescue(note: Note) {
+  // This window may never have read what IndexedDB still has of it.
+  if (!note.loaded) try {
+    for (const { data, pending } of await result<Entry[]>(db!.transaction('updates').objectStore('updates').index('doc').getAll(note.id))) if (!pending) apply(note, data)
+  } catch {}
   const { doc } = open(note)
   const lost = doc!.store.pendingStructs
   if (!lost) return
@@ -748,6 +770,10 @@ let looked = 0, lookedAtAll = -Infinity
 /** Looks for what other windows have left behind. */
 async function check() {
   if (sync.broken) await mend()
+  if (unpacked && sync.lean && performance.now() - triedAt > 10_000) {
+    await storePacked()
+    if (!unpacked) sync.onPacked()
+  }
   // The number of a note begins with the time at which it was made, so the newest are enough. Now and then all: a clock can be set back.
   const all = performance.now() - lookedAtAll > 60_000
   const newest = IDBKeyRange.lowerBound(uuidTime(Math.min(looked, Date.now()) - 60_000))
@@ -1172,7 +1198,7 @@ async function welcome(m: Welcome, high: number, socket: WebSocket, known: typeo
     if (m.run) base = { run: m.run, seq: m.seq }
     return { changed, gone }
   }
-  await save(async w => {
+  const ok = await save(async w => {
     const { changed, gone } = compare(...await Promise.all([
       result<Row[]>(w.docs.getAll()), result<Entry[]>(w.updates.index('pending').getAll(1))
     ]))
@@ -1182,6 +1208,7 @@ async function welcome(m: Welcome, high: number, socket: WebSocket, known: typeo
     await seeSeq(w, m.seq)
   })
   if (!compared) compare([], [])
+  if (packed && !ok) unpacked = true
   if (before && !sync.lean) void storeAgain(notes.values())
   if (ws !== socket) return
   sync.state = 'online'
@@ -1234,6 +1261,7 @@ async function control(m: any) {
     namesChanged()
   } else if (m.t === 'gone') {
     pulled(m.id)
+    if (m.seq) seen = Math.max(seen, m.seq)
     // Or it would be stored again after it was removed.
     if (note) arrived.delete(note)
     if (note) { note.listed = null; change(note, { complete: false, isNew: false }) }
@@ -1244,6 +1272,7 @@ async function control(m: any) {
       // A higher number means that another window already saw it come back.
       if (!pending.length && (row?.seq ?? 0) <= seen) await forget(w, [m.id])
       else if (row?.isNew) w.docs.put({ ...row, isNew: false })
+      if (m.seq) await seeSeq(w, m.seq)
     })
     // Another window may have typed in it. The server answers with `gone` again if it knows that already.
     if (!sync.broken) adopt(pending)

@@ -623,6 +623,7 @@ test.describe('without a login', () => {
 
 test('the history says on which device something was written', async ({ page, browser, server }) => {
   test.slow()
+  const own = await wire(page)
   const { app } = await owner(page, server)
   const other = await (await browser.newContext({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Safari/604.1' })).newPage()
   const line = await wire(other)
@@ -641,32 +642,38 @@ test('the history says on which device something was written', async ({ page, br
   await page.locator('#name-input').fill('Druck')
   await page.locator('#name-ok').click()
   await expect(page.locator('#title')).toContainText('Druck')
+  // Renaming offers to undo it as well. That must not be hit instead while the server is still deleting.
+  await expect(page.locator('#toast')).toContainText('angepasst')
+  const held: (string | Buffer)[] = []
+  own.fromServer = m => { held.push(m); return false }
+  setTimeout(() => { own.fromServer = () => true; for (const m of held) own.socket!.send(m) }, 1500)
   await page.locator('#delete').click()
+  await expect(page.locator('#toast')).toBeHidden({ timeout: 300 })
   await page.locator('#toast').getByText('Rückgängig').click()
   await expect(editor(page)).toContainText('Zu Hause')
 
   await page.locator('#history-open').click()
   const entries = page.locator('#info .versions > *:not(h2)')
-  const own = /Chrome auf (Windows|Android|Linux|Mac)/
+  const chrome = /Chrome auf (Windows|Android|Linux|Mac)/
   await expect(entries.nth(0)).toContainText('Vor dem Löschen')
   // Not that they have deleted it.
   await expect(entries.nth(0)).toContainText('geschrieben: ')
   await expect(entries.nth(0)).toContainText('Safari auf iPhone, ohne Verbindung')
-  await expect(entries.nth(0)).toContainText(own)
+  await expect(entries.nth(0)).toContainText(chrome)
   await expect(entries.nth(1)).toContainText('Umbenannt')
-  await expect(entries.nth(1)).toContainText(own)
+  await expect(entries.nth(1)).toContainText(chrome)
   await expect(entries.nth(1)).not.toContainText('geschrieben: ')
   await entries.last().click()
   // Off until somebody wants to know.
   await expect(page.locator('#compare .by')).toHaveCount(0)
   await page.locator('#compare-who input').check()
   await expect(page.locator('#compare .by')).toContainText('Safari auf iPhone, ohne Verbindung')
-  await expect(page.locator('#compare .by')).toContainText(own)
+  await expect(page.locator('#compare .by')).toContainText(chrome)
   // Every part has the number of its writer, also behind a letter that counts as two.
   const parts = page.locator('#compare .line.new ins')
   await expect(parts.filter({ hasText: 'Zu Hause' })).toHaveText(/^ Zu Hause ergänzt\.\d$/)
   await expect(parts.filter({ hasText: 'Unterwegs' })).toHaveText(/^Unterwegs 🍵 notiert\.\d$/)
-  expect(await parts.filter({ hasText: 'Zu Hause' }).getAttribute('title')).toMatch(own)
+  expect(await parts.filter({ hasText: 'Zu Hause' }).getAttribute('title')).toMatch(chrome)
 
   // The window with the account does not come up instead of what was opened after it.
   await page.locator('#compare-close').click()

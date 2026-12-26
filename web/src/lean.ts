@@ -35,7 +35,8 @@ export async function choose(next: Partial<Choice>) {
 sync.onStored = stored => {
   if (stored && stored.at > choice.at) { choice = stored; void follow() }
   // The browser has cleared the storage of this page while it was open.
-  else if (!stored && choice.at) void inMeta(meta => { meta.put(choice, 'choice') })
+  // Or it could not be stored.
+  else if (choice.at > (stored?.at ?? 0)) void inMeta(meta => { meta.put(choice, 'choice') })
 }
 async function follow() {
   // Before the first connection nobody knows how large the vault is, and what the server can do.
@@ -57,6 +58,8 @@ sync.onWelcome = () => {
   if (sync.lean) void fetchFacts()
   fetchNeeded()
 }
+// Without the list nothing of what the server says about the notes was stored.
+sync.onPacked = () => { have = { n: 0 }; void fetchFacts() }
 
 // --- What the server says about the notes
 
@@ -96,7 +99,7 @@ export async function fetchFacts() {
   try {
     await reading
     while (again && sync.lean && sync.state === 'online') { again = false; current = await fetchNews() }
-  } catch (error) { console.warn(error) } finally { fetching = false }
+  } catch (error) { current = false; console.warn(error) } finally { fetching = false }
   tidySoon()
 }
 /** Whether this window knows everything now. */
@@ -109,11 +112,14 @@ async function fetchNews(): Promise<boolean> {
   try {
     for (let more = true; more;) {
       if (!sync.lean || sync.state !== 'online') return false
-      const query = new URLSearchParams(have.gen === undefined ? {} : { gen: have.gen, since: String(have.n) })
+      const sent = have
+      const query = new URLSearchParams(sent.gen === undefined ? {} : { gen: sent.gen, since: String(sent.n) })
       const r = await fetch(`/api/v1/vaults/${sync.vault}/facts?${query}`, { signal: AbortSignal.timeout(60_000) })
       if (!r.ok) return false
       const { gen, n, set, more: rest } = await r.json() as { gen: string; n: number; more: boolean; set: (Known & { id: string })[] }
-      if (gen !== have.gen) { news.clear(); whole = true }
+      // Everything is to be asked for again: this answer is only a part of it.
+      if (have !== sent) { again = true; return false }
+      if (gen !== sent.gen) { news.clear(); whole = true }
       have = { gen, n }
       more = rest
       const page = set.map(({ id, n, size, links, tags, aliases, properties }): [string, Known] => [id, { n, size, links, tags, aliases, properties }])
@@ -129,7 +135,7 @@ async function fetchNews(): Promise<boolean> {
       }
     }
     return true
-  } finally { if (from !== have) await keepNews(news, from, whole) }
+  } finally { if (from !== have && have.gen !== undefined) await keepNews(news, from, whole) }
 }
 /** Only if IndexedDB has everything before `from`. Otherwise the number would promise too much. */
 const keepNews = (news: Map<string, string>, from: typeof have, whole: boolean) => inMeta(async meta => {
@@ -150,7 +156,7 @@ sync.onFacts = ({ gen, n }) => {
 /** Fetches a few texts if the server has said nothing about them, for example because they were in the trash until now. */
 function heal() {
   const unknown = [...notes.values()].filter(note => !note.loaded && !note.wanted && !known.has(note))
-  if (unknown.length && performance.now() - lastNews < 5000) return tidySoon()
+  if (unknown.length && (fetching || performance.now() - lastNews < 5000)) return tidySoon()
   if (unknown.length <= FEW) for (const note of unknown) void want(note, false)
   else if (sync.state === 'online' && !asked) { asked = true; have = { n: 0 }; void fetchFacts() }
 }
@@ -243,10 +249,11 @@ export async function tidy(part = 1) {
       count--
       bytes -= sizeOf(note)
     }
-    for (let i = 0; i < go.length && sync.lean; i += 500) {
+    for (let i = 0; i < go.length && sync.lean && sync.state === 'online'; i += 500) {
       const some = go.slice(i, i + 500)
       await evict(some, since)
-      some.forEach(forgetText)
+      // Some may have stayed after all, or come back.
+      for (const note of some) if (!note.loaded) forgetText(note)
       // The page has to answer in between.
       await new Promise(ok => setTimeout(ok, 50))
     }
@@ -260,6 +267,8 @@ sync.onFull = () => { onFull(); if (sync.lean) void tidy(.5) }
 setInterval(() => {
   if (sync.lean) for (const text of new Set(live.values())) { const note = noteOf(text); if (note) touch(note) }
   void tidy()
+  // The last request has failed, and nothing else would ask again on a quiet connection.
+  if (sync.lean && !current && sync.state === 'online') void fetchFacts()
   // Nobody has asked for them for a while: they belong to notes that are gone.
   const gone = [...early.keys()].filter(id => !notes.has(id))
   early = new Map()

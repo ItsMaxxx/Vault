@@ -256,6 +256,8 @@ $('rename').onclick = async () => {
 $('delete').onclick = async () => {
   const note = current()
   if (!note) return
+  // It may still offer to undo something else, at the same place.
+  $('toast').hidden = true
   if (await ask('delete', note.id)) toast(`„${baseName(note.path)}“ ist im Papierkorb.`, 'Rückgängig', () => restore(note.id))
 }
 
@@ -385,11 +387,12 @@ function notesInfo(): HTMLElement[] {
       box.onchange = () => choose({ [list]: box.checked ? [...choice[list], key] : choice[list].filter(k => k !== key) }).then(draw)
       return el('label', 'choice', box, text)
     }
-    const open = current(), folder = open && folderOf(open.path)
+    const open = current(), folder = open && open.path.slice(0, Math.max(0, open.path.lastIndexOf('/')))
+    const shown = (folder: string) => `Ordner „${folder.replaceAll('/', ' / ')}“`
     // One that is on the screen stands above already.
     const others = [
       ...choice.notes.filter(id => id !== open?.id && notes.has(id)).map(id => keep(`„${stem(notes.get(id)!.path)}“`, 'notes', id)),
-      ...choice.folders.filter(f => f !== folder).map(f => keep(`Ordner „${f}“`, 'folders', f))
+      ...choice.folders.filter(f => f !== folder).map(f => keep(shown(f), 'folders', f))
     ]
     const focus = section.contains(document.activeElement) ? [...section.querySelectorAll('input')].indexOf(document.activeElement as HTMLInputElement) : -1
     section.replaceChildren(
@@ -402,7 +405,7 @@ function notesInfo(): HTMLElement[] {
       ...sync.lean ? [
         el('h2', '', 'Offline behalten'),
         ...open ? [keep(`Diese Notiz („${baseName(open.path)}“)`, 'notes', open.id)] : [],
-        ...folder ? [keep(`Ordner „${folder}“`, 'folders', folder)] : [],
+        ...folder ? [keep(shown(folder), 'folders', folder)] : [],
         ...others,
         el('p', 'muted', 'Auch was darin eingebettet ist, bleibt auf diesem Gerät. Anhänge gehören nicht dazu, für sie gibt es eine eigene Einstellung.')
       ] : [])
